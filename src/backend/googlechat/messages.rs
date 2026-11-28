@@ -151,6 +151,7 @@ pub async fn record(state: &AppState, handle: &Handle, group: &Group, message: &
 const HUDDLE_ACTIVE_WINDOW_SECS: i64 = 2 * 60 * 60;
 
 /// Inspects a message for `VideoCallMetadata` (Meet / Huddle) and updates `world.huddles` + emits `googlechatHuddle`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn note_huddle(
     state: &AppState,
     handle: &Handle,

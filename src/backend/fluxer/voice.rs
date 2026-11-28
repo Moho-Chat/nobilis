@@ -14,6 +14,7 @@
 
 use super::messages;
 use super::media;
+use super::world::World;
 use super::Handle;
 use crate::model::Buffer;
 use crate::state::AppState;
@@ -43,6 +44,15 @@ pub fn parse_state(v: &Value) -> Option<(Option<String>, VoiceMember)> {
             screen: v["self_stream"].as_bool().unwrap_or(false),
         },
     ))
+}
+
+/// Keeps the guild member a voice state carries, so a call names its people. In a guild too big to send its members up
+/// front (passive until a Lazy Request), the voice state is the only place most of them are named, and without it the
+/// call is a list of "someone".
+pub fn keep_member(world: &mut World, v: &Value) {
+    if let (Some(guild), true) = (v["guild_id"].as_str(), v["member"].is_object()) {
+        world.put_member(guild, &v["member"]);
+    }
 }
 
 /// Keeps one voice state: the person (by connection) is taken out of every call, and put in the one named. Answers the
@@ -89,6 +99,7 @@ pub fn tell(state: &AppState, handle: &Handle, channel: &str) {
 
 /// A voice state from the gateway, kept and said.
 pub fn state_changed(state: &AppState, handle: &Handle, v: &Value) {
+    keep_member(&mut handle.world.lock().unwrap_or_else(|e| e.into_inner()), v);
     for channel in keep_state(handle, v) {
         tell(state, handle, &channel);
     }
@@ -266,6 +277,18 @@ mod tests {
         let (gone, _) = parse_state(&json!({ "user_id": "5", "channel_id": null, "connection_id": "c1" })).unwrap();
         assert!(gone.is_none());
         assert!(parse_state(&json!({ "channel_id": "9" })).is_none());
+    }
+
+    #[test]
+    fn a_voice_state_names_its_member() {
+        let mut world = World::default();
+        world.put_guild(&json!({ "id": "1", "name": "G", "channels": [], "roles": [], "members": [] }));
+        keep_member(&mut world, &json!({ "guild_id": "1", "user_id": "5", "channel_id": "9", "member": { "nick": "Nick", "roles": [], "user": { "id": "5", "username": "five", "global_name": "Five" } } }));
+        assert_eq!(world.name_in(Some("1"), "5"), "Nick");
+        keep_member(&mut world, &json!({ "guild_id": "1", "user_id": "6", "channel_id": "9", "member": { "roles": [], "user": { "id": "6", "username": "six" } } }));
+        assert_eq!(world.name_in(Some("1"), "6"), "six");
+        keep_member(&mut world, &json!({ "user_id": "7", "channel_id": "9", "member": null }));
+        assert_eq!(world.name_in(Some("1"), "7"), "someone");
     }
 
     #[test]

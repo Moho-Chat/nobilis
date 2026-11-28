@@ -74,7 +74,7 @@ fn google_chat_space_id(href: &str) -> Option<String> {
 /// Extracts a Google Meet meeting code from `https://meet.google.com/abc-defg-hij` or `lookup/<code>`.
 fn google_meet_code(href: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(href).ok()?;
-    if parsed.scheme() != "https" || parsed.host_str()?.to_ascii_lowercase() != "meet.google.com" {
+    if parsed.scheme() != "https" || !parsed.host_str()?.eq_ignore_ascii_case("meet.google.com") {
         return None;
     }
     let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
@@ -170,9 +170,7 @@ pub fn render(message: &pb::Message, own: &str, account_id: &str) -> Rendered {
                         let image_url = (!url.image_url().is_empty() && !account_id.is_empty())
                             .then(|| media::cached_external(account_id, url.image_url(), None))
                             .flatten();
-                        let title = (!url.title().is_empty())
-                            .then(|| url.title().to_string())
-                            .unwrap_or_else(|| format!("Google Chat Space ({space_id})"));
+                        let title = if url.title().is_empty() { format!("Google Chat Space ({space_id})") } else { url.title().to_string() };
                         let target = format!("space:{space_id}");
                         embeds.push(Embed {
                             kind: Some("invite".to_string()),
