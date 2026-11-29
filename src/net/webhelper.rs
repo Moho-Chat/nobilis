@@ -44,6 +44,56 @@ pub fn set_command(command: Vec<String>) {
     command_known().notify_waiters();
 }
 
+/// The flag moho's binary is started with to be the helper, always last.
+const HELPER_FLAG: &str = "--moho-web-helper";
+
+/// The flags moho passes on to its helper: the sandbox it runs without, and headless rendering on Linux.
+const HELPER_EXTRA_FLAGS: [&str; 2] = ["--no-sandbox", "--ozone-platform=headless"];
+
+/// Whether a `setWebHelper` command starts moho's own binary as the helper, and nothing else (#346).
+///
+/// The daemon starts whatever this names, so it is held to the shapes moho sends: an absolute path to moho itself
+/// (`moho`, `moho.exe`, an AppImage) or, from a checkout, to Electron with the app's own directory after it; then
+/// only the flags moho passes on, and `--moho-web-helper` last. Not a network path - asking Windows about one offers
+/// the person's NetNTLM hash to whoever runs the server (#345) - and it has to be a file that is there.
+pub fn helper_command_refusal(command: &[String]) -> Option<String> {
+    let Some((program, rest)) = command.split_first() else {
+        return Some("the helper command is empty".into());
+    };
+    let Some((last, middle)) = rest.split_last() else {
+        return Some(format!("the helper command must end with {HELPER_FLAG}"));
+    };
+    if last != HELPER_FLAG {
+        return Some(format!("the helper command must end with {HELPER_FLAG}"));
+    }
+    let remote = |p: &str| matches!(p.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]);
+    let program_path = std::path::Path::new(program);
+    if remote(program) || !program_path.is_absolute() {
+        return Some("the helper must be named by its full path".into());
+    }
+    let name = program_path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    let electron = matches!(name.as_str(), "electron" | "electron.exe");
+    if !(electron || matches!(name.as_str(), "moho" | "moho.exe") || name.ends_with(".appimage")) {
+        return Some("the helper must be moho itself".into());
+    }
+    // Electron from a checkout says which app to run: the app's own directory (or its archive), by full path.
+    let flags = if electron {
+        match middle.split_first() {
+            Some((app, flags)) if !remote(app) && std::path::Path::new(app).is_absolute() && !app.starts_with('-') => flags,
+            _ => return Some("Electron as the helper must be given moho's app directory".into()),
+        }
+    } else {
+        middle
+    };
+    if let Some(odd) = flags.iter().find(|f| !HELPER_EXTRA_FLAGS.contains(&f.as_str())) {
+        return Some(format!("the helper is not started with {odd}"));
+    }
+    if !program_path.is_file() {
+        return Some("the helper is not there".into());
+    }
+    None
+}
+
 fn command_known() -> &'static tokio::sync::Notify {
     static KNOWN: OnceLock<tokio::sync::Notify> = OnceLock::new();
     KNOWN.get_or_init(tokio::sync::Notify::new)
@@ -483,6 +533,44 @@ mod tests {
 
     // A command that arrives while an account is already waiting - the window
     // connecting a moment after the daemon started - is noticed, not missed.
+    // Only moho's own binary is started as the helper: the shapes moho sends pass, and anything else - another
+    // program, an extra argument, a relative or network path - is refused (#346).
+    #[test]
+    fn only_moho_itself_is_accepted_as_the_helper() {
+        let dir = std::env::temp_dir().join(format!("nobilis-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, b"").unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let (moho, appimage, electron, shell) = (file("moho"), file("moho-1.6.1.AppImage"), file("electron"), file("sh"));
+        let app = dir.to_string_lossy().into_owned();
+        let cmd = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ok = |parts: &[&str]| helper_command_refusal(&cmd(parts)).is_none();
+
+        assert!(ok(&[&moho, "--moho-web-helper"]));
+        assert!(ok(&[&moho, "--no-sandbox", "--ozone-platform=headless", "--moho-web-helper"]));
+        assert!(ok(&[&appimage, "--ozone-platform=headless", "--moho-web-helper"]));
+        assert!(ok(&[&electron, &app, "--no-sandbox", "--moho-web-helper"]));
+
+        assert!(!ok(&[]));
+        assert!(!ok(&[&moho]));
+        assert!(!ok(&[&shell, "--moho-web-helper"]), "another program");
+        assert!(!ok(&["sh", "-c", "touch /tmp/x", "--moho-web-helper"]));
+        assert!(!ok(&["moho", "--moho-web-helper"]), "not a full path");
+        assert!(!ok(&[&moho, "--moho-web-helper", "--no-sandbox"]), "the helper flag not last");
+        assert!(!ok(&[&moho, "--remote-debugging-port=9222", "--moho-web-helper"]), "a flag moho does not pass");
+        assert!(!ok(&[&moho, "--js-flags=--allow-natives-syntax", "--moho-web-helper"]));
+        assert!(!ok(&[&electron, "--no-sandbox", "--moho-web-helper"]), "Electron with no app");
+        assert!(!ok(&[&electron, "relative/app", "--moho-web-helper"]));
+        assert!(!ok(&[&electron, "--inspect", "--moho-web-helper"]));
+        assert!(!ok(&["//host/share/moho.exe", "--moho-web-helper"]), "a network path");
+        assert!(!ok(&["\\\\host\\share\\moho.exe", "--moho-web-helper"]), "a network path");
+        assert!(!ok(&[&dir.join("gone").join("moho").to_string_lossy(), "--moho-web-helper"]), "not there");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn a_command_sent_while_waiting_is_heard() {
         tokio::spawn(async {

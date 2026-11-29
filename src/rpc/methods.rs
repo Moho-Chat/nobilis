@@ -5357,6 +5357,10 @@ pub async fn dispatch(
                 .unwrap_or_default();
             if command.is_empty() {
                 (None, Some("command must be a non-empty list".to_string()))
+            } else if let Some(why) = crate::net::webhelper::helper_command_refusal(&command) {
+                // The daemon starts whatever this names: only moho's own binary, as moho starts it (#346).
+                tracing::warn!("setWebHelper refused: {why}");
+                (None, Some(why))
             } else {
                 crate::net::webhelper::set_command(command);
                 (Some(ok_node()), None)
