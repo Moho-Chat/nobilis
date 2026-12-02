@@ -72,7 +72,7 @@ pub fn register_conversation(state: &AppState, handle: &Handle, c: &Conversation
         let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
         let title = world.title_of(c).replace('/', "∕");
         let avatar = (c.kind == Kind::Im).then(|| world.users.get(&c.user).and_then(|u| u.image.clone())).flatten();
-        (title, world.read_only(c), world.filed(&c.id), avatar, world.counts.get(&c.id).cloned(), world.muted.contains(&c.id), world.team.id.clone())
+        (title, world.read_only(c), world.filed(&c.id), avatar, world.counts.get(&c.id).cloned(), (world.muted.contains(&c.id), super::own::level_of(world.loudness.get(&c.id))), world.team.id.clone())
     };
     let kind = if c.kind == Kind::Im { "dm" } else { "channel" };
     let existing = messages::buffer_of(state, account_id, &c.id);
@@ -99,6 +99,8 @@ pub fn register_conversation(state: &AppState, handle: &Handle, c: &Conversation
         }
     }
     state.runtime.set_buffer_read_only(state, &buffer.id, read_only);
+    let (muted, level) = muted;
+    state.runtime.set_notify_level(state, &buffer.id, level, level);
     let topic = if c.topic.is_empty() { &c.purpose } else { &c.topic };
     let topic = handle.world.lock().map(|w| super::mrkdwn::to_markdown(topic, &super::Named(&w))).unwrap_or_default();
     state.runtime.set_buffer_topic(state, &buffer.id, &topic);
@@ -116,6 +118,9 @@ pub fn register_conversation(state: &AppState, handle: &Handle, c: &Conversation
     state.runtime.set_buffer_name_icon(state, &buffer.id, icon);
     if let Some(url) = avatar.and_then(|u| media::public(account_id, media::AVATARS, &u)) {
         state.runtime.set_buffer_avatar(state, &buffer.id, &url);
+    }
+    if c.kind == Kind::Im {
+        people::set_dm_presence(state, handle, &buffer.id, &c.user);
     }
     // What the account's other apps say is unread is the truth at load; a muted conversation counts only mentions.
     if let Some(count) = count {
@@ -155,10 +160,7 @@ pub async fn load(state: &AppState, handle: &Handle, again: bool) {
     people::learn(handle, missing).await;
     let counts = api.call("client.counts", &[("thread_counts_by_channel", "false".into()), ("org_wide_aware", "true".into())]).await.map(|v| world::parse_counts(&v)).unwrap_or_default();
     let sections = api.call("users.channelSections.list", &[]).await.map(|v| world::parse_sections(&v)).unwrap_or_default();
-    let muted: HashSet<String> = match api.call("users.prefs.get", &[]).await {
-        Ok(p) => p["prefs"]["muted_channels"].as_str().unwrap_or("").split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
-        Err(_) => HashSet::new(),
-    };
+    super::own::load_notifications(handle).await;
     let groups = api.call("usergroups.list", &[("include_users", "true".into())]).await.map(|v| {
         v["usergroups"]
             .as_array()
@@ -191,15 +193,13 @@ pub async fn load(state: &AppState, handle: &Handle, again: bool) {
         world.conversations = conversations.into_iter().map(|c| (c.id.clone(), c)).collect();
         world.counts = counts;
         world.sections = sections;
-        world.muted = muted;
         if let Ok(groups) = groups {
             world.groups = groups;
         }
     }
     register_all(state, handle);
     super::emoji::load(state, handle).await;
-    let own = handle.own_id();
-    people::person_changed(state, handle, &own);
+    super::own::load_dnd(state, handle).await;
     if again {
         let (state, handle) = (state.clone(), handle.clone());
         tokio::spawn(async move { catch_up(&state, &handle).await });
@@ -515,12 +515,16 @@ pub fn handle(state: &AppState, handle: &Handle, event: &Value) -> Outcome {
         }
         "emoji_changed" => later(state, handle, |state, handle| async move { super::emoji::load(&state, &handle).await }),
         "pref_change" => {
-            if event["name"].as_str() == Some("muted_channels") {
-                let muted: HashSet<String> = event["value"].as_str().unwrap_or("").split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
-                handle.world.lock().unwrap_or_else(|e| e.into_inner()).muted = muted;
+            if event["name"].as_str() == Some("all_notifications_prefs") {
+                let raw = match &event["value"] {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                super::own::apply_notifications(handle, &raw);
                 register_all(state, handle);
             }
         }
+        "dnd_updated" | "dnd_updated_user" => super::own::dnd_event(state, handle, event),
         "subteam_created" | "subteam_updated" | "subteam_members_changed" => {
             let g = &event["subteam"];
             if let Some(id) = g["id"].as_str() {

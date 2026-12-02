@@ -230,6 +230,33 @@ impl Api {
         Err(ApiError::Network("gave up waiting".into()))
     }
 
+    /// Calls a method that takes a file (`users.setPhoto`), as a multipart form with the token beside it.
+    pub async fn call_with_file(&self, method: &str, args: &[(&str, String)], field: &str, name: &str, bytes: Vec<u8>) -> Result<Value, ApiError> {
+        if self.halted() {
+            return Err(ApiError::Unauthorized("invalid_auth".into()));
+        }
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(name.to_string());
+        let mut form = reqwest::multipart::Form::new().text("token", self.session.token.clone()).part(field.to_string(), part);
+        for (k, v) in args {
+            form = form.text(k.to_string(), v.clone());
+        }
+        let mut request = self.http.post(format!("{}/api/{method}", self.base())).multipart(form);
+        if let Some(cookie) = self.session.cookie_header() {
+            request = request.header(reqwest::header::COOKIE, cookie);
+        }
+        let response = request.send().await.map_err(|e| ApiError::Network(network_words(&e)))?;
+        let json: Value = response.json().await.unwrap_or(Value::Null);
+        if json["ok"].as_bool() == Some(true) {
+            return Ok(json);
+        }
+        let error = json["error"].as_str().unwrap_or("").to_string();
+        if ends_session(&error) {
+            self.halted.store(true, Ordering::Relaxed);
+            return Err(ApiError::Unauthorized(error));
+        }
+        Err(ApiError::Refused { error, needed: json["needed"].as_str().unwrap_or("").to_string() })
+    }
+
     /// Calls a paged method (`response_metadata.next_cursor`) to its end, or to `most` items under `key`.
     pub async fn paged(&self, method: &str, args: &[(&str, String)], key: &str, most: usize) -> Result<Vec<Value>, ApiError> {
         let mut out = Vec::new();

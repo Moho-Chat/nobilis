@@ -367,15 +367,29 @@ pub fn shape(handle: &Handle, m: &Value) -> Shaped {
     embeds.extend(cards_of(account_id, &m["attachments"], &world));
     let own = world.me().cloned();
     let groups_of_mine: Vec<String> = world.groups.values().filter(|g| g.users.contains(&world.own_id)).map(|g| g.id.clone()).collect();
+    let keywords = world.keywords.clone();
     drop(world);
     // Named by id, or everybody here: Slack's own words for a mention are in the raw text.
     let highlight = own.as_ref().is_some_and(|me| raw.contains(&format!("<@{}>", me.id)) || raw.contains(&format!("<@{}|", me.id)))
         || ["<!here", "<!channel", "<!everyone"].iter().any(|t| raw.contains(t))
-        || groups_of_mine.iter().any(|g| raw.contains(&format!("<!subteam^{g}")));
+        || groups_of_mine.iter().any(|g| raw.contains(&format!("<!subteam^{g}")))
+        || has_keyword(raw, &keywords);
     let body = emoji::words(handle, &body);
     let attachments: Vec<Attachment> = m["files"].as_array().into_iter().flatten().filter_map(|f| attachment_of(account_id, f)).collect();
     let reactions = reactions_of(handle, &m["reactions"]);
     Shaped { from, avatar, body, attachments, embeds, reactions, badges, highlight, system: false, action: subtype == "me_message" }
+}
+
+/// Whether the words hold one the account asked to hear about, as a word of its own (not inside another).
+pub fn has_keyword(raw: &str, keywords: &[String]) -> bool {
+    let lower = raw.to_lowercase();
+    keywords.iter().any(|k| {
+        lower.match_indices(k.as_str()).any(|(at, _)| {
+            let before = lower[..at].chars().next_back();
+            let after = lower[at + k.len()..].chars().next();
+            before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
+        })
+    })
 }
 
 /// What a reply's quote says: the message it answers, where it is kept.

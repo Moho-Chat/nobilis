@@ -2473,7 +2473,7 @@ pub async fn dispatch(
                     Err(e) => return (None, Some(format!("{e:#}"))),
                 }
             } else if let Some(handle) = state.runtime.slack_handle(account_id).filter(|_| account_id.starts_with("slack:")) {
-                match backend::slack::people::apply_status(&handle, status, text.as_deref()).await {
+                match backend::slack::people::apply_status(state, &handle, status, text.as_deref()).await {
                     Ok(()) => true,
                     Err(e) => return (None, Some(format!("{e:#}"))),
                 }
@@ -2555,7 +2555,7 @@ pub async fn dispatch(
                 } else if let Some(handle) = state.runtime.slack_handle(id).filter(|_| id.starts_with("slack:")) {
                     let shown = shown.clone();
                     tokio::spawn(async move {
-                        let _ = backend::slack::people::apply_status(&handle, &shown, None).await;
+                        let _ = backend::slack::people::set_presence(&handle, &shown).await;
                     });
                     true
                 } else if id.starts_with("telegram:") {
@@ -6389,6 +6389,23 @@ pub async fn dispatch(
                     "deleteFile" => {
                         backend::slack::extra::delete_file(&handle, p_str(params, "fileId", "")).await?;
                         serde_json::json!({ "ok": true })
+                    }
+                    "profile" => backend::slack::own::profile(&handle).await?,
+                    "setProfile" => {
+                        backend::slack::own::set_profile(state, &handle, params).await?;
+                        backend::slack::own::profile(&handle).await?
+                    }
+                    "setPhoto" => {
+                        backend::slack::own::set_photo(&handle, p_str_opt(params, "path")).await?;
+                        serde_json::json!({ "ok": true })
+                    }
+                    "snooze" => {
+                        backend::slack::own::snooze(state, &handle, p_i64(params, "minutes", 60)).await?;
+                        backend::slack::own::profile(&handle).await?
+                    }
+                    "endDnd" => {
+                        backend::slack::own::end_dnd(state, &handle, p_bool(params, "schedule", false)).await?;
+                        backend::slack::own::profile(&handle).await?
                     }
                     "openDm" => serde_json::json!({ "bufferId": backend::slack::people::open_dm(state, &handle, p_str(params, "user", "")).await? }),
                     other => anyhow::bail!("there is no Slack action called {other}"),

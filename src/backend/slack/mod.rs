@@ -39,6 +39,7 @@ pub mod manage;
 pub mod media;
 pub mod messages;
 pub mod mrkdwn;
+pub mod own;
 pub mod people;
 pub mod send;
 pub mod world;

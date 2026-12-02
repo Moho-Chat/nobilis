@@ -125,7 +125,8 @@ pub fn role_of(user: &User) -> Option<&'static str> {
 
 /// One person as a member-list entry.
 pub fn entry(handle: &Handle, user: &User) -> Value {
-    let status = status_word(&user.presence);
+    let dnd = super::own::in_dnd(&handle.world.lock().unwrap_or_else(|e| e.into_inner()), &user.id);
+    let status = if dnd { "dnd" } else { status_word(&user.presence) };
     let role = role_of(user);
     json!({
         "nick": user.shown(),
@@ -172,7 +173,8 @@ pub async fn refresh_members(state: &AppState, handle: &Handle, buffer: &Buffer)
 pub fn person_changed(state: &AppState, handle: &Handle, user_id: &str) {
     let Some(user) = handle.world.lock().unwrap_or_else(|e| e.into_inner()).users.get(user_id).cloned() else { return };
     if user_id == handle.own_id() {
-        state.runtime.set_account_status(&handle.account_id, status_word(&user.presence));
+        let dnd = super::own::in_dnd(&handle.world.lock().unwrap_or_else(|e| e.into_inner()), user_id);
+        state.runtime.set_account_status(&handle.account_id, if dnd { "dnd" } else { status_word(&user.presence) });
         state.runtime.set_account_status_text(&handle.account_id, &user.status_text);
     }
     for buffer in state.runtime.list_buffers() {
@@ -189,6 +191,25 @@ pub fn person_changed(state: &AppState, handle: &Handle, user_id: &str) {
         state.runtime.set_presence(&buffer.id, list.clone());
         state.events.emit("presenceChange", json!({ "bufferId": buffer.id, "members": list }));
     }
+    // A direct message with them that has no list yet gets one.
+    let dms: Vec<String> = {
+        let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+        world.conversations.values().filter(|c| c.kind == world::Kind::Im && c.user == user_id).map(|c| c.id.clone()).collect()
+    };
+    for c in dms {
+        if let Some(b) = messages::buffer_of(state, &handle.account_id, &c).filter(|b| state.runtime.get_presence(&b.id).is_none()) {
+            set_dm_presence(state, handle, &b.id, user_id);
+        }
+    }
+}
+
+/// A direct message's own member list is its other person, so the window can draw their presence beside it.
+pub fn set_dm_presence(state: &AppState, handle: &Handle, buffer_id: &str, user_id: &str) {
+    let Some(user) = handle.world.lock().unwrap_or_else(|e| e.into_inner()).users.get(user_id).cloned() else { return };
+    let list = json!([entry(handle, &user)]);
+    state.runtime.set_presence(buffer_id, list.clone());
+    state.runtime.set_presence_total(buffer_id, 1);
+    state.events.emit("presenceChange", json!({ "bufferId": buffer_id, "members": list, "total": 1 }));
 }
 
 /// The websocket said somebody's presence changed (one, or several at once).
@@ -206,10 +227,22 @@ pub fn presence_event(state: &AppState, handle: &Handle, event: &Value) {
     }
 }
 
-/// Sets the account's presence (`auto` or `away`) and, with `text`, its custom status (an empty text clears it).
-pub async fn apply_status(handle: &Handle, status: &str, text: Option<&str>) -> Result<()> {
+/// Sets the account's presence (`auto` or `away`) and, with `text`, its custom status (an empty text clears it). Do
+/// not disturb is Slack's snooze, for a day; any other status ends a snooze.
+pub async fn apply_status(state: &AppState, handle: &Handle, status: &str, text: Option<&str>) -> Result<()> {
+    if status == "dnd" {
+        super::own::snooze(state, handle, 24 * 60).await?;
+    } else if matches!(status, "online" | "idle" | "away" | "offline" | "invisible") {
+        let snoozing = {
+            let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+            world.dnd.get(&world.own_id).is_some_and(|d| d.snooze_until > chrono::Utc::now().timestamp())
+        };
+        if snoozing {
+            super::own::end_dnd(state, handle, false).await?;
+        }
+    }
     let presence = match status {
-        "online" => Some("auto"),
+        "online" | "dnd" => Some("auto"),
         "idle" | "away" | "offline" | "invisible" => Some("away"),
         _ => None,
     };
@@ -219,6 +252,13 @@ pub async fn apply_status(handle: &Handle, status: &str, text: Option<&str>) -> 
     if let Some(text) = text {
         set_custom_status(handle, if text.trim().is_empty() { "" } else { ":speech_balloon:" }, text, 0).await?;
     }
+    Ok(())
+}
+
+/// Only presence, for going idle and coming back by itself: a snooze the person started is left as it is.
+pub async fn set_presence(handle: &Handle, status: &str) -> Result<()> {
+    let presence = if matches!(status, "idle" | "away" | "offline" | "invisible") { "away" } else { "auto" };
+    handle.api.call("users.setPresence", &[("presence", presence.into())]).await.map_err(|e| anyhow!("{e}"))?;
     Ok(())
 }
 

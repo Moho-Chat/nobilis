@@ -286,6 +286,16 @@ pub struct World {
     pub groups: HashMap<String, UserGroup>,
     /// Conversations the account muted (its `muted_channels` preference).
     pub muted: std::collections::HashSet<String>,
+    /// Do not disturb, by person (the account's own among them).
+    pub dnd: HashMap<String, super::own::Dnd>,
+    /// How loud each conversation is, as the account's notification preferences say.
+    pub loudness: HashMap<String, super::own::Loudness>,
+    /// The account's own default desktop notification (`everything`, `mention`, `nothing`).
+    pub global_desktop: String,
+    /// The workspace's own profile fields by their name (`title`, `pronouns`...): the field's id.
+    pub profile_fields: HashMap<String, String>,
+    /// Words the account asked to hear about (lowercase).
+    pub keywords: Vec<String>,
     /// The messages the account saved for later, by `ts`.
     pub saved: std::collections::HashSet<String>,
     /// Replies counted under each thread's first message.
