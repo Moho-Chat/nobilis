@@ -462,6 +462,19 @@ mod tests {
         assert!(request.to_lowercase().contains("cookie: d=xoxd-cookie"));
     }
 
+    /// On the network (badssl.com), so not run by default: `cargo test -- --ignored slack::api`.
+    #[tokio::test]
+    #[ignore]
+    async fn a_certificate_the_system_does_not_trust_is_refused() {
+        for host in ["https://self-signed.badssl.com", "https://expired.badssl.com", "https://wrong.host.badssl.com"] {
+            let api = Api::new("slack:test-tls", host, Session { token: "xoxp-t".into(), cookie: String::new() });
+            match api.call("auth.test", &[]).await {
+                Err(ApiError::Network(words)) => assert!(words.contains("certificate"), "{host}: {words}"),
+                other => panic!("{host}: expected the certificate refused, got {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_refusal_is_said_and_does_not_halt() {
         let (server, _, _) = serving(200, "", r#"{"ok":false,"error":"channel_not_found"}"#).await;

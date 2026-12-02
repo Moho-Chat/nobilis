@@ -524,6 +524,7 @@ pub fn handle(state: &AppState, handle: &Handle, event: &Value) -> Outcome {
                 register_all(state, handle);
             }
         }
+        "sh_room_join" | "sh_room_update" | "sh_room_leave" => super::huddles::event(state, handle, event),
         "dnd_updated" | "dnd_updated_user" => super::own::dnd_event(state, handle, event),
         "subteam_created" | "subteam_updated" | "subteam_members_changed" => {
             let g = &event["subteam"];

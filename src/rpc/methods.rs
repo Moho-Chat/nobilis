@@ -6119,6 +6119,13 @@ pub async fn dispatch(
                 }
             }
         }
+        "listStoatVoice" if p_str_opt(params, "accountId").is_some_and(|a| a.starts_with("slack:")) => {
+            let Some(handle) = p_str_opt(params, "accountId").and_then(|a| state.runtime.slack_handle(a)) else {
+                return (Some(serde_json::json!({})), None);
+            };
+            let map: serde_json::Map<String, serde_json::Value> = backend::slack::huddles::all_members(state, &handle).into_iter().collect();
+            (Some(serde_json::Value::Object(map)), None)
+        }
         "listStoatVoice" if p_str_opt(params, "accountId").is_some_and(|a| a.starts_with("mattermost:")) => {
             let Some(handle) = p_str_opt(params, "accountId").and_then(|a| state.runtime.mattermost_handle(a)) else {
                 return (None, Some("listStoatVoice requires a connected \"accountId\"".to_string()));

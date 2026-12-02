@@ -34,6 +34,7 @@ pub mod connect;
 pub mod emoji;
 pub mod events;
 pub mod extra;
+pub mod huddles;
 pub mod login;
 pub mod manage;
 pub mod media;

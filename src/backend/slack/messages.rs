@@ -22,8 +22,8 @@ pub const PAGE: usize = 60;
 /// The subtypes that are the channel speaking rather than somebody.
 const SYSTEM: &[&str] = &[
     "channel_join", "channel_leave", "channel_topic", "channel_purpose", "channel_name", "channel_archive", "channel_unarchive", "group_join", "group_leave", "group_topic", "group_purpose", "group_name",
-    "group_archive", "group_unarchive", "pinned_item", "unpinned_item", "channel_convert_to_private", "channel_convert_to_public", "huddle_thread", "sh_room_created", "channel_posting_permissions",
-    "joiner_notification", "slackbot_response",
+    "group_archive", "group_unarchive", "pinned_item", "unpinned_item", "channel_convert_to_private", "channel_convert_to_public", "sh_room_created", "channel_posting_permissions",
+    "joiner_notification",
 ];
 
 /// The buffer a conversation is, if the account has one for it.
@@ -177,6 +177,10 @@ pub fn blocks_of(account_id: &str, blocks: &Value, world: &World) -> Vec<Embed> 
                 }
             }
             "rich_text" => lines.push(rich_text(&b["elements"], world)),
+            "call" => {
+                flush(&mut current, &mut lines, &mut actions, &mut cards);
+                cards.extend(super::huddles::call_card(b));
+            }
             _ => {}
         }
     }
@@ -406,6 +410,14 @@ fn quoted(state: &AppState, buffer_id: &str, root: &str, thread: bool) -> ReplyP
     }
 }
 
+/// A huddle's message carries the huddle as a card: who is in it, and the way to it while it goes.
+fn with_huddle(handle: &Handle, channel: &str, m: &Value, mut embeds: Vec<Embed>) -> Vec<Embed> {
+    if m["subtype"].as_str() == Some("huddle_thread") {
+        embeds.extend(super::huddles::huddle_card(handle, channel, m));
+    }
+    embeds
+}
+
 /// A card that quotes a message of this workspace (Slack unfurls a link to one) gets a button that goes to it, where the
 /// account has its conversation.
 fn with_jumps(state: &AppState, account_id: &str, mut embeds: Vec<Embed>) -> Vec<Embed> {
@@ -440,7 +452,7 @@ pub fn record(state: &AppState, handle: &Handle, channel_id: &str, m: &Value) ->
     let reply = root.map(|r| quoted(state, &buffer.id, r, !broadcast));
     let author = m["user"].as_str().or(m["bot_id"].as_str()).map(str::to_string);
     let style = (!shaped.badges.is_empty()).then_some(crate::model::SenderStyle { color: None, badges: shaped.badges });
-    let embeds = with_jumps(state, account_id, shaped.embeds);
+    let embeds = with_jumps(state, account_id, with_huddle(handle, channel_id, m, shaped.embeds));
     let recorded = state.runtime.record_message_at(state, account_id, &buffer.name, &buffer.kind, &shaped.from, &shaped.body, shaped.action, "chat", reply, Some(ts.to_string()), shaped.highlight, shaped.avatar, embeds, shaped.attachments, author, when, None, style);
     if !shaped.reactions.is_empty() && state.store.set_reactions(&buffer.id, ts, &shaped.reactions).unwrap_or(false) {
         state.events.emit("reactionsChanged", json!({ "bufferId": buffer.id, "id": ts, "reactions": shaped.reactions }));
@@ -468,10 +480,11 @@ pub fn update(state: &AppState, handle: &Handle, channel_id: &str, m: &Value) {
         return;
     }
     let shaped = shape(handle, m);
+    let embeds = with_jumps(state, &handle.account_id, with_huddle(handle, channel_id, m, shaped.embeds));
     if m["edited"].is_object() || m["subtype"].as_str() == Some("tombstone") {
-        state.runtime.update_message(state, &buffer.id, ts, &shaped.body, &shaped.embeds, &shaped.attachments);
+        state.runtime.update_message(state, &buffer.id, ts, &shaped.body, &embeds, &shaped.attachments);
     } else {
-        state.runtime.set_message_embeds(state, &buffer.id, ts, &shaped.embeds);
+        state.runtime.set_message_embeds(state, &buffer.id, ts, &embeds);
     }
     if state.store.set_reactions(&buffer.id, ts, &shaped.reactions).unwrap_or(false) {
         state.events.emit("reactionsChanged", json!({ "bufferId": buffer.id, "id": ts, "reactions": shaped.reactions }));
