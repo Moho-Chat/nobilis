@@ -131,8 +131,8 @@ pub async fn set_saved(handle: &Handle, buffer: &Buffer, ts: &str, saved: bool) 
 /// The account's saved messages, from every conversation.
 pub async fn saved(state: &AppState, handle: &Handle) -> Result<Value> {
     // Each item names its conversation and message; the messages themselves are read from their conversation.
-    let items: Vec<(String, String)> = match handle.api.call("saved.list", &[("limit", "100".into())]).await {
-        Ok(a) => a["saved_items"].as_array().into_iter().flatten().filter(|i| i["item_type"].as_str() == Some("message")).filter_map(|i| Some((i["item_id"].as_str()?.to_string(), i["ts"].as_str()?.to_string()))).collect(),
+    let items: Vec<(String, String)> = match super::later::saved_items(handle).await {
+        Ok(a) => a.iter().filter(|i| i["item_type"].as_str() == Some("message")).filter_map(|i| Some((i["item_id"].as_str()?.to_string(), i["ts"].as_str()?.to_string()))).collect(),
         Err(_) => {
             let a = handle.api.call("stars.list", &[("limit", "100".into())]).await.map_err(err)?;
             a["items"].as_array().into_iter().flatten().filter(|i| i["type"].as_str() == Some("message")).filter_map(|i| Some((i["channel"].as_str()?.to_string(), i["message"]["ts"].as_str()?.to_string()))).collect()

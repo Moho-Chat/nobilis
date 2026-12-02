@@ -3120,6 +3120,13 @@ pub async fn dispatch(
                     }
                 }
             }
+            if service == "slack" {
+                if let Some(handle) = state.runtime.slack_handle(&buffer.account_id) {
+                    if let Ok(rows) = backend::slack::later::commands(&handle, query).await {
+                        out.extend(rows);
+                    }
+                }
+            }
             if service == "googlechat" {
                 if let Some(handle) = state.runtime.googlechat_handle(&buffer.account_id) {
                     if let Ok(rows) = backend::googlechat::people::slash_commands(&handle, &buffer, query).await {
@@ -4644,6 +4651,19 @@ pub async fn dispatch(
                         None => attachment_path.map(|p| vec![p.to_string()]).unwrap_or_default(),
                     };
                     let files: Vec<(String, bool)> = paths.into_iter().map(|p| (p, false)).collect();
+                    // A slash command is Slack's to run, except the few that only change what is sent (backend/slack/later.rs).
+                    let mut body = body.to_string();
+                    if files.is_empty() && body.starts_with('/') && !body.starts_with("//") && !body.starts_with("/me ") {
+                        let Some(handle) = state.runtime.slack_handle(&buffer.account_id) else {
+                            return (None, Some("that Slack account is not connected".to_string()));
+                        };
+                        match backend::slack::later::command(state, &handle, &buffer, &body, reply_to_id).await {
+                            Ok(Some(instead)) => body = instead,
+                            Ok(None) => return (Some(ok_node()), None),
+                            Err(e) => return (None, Some(format!("{e:#}"))),
+                        }
+                    }
+                    let body = body.as_str();
                     let sent = if files.is_empty() {
                         backend::slack::send::send(state, &buffer, body, reply_to_id, p_bool(params, "alsoToChannel", false)).await
                     } else {
@@ -6403,6 +6423,19 @@ pub async fn dispatch(
                         backend::slack::manage::change(state, &handle, &b, p_str(params, "what", ""), p_str(params, "value", "")).await?;
                         backend::slack::manage::settings(&handle, &b).await?
                     }
+                    "scheduled" => backend::slack::later::scheduled(state, &handle).await?,
+                    "schedule" => backend::slack::later::schedule(&handle, &buffer.clone().ok_or_else(|| anyhow::anyhow!("schedule needs a Slack \"bufferId\""))?, p_str(params, "text", ""), p_i64(params, "at", 0), p_str_opt(params, "threadId")).await?,
+                    "unschedule" => {
+                        backend::slack::later::unschedule(&handle, p_str(params, "id", ""), p_str(params, "version", "")).await?;
+                        backend::slack::later::scheduled(state, &handle).await?
+                    }
+                    "reminders" => backend::slack::later::reminders(&handle).await?,
+                    "remind" => backend::slack::later::remind(&handle, p_str(params, "text", ""), p_str(params, "when", "")).await?,
+                    "finishReminder" => {
+                        backend::slack::later::finish_reminder(&handle, p_str(params, "id", ""), p_bool(params, "delete", false)).await?;
+                        backend::slack::later::reminders(&handle).await?
+                    }
+                    "canvas" => backend::slack::later::canvas(&handle, buffer.as_ref(), p_str_opt(params, "fileId")).await?,
                     "groups" => backend::slack::manage::groups(&handle).await?,
                     "changeGroup" => {
                         backend::slack::manage::change_group(&handle, p_str(params, "do", ""), p_str(params, "groupId", ""), params).await?;

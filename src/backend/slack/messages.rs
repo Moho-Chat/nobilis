@@ -16,6 +16,9 @@ use crate::state::AppState;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
+/// The id of the notice that a free workspace's older history is hidden.
+const LIMIT_NOTICE: &str = "slack-free-plan-limit";
+
 /// How many messages a page of history asks for.
 pub const PAGE: usize = 60;
 
@@ -537,10 +540,14 @@ pub async fn history(state: &AppState, handle: &Handle, buffer: &crate::model::B
     for m in &list {
         record(state, handle, channel, m);
     }
-    // A free workspace shows only the last 90 days: the end of what Slack will give is said once, not asked for again.
-    if list.is_empty() && before.is_some() && !page["has_more"].as_bool().unwrap_or(false) {
-        let free = handle.world.lock().unwrap_or_else(|e| e.into_inner()).team.plan.is_empty();
-        tracing::debug!("slack[{}]: the start of the history Slack gives{}", handle.account_id, if free { " (a free workspace keeps 90 days)" } else { "" });
+    // A free workspace shows only the last 90 days: where Slack says the page was cut for that (`is_limited`), it is
+    // said once, at the top, rather than asked for again and again.
+    if page["is_limited"].as_bool() == Some(true) && !page["has_more"].as_bool().unwrap_or(false) {
+        let already = state.store.get_message(&buffer.id, LIMIT_NOTICE).ok().flatten().is_some();
+        if !already {
+            let when = list.first().and_then(|m| m["ts"].as_str()).and_then(world::ts_seconds).or_else(|| state.store.oldest_ts(&buffer.id).ok().flatten()).map(|t| t - 1);
+            state.runtime.record_message_at(state, &handle.account_id, &buffer.name, &buffer.kind, "Slack", "Older messages are hidden: this workspace is on Slack's free plan, which shows the last 90 days.", false, "system", None, Some(LIMIT_NOTICE.to_string()), false, None, Vec::new(), Vec::new(), None, when, None, None);
+        }
     }
     Ok(list.len())
 }
