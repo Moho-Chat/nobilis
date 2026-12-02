@@ -6343,6 +6343,7 @@ pub async fn dispatch(
                         serde_json::json!({ "bufferId": backend::slack::people::open_with(state, &handle, &users).await? })
                     }
                     "workspace" => backend::slack::events::workspace_facts(&handle),
+                    "openDm" => serde_json::json!({ "bufferId": backend::slack::people::open_dm(state, &handle, p_str(params, "user", "")).await? }),
                     other => anyhow::bail!("there is no Slack action called {other}"),
                 })
             }
