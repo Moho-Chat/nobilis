@@ -29,6 +29,9 @@ use tokio::sync::{mpsc, oneshot};
 /// How long the helper stays up with nothing open and nothing asked of it.
 const IDLE: Duration = Duration::from_secs(120);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the helper has to say a socket's page is loaded. It puts no limit
+/// of its own on that, and a caller waiting here is not reconnecting.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn command_slot() -> &'static Mutex<Option<Vec<String>>> {
     static SLOT: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
@@ -475,7 +478,13 @@ pub async fn ws_open(url: &str, protocols: &[&str], page: &str, cookies: &[Cooki
         let (atx, arx) = oneshot::channel();
         p.pending.lock().unwrap().insert(id, atx);
         p.writer.send(msg.to_string()).map_err(|_| anyhow!("the web helper has stopped"))?;
-        arx.await.map_err(|_| anyhow!("the web helper stopped before answering"))?
+        match tokio::time::timeout(OPEN_TIMEOUT, arx).await {
+            Ok(answer) => answer.map_err(|_| anyhow!("the web helper stopped before answering"))?,
+            Err(_) => {
+                p.pending.lock().unwrap().remove(&id);
+                bail!("opening {url}: the web helper did not answer");
+            }
+        }
     };
     if answer["ok"].as_bool() != Some(true) {
         bail!("opening {url}: {}", answer["error"].as_str().unwrap_or("refused"));
