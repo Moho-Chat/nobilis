@@ -142,6 +142,10 @@ fn respawn_account(state: &AppState, id: &str) {
         if let Some(cfg) = state.accounts.get_mattermost(id) {
             backend::mattermost::spawn(state.clone(), cfg);
         }
+    } else if id.starts_with("slack:") {
+        if let Some(cfg) = state.accounts.get_slack(id) {
+            backend::slack::spawn(state.clone(), cfg);
+        }
     } else if id.starts_with("rocketchat:") {
         if let Some(cfg) = state.accounts.get_rocketchat(id) {
             backend::rocketchat::spawn(state.clone(), cfg);
@@ -187,6 +191,7 @@ fn adding_service(method: &str) -> Option<&'static str> {
         "addFluxerAccount" | "addFluxerAccountToken" => Some("fluxer"),
         "addMattermostAccount" | "addMattermostAccountToken" => Some("mattermost"),
         "addGoogleChatAccount" => Some("googlechat"),
+        "addSlackAccount" => Some("slack"),
         "addSignalAccount" => Some("signal"),
         "addXmppAccount" => Some("xmpp"),
         _ => None,
@@ -620,6 +625,7 @@ pub async fn dispatch(
                 { "id": "xmpp", "name": "XMPP", "available": true },
                 { "id": "rocketchat", "name": "Rocket.Chat", "available": true },
                 { "id": "googlechat", "name": "Google Chat", "available": true },
+                { "id": "slack", "name": "Slack", "available": true },
             ])),
             None,
         ),
@@ -730,6 +736,15 @@ pub async fn dispatch(
                             let cursor = if before > 0 { state.store.oldest_msg_id(buffer_id).ok().flatten() } else { None };
                             if let Err(e) = backend::mattermost::messages::history(state, &handle, &buffer, cursor.as_deref()).await {
                                 tracing::debug!("mattermost history: {e:#}");
+                            }
+                        }
+                    }
+                    // Slack's history is paged by `ts`, going back from the oldest held.
+                    if buffer.account_id.starts_with("slack:") {
+                        if let Some(handle) = state.runtime.slack_handle(&buffer.account_id) {
+                            let cursor = if before > 0 { state.store.oldest_msg_id(buffer_id).ok().flatten() } else { None };
+                            if let Err(e) = backend::slack::messages::history(state, &handle, &buffer, cursor.as_deref()).await {
+                                tracing::debug!("slack history: {e:#}");
                             }
                         }
                     }
@@ -1088,6 +1103,7 @@ pub async fn dispatch(
                             tokio::spawn(async move { backend::mattermost::login::end_session(&config).await });
                         }
                         state.runtime.clear_mattermost_handle(id);
+                        state.runtime.clear_slack_handle(id);
                         if let Some(config) = rocketchat_session {
                             tokio::spawn(async move {
                                 let api = backend::rocketchat::api::Api::new(
@@ -1230,6 +1246,14 @@ pub async fn dispatch(
                         match state.accounts.get_mattermost(id) {
                             Some(cfg) => {
                                 backend::mattermost::spawn(state.clone(), cfg);
+                                (Some(ok_node()), None)
+                            }
+                            None => (None, Some("no such account".to_string())),
+                        }
+                    } else if id.starts_with("slack:") {
+                        match state.accounts.get_slack(id) {
+                            Some(cfg) => {
+                                backend::slack::spawn(state.clone(), cfg);
                                 (Some(ok_node()), None)
                             }
                             None => (None, Some("no such account".to_string())),
@@ -1438,6 +1462,16 @@ pub async fn dispatch(
                     Err(e) => (None, Some(format!("{e:#}"))),
                 };
             }
+            // A Slack channel, by its name, its id or a link to it.
+            if id.starts_with("slack:") {
+                let Some(handle) = state.runtime.slack_handle(id) else {
+                    return (None, Some("that Slack account is not connected".to_string()));
+                };
+                return match backend::slack::manage::join(state, &handle, name).await {
+                    Ok(()) => (Some(ok_node()), None),
+                    Err(e) => (None, Some(format!("{e:#}"))),
+                };
+            }
             if id.starts_with("googlechat:") {
                 let Some(handle) = state.runtime.googlechat_handle(id) else {
                     return (None, Some("that Google Chat account is not connected".to_string()));
@@ -1557,6 +1591,14 @@ pub async fn dispatch(
                 Some(buffer) if buffer.account_id.starts_with("mattermost:") => {
                     if typing {
                         if let Err(e) = backend::mattermost::send::typing(state, &buffer, p_str_opt(params, "threadId")) {
+                            tracing::debug!("sendTyping: {e}");
+                        }
+                    }
+                    (Some(ok_node()), None)
+                }
+                Some(buffer) if buffer.account_id.starts_with("slack:") => {
+                    if typing {
+                        if let Err(e) = backend::slack::send::typing(state, &buffer, p_str_opt(params, "threadId")) {
                             tracing::debug!("sendTyping: {e}");
                         }
                     }
@@ -1740,6 +1782,7 @@ pub async fn dispatch(
                         "fluxer" => backend::fluxer::profile::build(&state, &account_id, &buffer_id, &who, &user_id).await,
                         "mattermost" => backend::mattermost::people::profile(&state, &account_id, &buffer_id, &who, &user_id).await,
                         "googlechat" => backend::googlechat::people::profile(&state, &account_id, &buffer_id, &who, &user_id).await,
+                        "slack" => backend::slack::people::profile(&state, &account_id, &buffer_id, &who, &user_id).await,
                         "signal" => backend::signal::profile::build(&state, &account_id, &buffer_id, &who, &user_id).await,
                         "xmpp" => backend::xmpp::pep::profile(&state, &account_id, &buffer_id, &who, &user_id).await,
                         // A service with nothing to add still answers, so the
@@ -1770,6 +1813,12 @@ pub async fn dispatch(
             } else if let Some(handle) = state.runtime.mattermost_handle(&account_id).filter(|_| account_id.starts_with("mattermost:")) {
                 let Some(buffer) = state.runtime.get_buffer(buffer_id) else { return (None, Some("no such conversation".to_string())) };
                 return match backend::mattermost::messages::thread(state, &handle, &buffer, root_id).await {
+                    Ok(answer) => (Some(answer), None),
+                    Err(e) => (None, Some(format!("{e:#}"))),
+                };
+            } else if let Some(handle) = state.runtime.slack_handle(&account_id).filter(|_| account_id.starts_with("slack:")) {
+                let Some(buffer) = state.runtime.get_buffer(buffer_id) else { return (None, Some("no such conversation".to_string())) };
+                return match backend::slack::messages::thread(state, &handle, &buffer, root_id).await {
                     Ok(answer) => (Some(answer), None),
                     Err(e) => (None, Some(format!("{e:#}"))),
                 };
@@ -1863,6 +1912,12 @@ pub async fn dispatch(
                 Some(buffer) if buffer.account_id.starts_with("mattermost:") => {
                     if let Err(e) = backend::mattermost::send::mark_read(state, &buffer).await {
                         tracing::debug!("mattermost read position: {e}");
+                    }
+                    (Some(ok_node()), None)
+                }
+                Some(buffer) if buffer.account_id.starts_with("slack:") => {
+                    if let Err(e) = backend::slack::send::mark_read(state, &buffer).await {
+                        tracing::debug!("slack read position: {e}");
                     }
                     (Some(ok_node()), None)
                 }
@@ -2417,6 +2472,11 @@ pub async fn dispatch(
                     Ok(()) => true,
                     Err(e) => return (None, Some(format!("{e:#}"))),
                 }
+            } else if let Some(handle) = state.runtime.slack_handle(account_id).filter(|_| account_id.starts_with("slack:")) {
+                match backend::slack::people::apply_status(&handle, status, text.as_deref()).await {
+                    Ok(()) => true,
+                    Err(e) => return (None, Some(format!("{e:#}"))),
+                }
             } else if let Some(handle) = state.runtime.rocketchat_handle(account_id).filter(|_| account_id.starts_with("rocketchat:")) {
                 backend::rocketchat::profile::set_status(&handle, status, text.as_deref()).await.is_ok()
             } else if let Some(handle) = state.runtime.googlechat_handle(account_id).filter(|_| account_id.starts_with("googlechat:")) {
@@ -2492,6 +2552,12 @@ pub async fn dispatch(
                         let _ = backend::mattermost::people::apply_status(&handle, &shown, None).await;
                     });
                     true
+                } else if let Some(handle) = state.runtime.slack_handle(id).filter(|_| id.starts_with("slack:")) {
+                    let shown = shown.clone();
+                    tokio::spawn(async move {
+                        let _ = backend::slack::people::apply_status(&handle, &shown, None).await;
+                    });
+                    true
                 } else if id.starts_with("telegram:") {
                     backend::telegram::account::presence_changed(state, id)
                 } else if let Some(sender) = state.runtime.irc_sender(id) {
@@ -2541,6 +2607,22 @@ pub async fn dispatch(
                             tokio::spawn(async move {
                                 if let Err(e) = backend::stoat::members::refresh(&state, &handle, &buffer).await {
                                     tracing::debug!("stoat members: {e}");
+                                }
+                            });
+                            true
+                        }
+                        None => false,
+                    },
+                    Some(buffer) if buffer.account_id.starts_with("slack:") => match state.runtime.slack_handle(&buffer.account_id) {
+                        Some(handle) => {
+                            backend::slack::people::watch_members(state, &handle, &buffer.id);
+                            let state = state.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = backend::slack::people::refresh_members(&state, &handle, &buffer).await {
+                                    tracing::debug!("slack members: {e}");
+                                }
+                                if let Some(handle) = state.runtime.slack_handle(&buffer.account_id) {
+                                    backend::slack::people::subscribe_presence(&state, &handle);
                                 }
                             });
                             true
@@ -4269,6 +4351,15 @@ pub async fn dispatch(
                                 Ok(()) => (Some(ok_node()), None),
                                 Err(e) => (None, Some(format!("{e:#}"))),
                             };
+                        } else if buffer.account_id.starts_with("slack:") {
+                            // A channel is left at Slack (a direct message closed), which takes the buffer away.
+                            let Some(handle) = state.runtime.slack_handle(&buffer.account_id) else {
+                                return (None, Some("that Slack account is not connected".to_string()));
+                            };
+                            return match backend::slack::manage::leave(state, &handle, &buffer).await {
+                                Ok(()) => (Some(ok_node()), None),
+                                Err(e) => (None, Some(format!("{e:#}"))),
+                            };
                         } else if buffer.account_id.starts_with("googlechat:") {
                             if let Err(e) = backend::googlechat::send::leave(state, &buffer).await {
                                 return (None, Some(e));
@@ -4527,6 +4618,27 @@ pub async fn dispatch(
                     };
                     let files: Vec<(String, bool)> = paths.into_iter().map(|p| (p, false)).collect();
                     let sent = backend::xmpp::send::send_files(state, &buffer, body, &files, reply_to_id, progress, None).await;
+                    if let Some(p) = progress {
+                        if !files.is_empty() {
+                            p.done(sent.as_ref().err().map(String::as_str));
+                        }
+                    }
+                    match sent {
+                        Ok(()) => (Some(ok_node()), None),
+                        Err(e) => (None, Some(e)),
+                    }
+                }
+                Some(buffer) if buffer.account_id.starts_with("slack:") => {
+                    let paths: Vec<String> = match params.get("attachmentPaths").and_then(|v| v.as_array()) {
+                        Some(list) => list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                        None => attachment_path.map(|p| vec![p.to_string()]).unwrap_or_default(),
+                    };
+                    let files: Vec<(String, bool)> = paths.into_iter().map(|p| (p, false)).collect();
+                    let sent = if files.is_empty() {
+                        backend::slack::send::send(state, &buffer, body, reply_to_id, p_bool(params, "alsoToChannel", false)).await
+                    } else {
+                        backend::slack::send::send_files(state, &buffer, body, &files, reply_to_id, progress).await
+                    };
                     if let Some(p) = progress {
                         if !files.is_empty() {
                             p.done(sent.as_ref().err().map(String::as_str));
@@ -4942,6 +5054,10 @@ pub async fn dispatch(
                     Ok(()) => (Some(ok_node()), None),
                     Err(e) => (None, Some(e)),
                 },
+                Some(buffer) if buffer.account_id.starts_with("slack:") => match backend::slack::send::edit(state, &buffer, msg_id, body).await {
+                    Ok(()) => (Some(ok_node()), None),
+                    Err(e) => (None, Some(e)),
+                },
                 Some(buffer) if buffer.account_id.starts_with("mattermost:") => match backend::mattermost::send::edit(state, &buffer, msg_id, body).await {
                     Ok(()) => (Some(ok_node()), None),
                     Err(e) => (None, Some(e)),
@@ -5017,6 +5133,10 @@ pub async fn dispatch(
                     Ok(()) => (Some(ok_node()), None),
                     Err(e) => (None, Some(e)),
                 },
+                Some(buffer) if buffer.account_id.starts_with("slack:") => match backend::slack::send::react(state, &buffer, msg_id, emoji, add).await {
+                    Ok(()) => (Some(ok_node()), None),
+                    Err(e) => (None, Some(e)),
+                },
                 Some(buffer) if buffer.account_id.starts_with("mattermost:") => match backend::mattermost::send::react(state, &buffer, msg_id, emoji, add).await {
                     Ok(()) => (Some(ok_node()), None),
                     Err(e) => (None, Some(e)),
@@ -5084,6 +5204,10 @@ pub async fn dispatch(
                     },
                 },
                 Some(buffer) if buffer.account_id.starts_with("xmpp:") => match backend::xmpp::send::delete(state, &buffer, msg_id).await {
+                    Ok(()) => (Some(ok_node()), None),
+                    Err(e) => (None, Some(e)),
+                },
+                Some(buffer) if buffer.account_id.starts_with("slack:") => match backend::slack::send::delete(state, &buffer, msg_id).await {
                     Ok(()) => (Some(ok_node()), None),
                     Err(e) => (None, Some(e)),
                 },
@@ -6153,6 +6277,23 @@ pub async fn dispatch(
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
+        // Adding a Slack account: the session Slack's sign-in page left in the window (a token and the `d` cookie, for each
+        // workspace signed in to), or a user token pasted (backend/slack/login.rs). Checked with Slack before it is kept.
+        "addSlackAccount" => {
+            let Some(token) = p_str_opt(params, "token") else {
+                return (None, Some("addSlackAccount requires \"token\"".to_string()));
+            };
+            let use_tor = p_bool(params, "useTor", false);
+            match backend::slack::login::add(state, token, p_str(params, "cookie", ""), p_str_opt(params, "url"), use_tor).await {
+                Ok(saved) => {
+                    let account = crate::accounts::slack_account_to_json(&saved, "connecting");
+                    backend::slack::spawn(state.clone(), saved);
+                    (Some(serde_json::json!({ "account": account })), None)
+                }
+                Err(e) => (None, Some(format!("{e:#}"))),
+            }
+        }
+
         // The server's own search, from the conversation's search box: in this conversation, or everywhere on the server.
         // Mattermost's `from:`, `in:`, `on:`, `before:` and `after:` are the server's to read.
         "searchMattermostMessages" => {
@@ -6165,6 +6306,49 @@ pub async fn dispatch(
             let everywhere = p_str(params, "scope", "room") == "account";
             match backend::mattermost::extra::search(state, &handle, (!everywhere).then_some(&buffer), p_str(params, "query", ""), p_i64(params, "limit", 25) as usize).await {
                 Ok(answer) => (Some(answer), None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            }
+        }
+
+        // Slack's own verbs (backend/slack): one call, with what to do. `signOut` works on an account that is not connected
+        // too (its session may be what is wrong).
+        "slack" => {
+            let action = p_str(params, "action", "");
+            let buffer = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)).filter(|b| b.account_id.starts_with("slack:"));
+            let account = buffer.as_ref().map(|b| b.account_id.clone()).or_else(|| p_str_opt(params, "accountId").map(str::to_string)).unwrap_or_default();
+            if action == "signOut" {
+                let Some(config) = state.accounts.get_slack(&account) else {
+                    return (None, Some("no such Slack account".to_string()));
+                };
+                return match backend::slack::login::sign_out(&config).await {
+                    Ok(_) => {
+                        state.runtime.reset_connection(&account);
+                        state.runtime.clear_slack_handle(&account);
+                        state.runtime.set_conn_state(state, &account, crate::runtime::ConnState::AuthFailed, Some("Signed out of Slack. Sign in again from Accounts."));
+                        (Some(ok_node()), None)
+                    }
+                    Err(e) => (None, Some(format!("{e:#}"))),
+                };
+            }
+            let Some(handle) = state.runtime.slack_handle(&account).filter(|_| account.starts_with("slack:")) else {
+                return (None, Some("that Slack account is not connected".to_string()));
+            };
+            let answer: anyhow::Result<serde_json::Value> = async {
+                use backend::slack::manage;
+                Ok(match action {
+                    "directory" => serde_json::json!({ "channels": manage::directory(&handle, p_str(params, "query", "")).await? }),
+                    "create" => serde_json::json!({ "bufferId": manage::create(state, &handle, p_str(params, "name", ""), p_bool(params, "private", false)).await? }),
+                    "openWith" => {
+                        let users: Vec<String> = params.get("users").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|u| u.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                        serde_json::json!({ "bufferId": backend::slack::people::open_with(state, &handle, &users).await? })
+                    }
+                    "workspace" => backend::slack::events::workspace_facts(&handle),
+                    other => anyhow::bail!("there is no Slack action called {other}"),
+                })
+            }
+            .await;
+            match answer {
+                Ok(v) => (Some(v), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
         }
@@ -9140,6 +9324,10 @@ pub async fn dispatch(
                 "mattermost" => match state.runtime.mattermost_handle(account_id) {
                     None => Err(anyhow::anyhow!("that Mattermost account is not connected")),
                     Some(handle) => backend::mattermost::people::open_dm(state, &handle, if user_id.is_empty() { nick } else { user_id }).await,
+                },
+                "slack" => match state.runtime.slack_handle(account_id) {
+                    None => Err(anyhow::anyhow!("that Slack account is not connected")),
+                    Some(handle) => backend::slack::people::open_dm(state, &handle, if user_id.is_empty() { nick } else { user_id }).await,
                 },
                 other => Err(anyhow::anyhow!("{other} has no direct messages")),
             };

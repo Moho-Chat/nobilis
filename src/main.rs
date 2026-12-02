@@ -410,6 +410,11 @@ async fn run() -> Result<()> {
             backend::rocketchat::spawn(state.clone(), cfg);
         }
     }
+    for cfg in state.accounts.all_slack() {
+        if !state.accounts.is_disconnected(&cfg.account_id()) {
+            backend::slack::spawn(state.clone(), cfg);
+        }
+    }
     for cfg in state.accounts.all_googlechat() {
         if !state.accounts.is_disconnected(&cfg.account_id()) {
             backend::googlechat::spawn(state.clone(), cfg);
