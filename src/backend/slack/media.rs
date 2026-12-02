@@ -49,6 +49,11 @@ pub fn public(account_id: &str, dir: &str, url: &str) -> Option<String> {
         return None;
     }
     let path = url.split(['?', '#']).next().unwrap_or(url);
+    // An SVG can carry script, and the window will not draw one from a file: such a picture (Slack's own bots have
+    // them) is left out, and the window draws its initials instead.
+    if path.to_ascii_lowercase().ends_with(".svg") {
+        return None;
+    }
     let ext = extension_of(Some(path), Some("image/png"));
     let ext = if ext == "bin" { "png".to_string() } else { ext };
     let file = crate::media_cache::dir(dir).join(format!("{}.{ext}", hash(url)));
@@ -118,5 +123,6 @@ mod tests {
     fn a_public_picture_is_only_an_https_address() {
         assert!(public("slack:T1:U1", AVATARS, "https://avatars.slack-edge.com/2020/a_72.jpg").is_some_and(|p| p.ends_with(".jpg")));
         assert!(public("slack:T1:U1", AVATARS, "javascript:alert(1)").is_none());
+        assert!(public("slack:T1:U1", AVATARS, "https://a.slack-edge.com/80588/img/slackbot_72.svg").is_none());
     }
 }

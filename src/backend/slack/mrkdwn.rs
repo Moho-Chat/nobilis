@@ -208,7 +208,8 @@ pub fn to_markdown(text: &str, names: &dyn Names) -> String {
         held.push_str(rest);
         let held = emphasis(&held, '*', "**", "**");
         let held = emphasis(&held, '~', "~~", "~~");
-        // `_italic_` is the window's own already.
+        // `_italic_` as `*italic*`: the window takes an underscore only between spaces, and Slack's ends at punctuation.
+        let held = emphasis(&held, '_', "*", "*");
         let mut it = held.split(STOW_OPEN);
         out.push_str(&unescape(it.next().unwrap_or("")));
         for piece in it {
@@ -358,7 +359,8 @@ mod tests {
 
     #[test]
     fn emphasis_is_drawn_as_the_windows_markdown() {
-        assert_eq!(to_markdown("*bold* and _italic_ and ~gone~", &Known), "**bold** and _italic_ and ~~gone~~");
+        assert_eq!(to_markdown("*bold* and _italic_ and ~gone~", &Known), "**bold** and *italic* and ~~gone~~");
+        assert_eq!(to_markdown("_two_, then snake_case_name", &Known), "*two*, then snake_case_name");
         assert_eq!(to_markdown("2*3*4 is not bold, nor is * this *", &Known), "2*3*4 is not bold, nor is * this *");
         assert_eq!(to_markdown("`*code*` and ```\n*block*\n```", &Known), "`*code*` and ```\n*block*\n```");
     }

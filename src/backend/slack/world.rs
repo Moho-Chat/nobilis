@@ -183,8 +183,8 @@ pub fn parse_conversation(v: &Value) -> Option<Conversation> {
         read_only: v["is_read_only"].as_bool().unwrap_or(false),
         posting_restricted: restricted,
         created: v["created"].as_i64().unwrap_or(0),
-        latest: v["latest"]["ts"].as_str().or(v["latest"].as_str()).unwrap_or("").to_string(),
-        last_read: v["last_read"].as_str().unwrap_or("").to_string(),
+        latest: real_ts(v["latest"]["ts"].as_str().or(v["latest"].as_str())),
+        last_read: real_ts(v["last_read"].as_str()),
         members: v["num_members"].as_i64().unwrap_or(0),
     })
 }
@@ -251,13 +251,18 @@ pub fn parse_counts(v: &Value) -> HashMap<String, Count> {
                 Count {
                     has_unreads: c["has_unreads"].as_bool().unwrap_or(false),
                     mentions: c["mention_count"].as_i64().unwrap_or(0),
-                    last_read: c["last_read"].as_str().unwrap_or("").to_string(),
-                    latest: c["latest"].as_str().unwrap_or("").to_string(),
+                    last_read: real_ts(c["last_read"].as_str()),
+                    latest: real_ts(c["latest"].as_str()),
                 },
             );
         }
     }
     out
+}
+
+/// A `ts` that says something: Slack writes "none yet" as `0000000000.000000`.
+fn real_ts(ts: Option<&str>) -> String {
+    ts.filter(|t| !t.trim_start_matches(['0', '.']).is_empty()).unwrap_or("").to_string()
 }
 
 /// A user group (`@designers`), which a message can name as `<!subteam^S...>`.
@@ -462,7 +467,8 @@ mod tests {
 
     #[test]
     fn a_counts_answer_says_what_is_unread() {
-        let c = parse_counts(&json!({ "channels": [{ "id": "C1", "has_unreads": true, "mention_count": 2 }], "ims": [{ "id": "D1", "has_unreads": false }] }));
+        let c = parse_counts(&json!({ "channels": [{ "id": "C1", "has_unreads": true, "mention_count": 2, "latest": "0000000000.000000", "last_read": "1796216198.460789" }], "ims": [{ "id": "D1", "has_unreads": false }] }));
+        assert_eq!((c["C1"].latest.as_str(), c["C1"].last_read.as_str()), ("", "1796216198.460789"), "Slack's zero is no time at all");
         assert!(c["C1"].has_unreads && c["C1"].mentions == 2);
         assert!(!c["D1"].has_unreads);
     }

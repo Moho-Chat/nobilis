@@ -78,7 +78,7 @@ fn inline(elements: &Value, world: &World) -> String {
                 t = format!("**{t}**");
             }
             if s["italic"].as_bool() == Some(true) {
-                t = format!("_{t}_");
+                t = format!("*{t}*");
             }
             if s["strike"].as_bool() == Some(true) {
                 t = format!("~~{t}~~");
