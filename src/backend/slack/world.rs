@@ -281,6 +281,8 @@ pub struct World {
     pub groups: HashMap<String, UserGroup>,
     /// Conversations the account muted (its `muted_channels` preference).
     pub muted: std::collections::HashSet<String>,
+    /// The messages the account saved for later, by `ts`.
+    pub saved: std::collections::HashSet<String>,
     /// Replies counted under each thread's first message.
     pub replies: HashMap<String, i64>,
 }

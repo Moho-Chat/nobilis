@@ -392,6 +392,21 @@ fn quoted(state: &AppState, buffer_id: &str, root: &str, thread: bool) -> ReplyP
     }
 }
 
+/// A card that quotes a message of this workspace (Slack unfurls a link to one) gets a button that goes to it, where the
+/// account has its conversation.
+fn with_jumps(state: &AppState, account_id: &str, mut embeds: Vec<Embed>) -> Vec<Embed> {
+    for card in embeds.iter_mut() {
+        let Some((channel, ts)) = card.url.as_deref().and_then(super::extra::parse_permalink) else { continue };
+        let Some(buffer) = buffer_of(state, account_id, &channel) else { continue };
+        let mut url = url::Url::parse("moho:jump").expect("a fixed address parses");
+        url.query_pairs_mut().append_pair("buffer", &buffer.id).append_pair("message", &ts);
+        card.kind = Some("quote".into());
+        card.target = Some(ts);
+        card.cta = Some(EmbedLink { label: "Go to the message".into(), url: Some(url.to_string()) });
+    }
+    embeds
+}
+
 /// Records a message of a conversation, as heard live or read from history. Answers whether it was new.
 pub fn record(state: &AppState, handle: &Handle, channel_id: &str, m: &Value) -> bool {
     let Some(ts) = m["ts"].as_str() else { return false };
@@ -411,7 +426,8 @@ pub fn record(state: &AppState, handle: &Handle, channel_id: &str, m: &Value) ->
     let reply = root.map(|r| quoted(state, &buffer.id, r, !broadcast));
     let author = m["user"].as_str().or(m["bot_id"].as_str()).map(str::to_string);
     let style = (!shaped.badges.is_empty()).then_some(crate::model::SenderStyle { color: None, badges: shaped.badges });
-    let recorded = state.runtime.record_message_at(state, account_id, &buffer.name, &buffer.kind, &shaped.from, &shaped.body, shaped.action, "chat", reply, Some(ts.to_string()), shaped.highlight, shaped.avatar, shaped.embeds, shaped.attachments, author, when, None, style);
+    let embeds = with_jumps(state, account_id, shaped.embeds);
+    let recorded = state.runtime.record_message_at(state, account_id, &buffer.name, &buffer.kind, &shaped.from, &shaped.body, shaped.action, "chat", reply, Some(ts.to_string()), shaped.highlight, shaped.avatar, embeds, shaped.attachments, author, when, None, style);
     if !shaped.reactions.is_empty() && state.store.set_reactions(&buffer.id, ts, &shaped.reactions).unwrap_or(false) {
         state.events.emit("reactionsChanged", json!({ "bufferId": buffer.id, "id": ts, "reactions": shaped.reactions }));
     }

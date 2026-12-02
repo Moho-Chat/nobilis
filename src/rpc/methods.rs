@@ -3282,6 +3282,8 @@ pub async fn dispatch(
                 backend::stoat::search::context(state, &handle, &buffer, message_id).await
             } else if let Some(handle) = state.runtime.fluxer_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("fluxer:")) {
                 backend::fluxer::search::context(state, &handle, &buffer, message_id).await
+            } else if let Some(handle) = state.runtime.slack_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("slack:")) {
+                backend::slack::extra::context(state, &handle, &buffer, message_id).await
             } else if let Some(handle) = state.runtime.mattermost_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("mattermost:")) {
                 backend::mattermost::extra::context(state, &handle, &buffer, message_id).await
             } else {
@@ -3330,6 +3332,8 @@ pub async fn dispatch(
                 backend::stoat::search::newer(state, &handle, &buffer, message_id).await
             } else if let Some(handle) = state.runtime.fluxer_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("fluxer:")) {
                 backend::fluxer::search::newer(state, &handle, &buffer, message_id).await
+            } else if let Some(handle) = state.runtime.slack_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("slack:")) {
+                backend::slack::extra::newer(state, &handle, &buffer, message_id).await
             } else if let Some(handle) = state.runtime.mattermost_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("mattermost:")) {
                 backend::mattermost::extra::newer(state, &handle, &buffer, message_id).await
             } else {
@@ -3363,6 +3367,8 @@ pub async fn dispatch(
                 backend::stoat::search::pins(&handle, &buffer).await
             } else if let Some(handle) = state.runtime.fluxer_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("fluxer:")) {
                 backend::fluxer::search::pins(&handle, &buffer).await
+            } else if let Some(handle) = state.runtime.slack_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("slack:")) {
+                backend::slack::extra::pins(&handle, &buffer).await
             } else if let Some(handle) = state.runtime.mattermost_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("mattermost:")) {
                 backend::mattermost::extra::pins(&handle, &buffer).await
             } else {
@@ -3393,6 +3399,8 @@ pub async fn dispatch(
                 backend::telegram::people::reactors(state, &buffer, message_id, emoji).await.map_err(|e| anyhow::anyhow!(e))
             } else if let Some(handle) = state.runtime.fluxer_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("fluxer:")) {
                 backend::fluxer::send::reactors(&handle, &buffer, message_id, emoji).await.map_err(|e| anyhow::anyhow!(e))
+            } else if let Some(handle) = state.runtime.slack_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("slack:")) {
+                backend::slack::extra::reactors(&handle, &buffer, message_id, emoji).await
             } else if let Some(handle) = state.runtime.mattermost_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("mattermost:")) {
                 backend::mattermost::extra::reactors(&handle, message_id, emoji).await
             } else if let Some(handle) = state.runtime.googlechat_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("googlechat:")) {
@@ -3433,6 +3441,8 @@ pub async fn dispatch(
                 backend::telegram::pins::set(state, &buffer, message_id, pinned).await.map_err(|e| anyhow::anyhow!(e))
             } else if let Some(handle) = state.runtime.stoat_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("stoat:")) {
                 backend::stoat::search::set_pinned(&handle, &buffer, message_id, pinned).await
+            } else if let Some(handle) = state.runtime.slack_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("slack:")) {
+                backend::slack::extra::set_pinned(state, &handle, &buffer, message_id, pinned).await
             } else if let Some(handle) = state.runtime.mattermost_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("mattermost:")) {
                 backend::mattermost::extra::set_pinned(state, &handle, &buffer, message_id, pinned).await
             } else if let Some(handle) = state.runtime.fluxer_handle(&buffer.account_id).filter(|_| buffer.account_id.starts_with("fluxer:")) {
@@ -6310,6 +6320,21 @@ pub async fn dispatch(
             }
         }
 
+        // Slack's own search (search.messages), which reads `in:`, `from:`, `has:`, `before:`, `after:` itself.
+        "searchSlackMessages" => {
+            let Some(buffer) = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)).filter(|b| b.account_id.starts_with("slack:")) else {
+                return (None, Some("searchSlackMessages requires a Slack \"bufferId\"".to_string()));
+            };
+            let Some(handle) = state.runtime.slack_handle(&buffer.account_id) else {
+                return (None, Some("that Slack account is not connected".to_string()));
+            };
+            let everywhere = p_str(params, "scope", "room") == "account";
+            match backend::slack::extra::search(state, &handle, (!everywhere).then_some(&buffer), p_str(params, "query", ""), p_i64(params, "limit", 25) as usize).await {
+                Ok(answer) => (Some(answer), None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            }
+        }
+
         // Slack's own verbs (backend/slack): one call, with what to do. `signOut` works on an account that is not connected
         // too (its session may be what is wrong).
         "slack" => {
@@ -6343,6 +6368,28 @@ pub async fn dispatch(
                         serde_json::json!({ "bufferId": backend::slack::people::open_with(state, &handle, &users).await? })
                     }
                     "workspace" => backend::slack::events::workspace_facts(&handle),
+                    "search" => backend::slack::extra::search(state, &handle, buffer.as_ref(), p_str(params, "query", ""), p_i64(params, "limit", 50) as usize).await?,
+                    "searchFiles" => backend::slack::extra::search_files(&handle, p_str(params, "query", "")).await?,
+                    "saved" => backend::slack::extra::saved(state, &handle).await?,
+                    "setSaved" => {
+                        let b = buffer.clone().ok_or_else(|| anyhow::anyhow!("setSaved needs a Slack \"bufferId\""))?;
+                        backend::slack::extra::set_saved(&handle, &b, p_str(params, "messageId", ""), p_bool(params, "saved", true)).await?;
+                        serde_json::json!({ "ok": true })
+                    }
+                    "bookmarks" => backend::slack::extra::bookmarks(&handle, &buffer.clone().ok_or_else(|| anyhow::anyhow!("bookmarks needs a Slack \"bufferId\""))?).await?,
+                    "setBookmark" => {
+                        let b = buffer.clone().ok_or_else(|| anyhow::anyhow!("setBookmark needs a Slack \"bufferId\""))?;
+                        backend::slack::extra::set_bookmark(&handle, &b, p_str_opt(params, "id"), p_str(params, "title", ""), p_str(params, "link", ""), p_bool(params, "remove", false)).await?;
+                        serde_json::json!({ "ok": true })
+                    }
+                    "permalink" => {
+                        let b = buffer.clone().ok_or_else(|| anyhow::anyhow!("permalink needs a Slack \"bufferId\""))?;
+                        serde_json::json!({ "url": backend::slack::extra::permalink(&handle, &b, p_str(params, "messageId", "")).await? })
+                    }
+                    "deleteFile" => {
+                        backend::slack::extra::delete_file(&handle, p_str(params, "fileId", "")).await?;
+                        serde_json::json!({ "ok": true })
+                    }
                     "openDm" => serde_json::json!({ "bufferId": backend::slack::people::open_dm(state, &handle, p_str(params, "user", "")).await? }),
                     other => anyhow::bail!("there is no Slack action called {other}"),
                 })

@@ -492,6 +492,27 @@ pub fn handle(state: &AppState, handle: &Handle, event: &Value) -> Outcome {
                 later(state, handle, move |state, handle| async move { fetch_conversation(&state, &handle, &id).await });
             }
         }
+        "pin_added" | "pin_removed" => {
+            if let Some(buffer) = messages::buffer_of(state, account_id, &channel_of()) {
+                super::extra::announce_pins(state, handle, &buffer);
+            }
+        }
+        "star_added" | "star_removed" | "saved_item_added" | "saved_item_removed" | "saved_item_changed" => {
+            let ts = event["item"]["message"]["ts"].as_str().or(event["item"]["ts"].as_str()).or(event["ts"].as_str()).map(str::to_string);
+            if let Some(ts) = ts {
+                let added = kind.ends_with("added");
+                {
+                    let mut world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+                    if added {
+                        world.saved.insert(ts);
+                    } else if kind.ends_with("removed") {
+                        world.saved.remove(&ts);
+                    }
+                }
+                let ids: Vec<String> = handle.world.lock().unwrap_or_else(|e| e.into_inner()).saved.iter().cloned().collect();
+                state.events.emit("slackSaved", json!({ "accountId": account_id, "ids": ids }));
+            }
+        }
         "emoji_changed" => later(state, handle, |state, handle| async move { super::emoji::load(&state, &handle).await }),
         "pref_change" => {
             if event["name"].as_str() == Some("muted_channels") {
