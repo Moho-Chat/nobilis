@@ -6397,6 +6397,18 @@ pub async fn dispatch(
                         backend::slack::extra::delete_file(&handle, p_str(params, "fileId", "")).await?;
                         serde_json::json!({ "ok": true })
                     }
+                    "settings" => backend::slack::manage::settings(&handle, &buffer.clone().ok_or_else(|| anyhow::anyhow!("settings needs a Slack \"bufferId\""))?).await?,
+                    "change" => {
+                        let b = buffer.clone().ok_or_else(|| anyhow::anyhow!("change needs a Slack \"bufferId\""))?;
+                        backend::slack::manage::change(state, &handle, &b, p_str(params, "what", ""), p_str(params, "value", "")).await?;
+                        backend::slack::manage::settings(&handle, &b).await?
+                    }
+                    "groups" => backend::slack::manage::groups(&handle).await?,
+                    "changeGroup" => {
+                        backend::slack::manage::change_group(&handle, p_str(params, "do", ""), p_str(params, "groupId", ""), params).await?;
+                        backend::slack::manage::groups(&handle).await?
+                    }
+                    "autocomplete" => backend::slack::manage::complete(&handle, p_str(params, "query", ""), p_bool(params, "channels", false)),
                     "profile" => backend::slack::own::profile(&handle).await?,
                     "setProfile" => {
                         backend::slack::own::set_profile(state, &handle, params).await?;

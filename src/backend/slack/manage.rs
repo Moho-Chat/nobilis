@@ -107,6 +107,185 @@ pub async fn create(state: &AppState, handle: &Handle, name: &str, private: bool
     messages::buffer_of(state, &handle.account_id, &id).map(|b| b.id).ok_or_else(|| anyhow!("the channel did not come up"))
 }
 
+/// A conversation's settings, read fresh: what it is called and says, what it is, who made it, how many are in it, and
+/// what the account may try (Slack has the last word, and says no in words).
+pub async fn settings(handle: &Handle, buffer: &Buffer) -> Result<Value> {
+    let id = buffer.remote_id.clone().ok_or_else(|| anyhow!("this is not a Slack conversation"))?;
+    let v = handle.api.call("conversations.info", &[("channel", id.clone()), ("include_num_members", "true".into())]).await.map_err(|e| anyhow!("{e}"))?;
+    let c = &v["channel"];
+    let parsed = world::parse_conversation(c).ok_or_else(|| anyhow!("Slack did not describe it"))?;
+    let (me, creator) = {
+        let w = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+        (w.me().cloned().unwrap_or_default(), c["creator"].as_str().map(|u| w.name_of(u)))
+    };
+    let admin = me.admin || me.owner || me.primary_owner;
+    let guest = me.restricted || me.ultra_restricted;
+    let channel = !parsed.is_personal();
+    let made_it = c["creator"].as_str() == Some(me.id.as_str());
+    Ok(json!({
+        "id": id,
+        "name": parsed.name,
+        "topic": parsed.topic,
+        "purpose": parsed.purpose,
+        "kind": match parsed.kind { Kind::Public => "public", Kind::Private => "private", Kind::Im => "im", Kind::Mpim => "mpim" },
+        "archived": parsed.archived,
+        "general": parsed.general,
+        "shared": parsed.ext_shared,
+        "members": c["num_members"].as_i64(),
+        "creator": creator,
+        "created": parsed.created,
+        "powers": {
+            "rename": channel && !guest && !parsed.general || admin && channel,
+            "topic": !guest,
+            "archive": channel && !parsed.general && (admin || made_it),
+            "invite": channel && !guest && !parsed.archived,
+            "remove": channel && !parsed.general && (admin || made_it || parsed.kind == Kind::Private && !guest),
+        },
+    }))
+}
+
+/// One change to a conversation's settings: `rename`, `topic`, `purpose`, `archive`, `unarchive`, `invite` (people by id
+/// or handle, comma-separated) or `remove` (one person).
+pub async fn change(state: &AppState, handle: &Handle, buffer: &Buffer, what: &str, value: &str) -> Result<()> {
+    let id = buffer.remote_id.clone().ok_or_else(|| anyhow!("this is not a Slack conversation"))?;
+    let call = |method: &'static str, args: Vec<(&'static str, String)>| async move { handle.api.call(method, &args).await.map_err(|e| anyhow!("{e}")) };
+    match what {
+        "rename" => {
+            call("conversations.rename", vec![("channel", id.clone()), ("name", channel_name(value)?)]).await?;
+        }
+        "topic" => {
+            call("conversations.setTopic", vec![("channel", id.clone()), ("topic", value.chars().take(250).collect())]).await?;
+        }
+        "purpose" => {
+            call("conversations.setPurpose", vec![("channel", id.clone()), ("purpose", value.chars().take(250).collect())]).await?;
+        }
+        "archive" => {
+            call("conversations.archive", vec![("channel", id.clone())]).await?;
+        }
+        "unarchive" => {
+            call("conversations.unarchive", vec![("channel", id.clone())]).await?;
+        }
+        "invite" => {
+            let mut ids = Vec::new();
+            for who in value.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+                ids.push(user_id_of(handle, who).await?);
+            }
+            if ids.is_empty() {
+                bail!("name somebody to invite");
+            }
+            call("conversations.invite", vec![("channel", id.clone()), ("users", ids.join(","))]).await?;
+        }
+        "remove" => {
+            let user = user_id_of(handle, value).await?;
+            call("conversations.kick", vec![("channel", id.clone()), ("user", user)]).await?;
+        }
+        other => bail!("there is no Slack setting called {other}"),
+    }
+    // Read back, so the sidebar and header say what Slack now has.
+    events::fetch_conversation(state, handle, &id).await;
+    Ok(())
+}
+
+/// Somebody by id, handle, display name or email.
+async fn user_id_of(handle: &Handle, who: &str) -> Result<String> {
+    let who = who.trim().trim_start_matches('@');
+    if world::is_slack_id(who) {
+        return Ok(who.to_string());
+    }
+    let lower = who.to_lowercase();
+    let found = handle.world.lock().unwrap_or_else(|e| e.into_inner()).users.values().find(|u| !u.deleted && (u.name.to_lowercase() == lower || u.display_name.to_lowercase() == lower || u.real_name.to_lowercase() == lower)).map(|u| u.id.clone());
+    if let Some(id) = found {
+        return Ok(id);
+    }
+    if who.contains('@') {
+        let v = handle.api.call("users.lookupByEmail", &[("email", who.to_string())]).await.map_err(|e| anyhow!("{e}"))?;
+        return v["user"]["id"].as_str().map(str::to_string).ok_or_else(|| anyhow!("nobody in this workspace has that email"));
+    }
+    bail!("nobody in this workspace is called {who}")
+}
+
+/// The workspace's user groups (`@designers`), disabled ones too, with their people.
+pub async fn groups(handle: &Handle) -> Result<Value> {
+    let v = handle.api.call("usergroups.list", &[("include_users", "true".into()), ("include_disabled", "true".into()), ("include_count", "true".into())]).await.map_err(|e| anyhow!("{e}"))?;
+    let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+    let list: Vec<Value> = v["usergroups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|g| {
+            let people: Vec<Value> = g["users"].as_array().into_iter().flatten().filter_map(|u| u.as_str()).map(|u| json!({ "id": u, "name": world.name_of(u) })).collect();
+            json!({ "id": g["id"], "name": g["name"], "handle": g["handle"], "description": g["description"], "disabled": g["date_delete"].as_i64().unwrap_or(0) > 0, "people": people })
+        })
+        .collect();
+    Ok(json!({ "groups": list }))
+}
+
+/// Makes a user group, changes one, turns one off or on, or sets who is in it. `what` is `create`, `update`,
+/// `disable`, `enable` or `people` (ids, handles or names, comma-separated).
+pub async fn change_group(handle: &Handle, what: &str, id: &str, fields: &Value) -> Result<()> {
+    let text = |k: &str| fields[k].as_str().unwrap_or("").trim().to_string();
+    let call = |method: &'static str, args: Vec<(&'static str, String)>| async move { handle.api.call(method, &args).await.map_err(|e| anyhow!("{e}")) };
+    match what {
+        "create" => {
+            if text("name").is_empty() {
+                bail!("a group needs a name");
+            }
+            let mut args = vec![("name", text("name"))];
+            if !text("handle").is_empty() {
+                args.push(("handle", text("handle").trim_start_matches('@').to_string()));
+            }
+            if !text("description").is_empty() {
+                args.push(("description", text("description")));
+            }
+            call("usergroups.create", args).await?;
+        }
+        "update" => {
+            let mut args = vec![("usergroup", id.to_string())];
+            for k in ["name", "handle", "description"] {
+                if fields[k].is_string() {
+                    args.push((if k == "name" { "name" } else if k == "handle" { "handle" } else { "description" }, text(k).trim_start_matches('@').to_string()));
+                }
+            }
+            call("usergroups.update", args).await?;
+        }
+        "disable" => {
+            call("usergroups.disable", vec![("usergroup", id.to_string())]).await?;
+        }
+        "enable" => {
+            call("usergroups.enable", vec![("usergroup", id.to_string())]).await?;
+        }
+        "people" => {
+            let mut ids = Vec::new();
+            for who in text("people").split(',').map(str::trim).filter(|w| !w.is_empty()) {
+                ids.push(user_id_of(handle, who).await?);
+            }
+            if ids.is_empty() {
+                bail!("a group needs somebody in it (Slack will not leave one empty)");
+            }
+            call("usergroups.users.update", vec![("usergroup", id.to_string()), ("users", ids.join(","))]).await?;
+        }
+        other => bail!("there is no group change called {other}"),
+    }
+    Ok(())
+}
+
+/// Who and what an `@` or `#` being typed could name: people (by handle, display or full name), the workspace's user
+/// groups, and channels.
+pub fn complete(handle: &Handle, query: &str, channels: bool) -> Value {
+    let q = query.trim_start_matches(['@', '#']).to_lowercase();
+    let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+    if channels {
+        let mut list: Vec<Value> = world.conversations.values().filter(|c| !c.is_personal() && c.name.contains(&q)).map(|c| json!({ "id": c.id, "name": c.name, "kind": "channel" })).collect();
+        list.truncate(20);
+        return json!(list);
+    }
+    let mut people: Vec<&world::User> = world.users.values().filter(|u| !u.deleted && [&u.name, &u.display_name, &u.real_name].iter().any(|n| n.to_lowercase().contains(&q))).collect();
+    people.sort_by_key(|u| (!u.name.to_lowercase().starts_with(&q), u.shown().to_lowercase()));
+    let mut list: Vec<Value> = people.into_iter().take(20).map(|u| json!({ "id": u.id, "username": u.name, "name": u.shown(), "kind": "user", "avatarUrl": u.image.as_deref().and_then(|i| super::media::public(&handle.account_id, super::media::AVATARS, i)) })).collect();
+    list.extend(world.groups.values().filter(|g| g.handle.contains(&q)).take(10).map(|g| json!({ "id": g.id, "username": g.handle, "name": format!("@{} (group of {})", g.handle, g.users.len()), "kind": "group" })));
+    json!(list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
