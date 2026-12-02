@@ -87,6 +87,7 @@ pub async fn add(state: &AppState, token: &str, cookie: &str, url: Option<&str>,
         cookie,
         method: kind.to_string(),
         use_tor,
+        unfurl: true,
         ..Default::default()
     };
     let saved = state.accounts.add_slack(config)?;

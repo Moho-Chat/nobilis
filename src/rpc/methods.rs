@@ -6368,6 +6368,27 @@ pub async fn dispatch(
             let action = p_str(params, "action", "");
             let buffer = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)).filter(|b| b.account_id.starts_with("slack:"));
             let account = buffer.as_ref().map(|b| b.account_id.clone()).or_else(|| p_str_opt(params, "accountId").map(str::to_string)).unwrap_or_default();
+            // The account's own choices here, kept in its record (connected or not).
+            if action == "options" || action == "setOptions" {
+                if action == "setOptions" {
+                    let unfurl = params.get("unfurl").and_then(|v| v.as_bool());
+                    let dnd = params.get("dndMinutes").and_then(|v| v.as_i64());
+                    if let Err(e) = state.accounts.mutate_slack(&account, |a| {
+                        if let Some(u) = unfurl {
+                            a.unfurl = u;
+                        }
+                        if let Some(m) = dnd {
+                            a.dnd_minutes = m.clamp(0, 60 * 24 * 7);
+                        }
+                    }) {
+                        return (None, Some(format!("{e:#}")));
+                    }
+                }
+                let Some(a) = state.accounts.get_slack(&account) else {
+                    return (None, Some("no such Slack account".to_string()));
+                };
+                return (Some(serde_json::json!({ "unfurl": a.unfurl, "dndMinutes": a.dnd_minutes, "method": a.method, "url": a.url, "team": a.team_name, "enterprise": a.enterprise_id, "username": a.username, "routed": a.use_tor })), None);
+            }
             if action == "signOut" {
                 let Some(config) = state.accounts.get_slack(&account) else {
                     return (None, Some("no such Slack account".to_string()));

@@ -835,6 +835,12 @@ pub struct SlackAccountConfig {
     /// Strict routing: everything the window loads for this account's conversations goes through the route too.
     #[serde(default)]
     pub strict_route: bool,
+    /// Whether a message sent with a link asks Slack to show the link's preview (Slack's own default is to).
+    #[serde(default = "default_true")]
+    pub unfurl: bool,
+    /// How long moho's Do not disturb pauses Slack's notifications for, in minutes (0: a day).
+    #[serde(default)]
+    pub dnd_minutes: i64,
 }
 
 impl std::fmt::Debug for SlackAccountConfig {
@@ -1697,6 +1703,8 @@ impl AccountStore {
         {
             let mut slack = self.slack.lock().unwrap();
             if let Some(old) = slack.get(&id) {
+                config.unfurl = old.unfurl;
+                config.dnd_minutes = old.dnd_minutes;
                 config.strict_route |= old.strict_route;
                 config.use_tor |= old.use_tor;
                 if config.display_name.is_none() {

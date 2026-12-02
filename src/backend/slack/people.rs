@@ -231,7 +231,8 @@ pub fn presence_event(state: &AppState, handle: &Handle, event: &Value) {
 /// not disturb is Slack's snooze, for a day; any other status ends a snooze.
 pub async fn apply_status(state: &AppState, handle: &Handle, status: &str, text: Option<&str>) -> Result<()> {
     if status == "dnd" {
-        super::own::snooze(state, handle, 24 * 60).await?;
+        let minutes = state.accounts.get_slack(&handle.account_id).map(|a| a.dnd_minutes).filter(|m| *m > 0).unwrap_or(24 * 60);
+        super::own::snooze(state, handle, minutes).await?;
     } else if matches!(status, "online" | "idle" | "away" | "offline" | "invisible") {
         let snoozing = {
             let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());

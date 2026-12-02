@@ -74,7 +74,8 @@ pub async fn send(state: &AppState, buffer: &Buffer, body: &str, reply_to: Optio
         }
         return Ok(());
     }
-    let mut args = vec![("channel", channel.clone()), ("text", outgoing(&handle, body)), ("link_names", "true".into()), ("unfurl_links", "true".into())];
+    let unfurl = state.accounts.get_slack(&buffer.account_id).is_none_or(|a| a.unfurl);
+    let mut args = vec![("channel", channel.clone()), ("text", outgoing(&handle, body)), ("link_names", "true".into()), ("unfurl_links", unfurl.to_string()), ("unfurl_media", unfurl.to_string())];
     if let Some(root) = thread_of(state, buffer, reply_to) {
         args.push(("thread_ts", root));
         if broadcast {
