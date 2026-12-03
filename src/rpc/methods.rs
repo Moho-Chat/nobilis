@@ -3646,6 +3646,7 @@ pub async fn dispatch(
                 .chain(state.runtime.all_stoat_handles().into_iter().flat_map(|h| backend::stoat::events::ringing(state, &h)))
                 .chain(state.runtime.all_mattermost_handles().into_iter().flat_map(|h| backend::mattermost::calls::ringing(state, &h)))
                 .chain(state.runtime.all_fluxer_handles().into_iter().flat_map(|h| backend::fluxer::voice::ringing(state, &h)))
+                .chain(state.runtime.all_slack_handles().into_iter().flat_map(|h| backend::slack::huddles::ringing(state, &h)))
                 .collect();
             (Some(Value::Array(calls)), None)
         }
@@ -6400,7 +6401,7 @@ pub async fn dispatch(
                     return (None, Some("no such Slack account".to_string()));
                 };
                 return match backend::slack::login::sign_out(&config).await {
-                    Ok(_) => {
+                    Ok(()) => {
                         state.runtime.reset_connection(&account);
                         state.runtime.clear_slack_handle(&account);
                         state.runtime.set_conn_state(state, &account, crate::runtime::ConnState::AuthFailed, Some("Signed out of Slack. Sign in again from Accounts."));
@@ -6449,6 +6450,12 @@ pub async fn dispatch(
                         let b = buffer.clone().ok_or_else(|| anyhow::anyhow!("change needs a Slack \"bufferId\""))?;
                         backend::slack::manage::change(state, &handle, &b, p_str(params, "what", ""), p_str(params, "value", "")).await?;
                         backend::slack::manage::settings(&handle, &b).await?
+                    }
+                    "huddleJoin" => backend::slack::huddles::join(&handle, &buffer.clone().ok_or_else(|| anyhow::anyhow!("huddleJoin needs a Slack \"bufferId\""))?).await?,
+                    "huddleLeave" => {
+                        let b = buffer.clone().ok_or_else(|| anyhow::anyhow!("huddleLeave needs a Slack \"bufferId\""))?;
+                        backend::slack::huddles::leave(&handle, &b, p_str(params, "roomId", ""), p_str(params, "attendeeId", "")).await;
+                        serde_json::json!({ "ok": true })
                     }
                     "scheduled" => backend::slack::later::scheduled(state, &handle).await?,
                     "schedule" => backend::slack::later::schedule(&handle, &buffer.clone().ok_or_else(|| anyhow::anyhow!("schedule needs a Slack \"bufferId\""))?, p_str(params, "text", ""), p_i64(params, "at", 0), p_str_opt(params, "threadId")).await?,

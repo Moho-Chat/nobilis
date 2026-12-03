@@ -3,13 +3,14 @@
 //! Slack says a huddle started, changed and ended over the websocket (`sh_room_join`, `sh_room_update`,
 //! `sh_room_leave`), each with the room: its conversations, who is in it, whose camera and screen are on, and the thread
 //! its chat is kept in. That is drawn as the conversation's call (the window's list of who is in a call beside it).
-//! Joining one with sound and pictures is Slack's own media service (its "free_willy" backend), which moho does not
-//! speak; the huddle opens in Slack's web app instead. A call made with another app (Zoom, Meet, Teams) is a card with
-//! its link.
+//! Its sound and pictures are an Amazon Chime meeting: `rooms.join` hands out the meeting and this account's place in it,
+//! and the window joins with Amazon's own client library (`lib/slackhuddle.ts`). A huddle in a direct message rings. A
+//! call made with another app (Zoom, Meet, Teams) is a card with its link.
 
 use super::{media, messages, Handle};
 use crate::model::{Embed, EmbedLink};
 use crate::state::AppState;
+use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -70,6 +71,90 @@ pub fn members(handle: &Handle, channel: &str) -> Vec<Value> {
 pub fn all_members(state: &AppState, handle: &Handle) -> Vec<(String, Value)> {
     let channels: Vec<String> = rooms().lock().unwrap_or_else(|e| e.into_inner()).get(&handle.account_id).map(|r| r.keys().cloned().collect()).unwrap_or_default();
     channels.into_iter().filter_map(|c| messages::buffer_of(state, &handle.account_id, &c).map(|b| (b.id, Value::Array(members(handle, &c))))).collect()
+}
+
+/// How long a direct message's huddle rings before it is only shown.
+const RINGS_FOR: i64 = 45;
+
+/// The conversations ringing now, by account.
+fn ringing_set() -> &'static Mutex<std::collections::HashSet<(String, String)>> {
+    static R: OnceLock<Mutex<std::collections::HashSet<(String, String)>>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// The conversations ringing now, for a window that opens in the middle of it.
+pub fn ringing(state: &AppState, handle: &Handle) -> Vec<Value> {
+    let all: Vec<String> = ringing_set().lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(a, _)| *a == handle.account_id).map(|(_, c)| c.clone()).collect();
+    all.into_iter().filter_map(|c| messages::buffer_of(state, &handle.account_id, &c).map(|b| json!({ "accountId": handle.account_id, "bufferId": b.id, "channelId": c, "ringing": true }))).collect()
+}
+
+/// Rings for a direct message's huddle just begun by the other person, or stops.
+fn ring(state: &AppState, handle: &Handle, channel: &str) {
+    let room = rooms().lock().unwrap_or_else(|e| e.into_inner()).get(&handle.account_id).and_then(|r| r.get(channel).cloned());
+    let wanted = {
+        let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+        let personal = world.conversations.get(channel).is_some_and(|c| c.is_personal());
+        personal && room.is_some_and(|r| !r.participants.contains(&world.own_id) && chrono::Utc::now().timestamp() - r.started < RINGS_FOR)
+    };
+    let key = (handle.account_id.clone(), channel.to_string());
+    let changed = {
+        let mut set = ringing_set().lock().unwrap_or_else(|e| e.into_inner());
+        if wanted { set.insert(key) } else { set.remove(&key) }
+    };
+    if !changed {
+        return;
+    }
+    if let Some(buffer) = messages::buffer_of(state, &handle.account_id, channel) {
+        state.events.emit("incomingCall", json!({ "accountId": handle.account_id, "bufferId": buffer.id, "channelId": channel, "ringing": wanted }));
+    }
+    if wanted {
+        let (state, handle, channel) = (state.clone(), handle.clone(), channel.to_string());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(RINGS_FOR as u64 + 1)).await;
+            ring(&state, &handle, &channel);
+        });
+    }
+}
+
+/// Where the nearest of Amazon's media servers is, as its own client asks; nothing where it does not say.
+async fn region(handle: &Handle) -> String {
+    let router = crate::net::route::router();
+    let client = router.client_if("slack", router.routed(&handle.account_id), |b| b.user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))).timeout(std::time::Duration::from_secs(60)));
+    let asked = client.get("https://nearest-media-region.l.chime.aws").timeout(std::time::Duration::from_secs(4)).send().await;
+    let Ok(answer) = asked else { return String::new() };
+    let said: Value = answer.json().await.unwrap_or(Value::Null);
+    said["region"].as_str().filter(|r| r.len() < 20 && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).unwrap_or("").to_string()
+}
+
+/// Joins a conversation's huddle, starting one where there is none: the meeting, and this account's place in it.
+pub async fn join(handle: &Handle, buffer: &crate::model::Buffer) -> Result<Value> {
+    // A call's media goes straight to Amazon, around Tor: refused, as every service's calls are.
+    if let Some(why) = crate::net::route::router().call_refusal(&handle.account_id) {
+        bail!("{why}");
+    }
+    let channel = buffer.remote_id.clone().ok_or_else(|| anyhow!("this is not a Slack conversation"))?;
+    // Slack seats an account once, so joining here takes the huddle over from its other device. The probe, which may
+    // have one account only, asks for a seat beside the other.
+    let beside = std::env::var_os("NOBILIS_HUDDLE_BESIDE").is_some();
+    let v = handle.api.call("rooms.join", &[("channel_id", channel), ("regions", region(handle).await), ("multidevice", beside.to_string())]).await.map_err(|e| anyhow!("{e}"))?;
+    let mut meeting = v["call"]["free_willy"]["meeting"].clone();
+    let attendee = v["call"]["free_willy"]["attendee"].clone();
+    if !meeting.is_object() || !attendee.is_object() {
+        bail!("Slack did not say how to join the huddle");
+    }
+    // Where the library would send Amazon a record of the call (devices, timings): with no address, it sends none.
+    if let Some(place) = meeting["MediaPlacement"].as_object_mut() {
+        place.remove("EventIngestionUrl");
+    }
+    Ok(json!({ "meeting": meeting, "attendee": attendee, "roomId": v["call"]["call_id"] }))
+}
+
+/// Says this account left. The meeting itself says so too, and a workspace may not take this: no failure is one.
+pub async fn leave(handle: &Handle, buffer: &crate::model::Buffer, room: &str, attendee: &str) {
+    let Some(channel) = buffer.remote_id.clone() else { return };
+    if let Err(e) = handle.api.call("rooms.leave", &[("channel_id", channel), ("call_id", room.to_string()), ("attendee_id", attendee.to_string()), ("reason", "user_initiated".into())]).await {
+        tracing::debug!("slack[{}]: leaving a huddle: {e}", handle.account_id);
+    }
 }
 
 /// `sh_room_join`, `sh_room_update`, `sh_room_leave`: the room as it now is, in each of its conversations.
@@ -136,6 +221,7 @@ fn tell(state: &AppState, handle: &Handle, channels: &[String]) {
         if let Some(buffer) = messages::buffer_of(state, &handle.account_id, c) {
             state.events.emit("stoatVoice", json!({ "accountId": handle.account_id, "bufferId": buffer.id, "members": members(handle, c) }));
         }
+        ring(state, handle, c);
     }
 }
 
@@ -151,7 +237,11 @@ pub fn huddle_card(handle: &Handle, channel: &str, m: &Value) -> Option<Embed> {
         return None;
     }
     let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
-    let ended = room["has_ended"].as_bool().unwrap_or(false) || room["date_end"].as_i64().unwrap_or(0) > 0;
+    // Slack leaves a room everybody left unended for a while: with nobody in it, it is over - but it says so too of one
+    // begun this moment.
+    let begun = room["date_start"].as_i64().unwrap_or(0);
+    let deserted = room["participants"].as_array().is_some_and(|p| p.is_empty()) && chrono::Utc::now().timestamp() - begun > 60;
+    let ended = deserted || room["has_ended"].as_bool().unwrap_or(false) || room["date_end"].as_i64().unwrap_or(0) > 0;
     let who: Vec<String> = room["participant_history"].as_array().or(room["participants"].as_array()).into_iter().flatten().filter_map(|u| u.as_str()).map(|u| world.name_of(u)).collect();
     let length = match (room["date_start"].as_i64(), room["date_end"].as_i64()) {
         (Some(a), Some(b)) if b > a => Some(format!("{} min", ((b - a) + 59) / 60)),

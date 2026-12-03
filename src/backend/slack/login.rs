@@ -15,7 +15,6 @@ use super::api::{Api, ApiError, Session};
 use crate::accounts::SlackAccountConfig;
 use crate::state::AppState;
 use anyhow::{anyhow, bail, Result};
-use serde_json::Value;
 
 /// What kind of token this is, by its prefix.
 pub fn token_kind(token: &str) -> Option<&'static str> {
@@ -97,9 +96,13 @@ pub async fn add(state: &AppState, token: &str, cookie: &str, url: Option<&str>,
 
 /// Signs the session out at Slack (`auth.revoke`): asked for by the person, never done behind their back. A pasted token
 /// is revoked only when they say so, since it belongs to their app.
-pub async fn sign_out(config: &SlackAccountConfig) -> Result<Value> {
+/// A session Slack has already ended is signed out already.
+pub async fn sign_out(config: &SlackAccountConfig) -> Result<()> {
     let api = Api::new(&config.account_id(), &config.url, config.session());
-    api.call("auth.revoke", &[]).await.map_err(|e| anyhow!("{e}"))
+    match api.call("auth.revoke", &[]).await {
+        Ok(_) | Err(ApiError::Unauthorized(_)) => Ok(()),
+        Err(e) => Err(anyhow!("{e}")),
+    }
 }
 
 #[cfg(test)]

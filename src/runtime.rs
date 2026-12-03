@@ -4745,6 +4745,11 @@ impl Runtime {
         self.rocketchat_handles.lock().unwrap().get(account_id).cloned()
     }
 
+    /// Every connected Slack account.
+    pub fn all_slack_handles(&self) -> Vec<crate::backend::slack::Handle> {
+        self.slack_handles.lock().unwrap().values().cloned().collect()
+    }
+
     pub fn set_slack_handle(&self, account_id: &str, handle: crate::backend::slack::Handle) {
         self.slack_handles.lock().unwrap().insert(account_id.to_string(), handle);
     }
