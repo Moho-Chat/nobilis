@@ -513,6 +513,8 @@ pub async fn learn_people(handle: &Handle, messages: &[Value]) {
         for m in messages {
             let mut ids: Vec<String> = m["user"].as_str().map(|u| vec![u.to_string()]).unwrap_or_default();
             ids.extend(m["reply_users"].as_array().into_iter().flatten().filter_map(|u| u.as_str().map(str::to_string)));
+            // Who added somebody who joined.
+            ids.extend(m["inviter"].as_str().map(str::to_string));
             // Those named in the words: `<@U...>`.
             let text = m["text"].as_str().unwrap_or("");
             let mut rest = text;
