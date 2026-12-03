@@ -1012,6 +1012,9 @@ pub async fn dispatch(
         "removeAccount" => match p_str_opt(params, "accountId") {
             None => (None, Some("no such account".to_string())),
             Some(id) => {
+                if id.starts_with("slack:") && !p_bool(params, "gone", false) {
+                    backend::slack::workspaces::removed(state, id);
+                }
                 // Stops a live connection OR cancels one still stuck
                 // connecting - either way, don't leave an orphaned task
                 // running against an account we're about to delete.
@@ -6327,6 +6330,9 @@ pub async fn dispatch(
             let use_tor = p_bool(params, "useTor", false);
             match backend::slack::login::add(state, token, p_str(params, "cookie", ""), p_str(params, "appToken", ""), p_str_opt(params, "url"), use_tor).await {
                 Ok(saved) => {
+                    if let Err(e) = backend::slack::workspaces::signed_in(state, &saved, p_str(params, "jar", "")) {
+                        return (None, Some(format!("{e:#}")));
+                    }
                     let account = crate::accounts::slack_account_to_json(&saved, "connecting");
                     backend::slack::spawn(state.clone(), saved);
                     (Some(serde_json::json!({ "account": account })), None)

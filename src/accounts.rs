@@ -826,6 +826,16 @@ pub struct SlackAccountConfig {
     /// app made today to the app (Socket Mode), not to the person. Empty for a browser session.
     #[serde(default)]
     pub app_token: String,
+    /// The sign-in's other cookies, by which Slack knows the email confirmed there and lists its workspaces
+    /// (backend/slack/workspaces.rs). As private as the session.
+    #[serde(default)]
+    pub jar: String,
+    /// Slack has listed this workspace among its person's, so its absence means something.
+    #[serde(default)]
+    pub listed: bool,
+    /// Workspaces of the same sign-in the person removed here.
+    #[serde(default)]
+    pub left_out: Vec<String>,
     /// How the account signed in: `browser` or `token`. A browser session was made here and is signed out at Slack when
     /// the person asks; a pasted token belongs to their app and is left alone.
     #[serde(default)]
@@ -1712,6 +1722,7 @@ impl AccountStore {
                 config.dnd_minutes = old.dnd_minutes;
                 config.strict_route |= old.strict_route;
                 config.use_tor |= old.use_tor;
+                config.listed |= old.listed;
                 if config.display_name.is_none() {
                     config.display_name = old.display_name.clone();
                 }

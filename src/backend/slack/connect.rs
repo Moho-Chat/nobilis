@@ -67,6 +67,10 @@ async fn run_with_retry(state: &AppState, account_id: &str) {
         let Some(config) = state.accounts.get_slack(account_id) else { return };
         let detail = match run(state, &config, account_id, &mut world).await {
             Ok(Ending::SignInAgain(why)) => {
+                if super::workspaces::no_longer_in(state, &config).await {
+                    super::workspaces::take_away(state, account_id);
+                    return;
+                }
                 tracing::info!("slack[{account_id}]: stopped: {why}");
                 state.runtime.set_conn_state(state, account_id, ConnState::AuthFailed, Some(&format!("{why}. Sign in to Slack again from Accounts.")));
                 return;
@@ -79,6 +83,10 @@ async fn run_with_retry(state: &AppState, account_id: &str) {
             Ok(Ending::Closed { at_once: false }) => "connection ended".to_string(),
             Err(e) => match e.downcast_ref::<ApiError>() {
                 Some(ApiError::Unauthorized(why)) => {
+                    if super::workspaces::no_longer_in(state, &config).await {
+                        super::workspaces::take_away(state, account_id);
+                        return;
+                    }
                     let words = super::api::ended_words(why);
                     tracing::info!("slack[{account_id}]: stopped: {why}");
                     state.runtime.set_conn_state(state, account_id, ConnState::AuthFailed, Some(&format!("{words}. Sign in to Slack again from Accounts.")));
@@ -199,6 +207,7 @@ async fn run(state: &AppState, config: &SlackAccountConfig, account_id: &str, ca
                         state.runtime.set_conn_state(state, account_id, ConnState::Connected, None);
                         super::people::subscribe_presence(state, &handle);
                         super::people::here(state, &handle);
+                        super::workspaces::keep_up(state, account_id);
                         tracing::info!("slack[{account_id}]: connected{}", if resumed { " again" } else { "" });
                     }
                     // Socket Mode's own: the connection is about to be moved, or the app's was switched off.
@@ -250,6 +259,7 @@ async fn run(state: &AppState, config: &SlackAccountConfig, account_id: &str, ca
                     super::people::subscribe_presence(state, &handle);
                 }
                 super::people::here(state, &handle);
+                super::workspaces::keep_up(state, account_id);
                 let ping = if through_app { Ws::Ping(Default::default()) } else { Ws::text(json!({ "id": next_id, "type": "ping" }).to_string()) };
                 sink.send(ping).await.context("pinging")?;
                 next_id += 1;
