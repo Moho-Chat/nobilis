@@ -740,7 +740,8 @@ pub async fn dispatch(
                         }
                     }
                     // Slack's history is paged by `ts`, going back from the oldest held.
-                    if buffer.account_id.starts_with("slack:") {
+                    // Opening one already held is left to the catch-up made on connecting (backend/slack/events.rs).
+                    if buffer.account_id.starts_with("slack:") && (before > 0 || !state.store.has_messages(buffer_id).unwrap_or(true)) {
                         if let Some(handle) = state.runtime.slack_handle(&buffer.account_id) {
                             let cursor = if before > 0 { state.store.oldest_msg_id(buffer_id).ok().flatten() } else { None };
                             if let Err(e) = backend::slack::messages::history(state, &handle, &buffer, cursor.as_deref()).await {

@@ -130,9 +130,9 @@ pub fn register_conversation(state: &AppState, handle: &Handle, c: &Conversation
     }
 }
 
-/// Reads the account's conversations, people, sections and what is unread, and makes the rail from them. On a
-/// connection made again (`again`), what was said meanwhile in the conversations already held is read back too.
-pub async fn load(state: &AppState, handle: &Handle, again: bool) {
+/// Reads the account's conversations, people, sections and what is unread, and makes the rail from them; and reads back
+/// what was said while away in the conversations already held (on a first connection as much as on a later one).
+pub async fn load(state: &AppState, handle: &Handle, _again: bool) {
     let account_id = &handle.account_id;
     let api = &handle.api;
     if let Ok(t) = api.call("team.info", &[]).await {
@@ -200,10 +200,10 @@ pub async fn load(state: &AppState, handle: &Handle, again: bool) {
     register_all(state, handle);
     super::emoji::load(state, handle).await;
     super::own::load_dnd(state, handle).await;
-    if again {
-        let (state, handle) = (state.clone(), handle.clone());
-        tokio::spawn(async move { catch_up(&state, &handle).await });
-    }
+    // What was said while this was away (closed, or between connections) in the conversations already held: read back
+    // now, so the history kept has no hole for paging back to step over.
+    let (state, handle) = (state.clone(), handle.clone());
+    tokio::spawn(async move { catch_up(&state, &handle).await });
     tracing::info!("slack[{account_id}]: {} conversations", seen.len());
 }
 

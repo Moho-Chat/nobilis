@@ -19,6 +19,9 @@ use serde_json::{json, Value};
 /// The id of the notice that a free workspace's older history is hidden.
 const LIMIT_NOTICE: &str = "slack-free-plan-limit";
 
+/// The most messages read back for one conversation after being away.
+const CATCH_UP_MOST: usize = 1000;
+
 /// How many messages a page of history asks for.
 pub const PAGE: usize = 60;
 
@@ -555,9 +558,10 @@ pub async fn history(state: &AppState, handle: &Handle, buffer: &crate::model::B
 /// What was said since the newest message held, read when a connection is made again.
 pub async fn catch_up(state: &AppState, handle: &Handle, buffer: &crate::model::Buffer, since: &str) -> Result<usize> {
     let channel = buffer.remote_id.as_deref().ok_or_else(|| anyhow!("this is not a Slack conversation"))?;
-    let page = handle.api.call("conversations.history", &[("channel", channel.to_string()), ("oldest", since.to_string()), ("inclusive", "false".into()), ("limit", "200".into())]).await.map_err(|e| anyhow!("{e}"))?;
-    let mut list: Vec<Value> = page["messages"].as_array().cloned().unwrap_or_default();
-    list.reverse();
+    // Every page of it (Slack answers the newest first, a page at a time), so nothing between is left out; a conversation
+    // that said more than this while away is read back from the newest end and paged as history.
+    let mut list = handle.api.paged("conversations.history", &[("channel", channel.to_string()), ("oldest", since.to_string()), ("inclusive", "false".into()), ("limit", "200".into())], "messages", CATCH_UP_MOST).await.map_err(|e| anyhow!("{e}"))?;
+    list.sort_by_key(|m| world::ts_key(m["ts"].as_str().unwrap_or("")));
     learn_people(handle, &list).await;
     let mut n = 0;
     for m in &list {

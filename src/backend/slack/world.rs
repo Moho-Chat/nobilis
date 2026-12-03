@@ -383,13 +383,15 @@ pub fn ts_seconds(ts: &str) -> Option<i64> {
     ts.split('.').next()?.parse().ok()
 }
 
+/// A `ts` as the two numbers it is (seconds, microseconds), to order by.
+pub fn ts_key(t: &str) -> (i64, i64) {
+    let (s, f) = t.split_once('.').unwrap_or((t, "0"));
+    (s.parse().unwrap_or(0), format!("{f:0<6}").get(..6).unwrap_or("0").parse().unwrap_or(0))
+}
+
 /// Whether one `ts` is after another: compared as the numbers they are.
 pub fn ts_after(a: &str, b: &str) -> bool {
-    let n = |t: &str| -> (i64, i64) {
-        let (s, f) = t.split_once('.').unwrap_or((t, "0"));
-        (s.parse().unwrap_or(0), format!("{f:0<6}").get(..6).unwrap_or("0").parse().unwrap_or(0))
-    };
-    n(a) > n(b)
+    ts_key(a) > ts_key(b)
 }
 
 /// Whether text is one of Slack's ids (`U`, `W`, `C`, `G`, `D`, `T`, `E`, `S`, `B`, `F` and capitals and digits).
