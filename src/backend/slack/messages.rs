@@ -469,7 +469,7 @@ pub fn record(state: &AppState, handle: &Handle, channel_id: &str, m: &Value) ->
     // How many replies a thread has, as Slack counts them: the replies are not in the channel to be counted.
     if root.is_none() {
         if let Some(count) = m["reply_count"].as_i64().filter(|n| *n > 0) {
-            handle.world.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(ts.to_string(), count);
+            handle.world.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(ts.to_string(), (count, m["latest_reply"].as_str().unwrap_or("").to_string()));
             state.events.emit("threadCount", json!({ "bufferId": buffer.id, "id": ts, "count": count }));
         }
     }
@@ -499,7 +499,7 @@ pub fn update(state: &AppState, handle: &Handle, channel_id: &str, m: &Value) {
         state.events.emit("reactionsChanged", json!({ "bufferId": buffer.id, "id": ts, "reactions": shaped.reactions }));
     }
     if let Some(count) = m["reply_count"].as_i64() {
-        handle.world.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(ts.to_string(), count);
+        handle.world.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(ts.to_string(), (count, m["latest_reply"].as_str().unwrap_or("").to_string()));
         state.events.emit("threadCount", json!({ "bufferId": buffer.id, "id": ts, "count": count }));
     }
 }

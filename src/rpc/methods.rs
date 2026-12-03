@@ -6457,6 +6457,21 @@ pub async fn dispatch(
                         backend::slack::huddles::leave(&handle, &b, p_str(params, "roomId", ""), p_str(params, "attendeeId", "")).await;
                         serde_json::json!({ "ok": true })
                     }
+                    "huddleCaptions" => {
+                        backend::slack::huddles::captions(&handle, p_str(params, "roomId", ""), p_bool(params, "on", false)).await?;
+                        serde_json::json!({ "ok": true })
+                    }
+                    "emoji" => serde_json::json!({ "shown": backend::slack::emoji::shown(&handle, p_str(params, "name", "")) }),
+                    "invites" => serde_json::json!({ "invites": backend::slack::shared::refresh(state, &handle).await? }),
+                    "answerInvite" => {
+                        backend::slack::shared::answer(state, &handle, p_str(params, "id", ""), p_bool(params, "accept", false)).await?;
+                        serde_json::json!({ "ok": true })
+                    }
+                    "share" => backend::slack::shared::share(&handle, &buffer.clone().ok_or_else(|| anyhow::anyhow!("share needs a Slack \"bufferId\""))?).await?,
+                    "unshare" => {
+                        backend::slack::shared::unshare(&handle, p_str(params, "id", "")).await?;
+                        serde_json::json!({ "ok": true })
+                    }
                     "threads" => backend::slack::extra::threads(state, &handle).await?,
                     "draft" => serde_json::json!({ "text": buffer.as_ref().map(|b| backend::slack::drafts::read(&handle, b, p_str(params, "rootId", ""))).unwrap_or_default() }),
                     "saveDraft" => {

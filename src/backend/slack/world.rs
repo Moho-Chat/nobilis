@@ -140,6 +140,8 @@ pub struct Conversation {
     /// Slack Connect: shared with another organisation's workspace.
     pub ext_shared: bool,
     pub pending_shared: bool,
+    /// One of an Enterprise Grid organisation's, in more than one of its workspaces.
+    pub org_shared: bool,
     pub read_only: bool,
     /// Who may post, where Slack has restricted it (`posting_restricted_to`): `ra` (everyone), `regular` (not guests),
     /// `admin`, `owner`, or user ids.
@@ -184,6 +186,7 @@ pub fn parse_conversation(v: &Value) -> Option<Conversation> {
         general: v["is_general"].as_bool().unwrap_or(false),
         ext_shared: v["is_ext_shared"].as_bool().unwrap_or(false),
         pending_shared: v["is_pending_ext_shared"].as_bool().unwrap_or(false),
+        org_shared: v["is_org_shared"].as_bool().unwrap_or(false),
         read_only: v["is_read_only"].as_bool().unwrap_or(false),
         posting_restricted: rule("posting_restricted_to"),
         threads_restricted: rule("threads_restricted_to"),
@@ -308,10 +311,12 @@ pub struct World {
     pub keywords: Vec<String>,
     /// The messages the account saved for later, by `ts`.
     pub saved: std::collections::HashSet<String>,
+    /// Invitations from other organisations, waiting for an answer.
+    pub invites: Vec<super::shared::Invite>,
     /// Unsent words the account left in a conversation's box, or a thread's: by channel and thread.
     pub drafts: HashMap<(String, String), super::drafts::Draft>,
-    /// Replies counted under each thread's first message.
-    pub replies: HashMap<String, i64>,
+    /// Replies under each thread's first message, and the newest one counted.
+    pub replies: HashMap<String, (i64, String)>,
 }
 
 impl World {

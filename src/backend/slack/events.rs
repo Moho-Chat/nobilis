@@ -100,6 +100,8 @@ pub fn register_conversation(state: &AppState, handle: &Handle, c: &Conversation
     }
     state.runtime.set_buffer_read_only(state, &buffer.id, read_only);
     let (muted, level) = muted;
+    // Announced in one of the organisation's workspaces, not in each.
+    let level = if c.org_shared && elsewhere(state, handle, &c.id) { crate::notify::NotifyLevel::Mute } else { level };
     state.runtime.set_notify_level(state, &buffer.id, level, level);
     let topic = if c.topic.is_empty() { &c.purpose } else { &c.topic };
     let topic = handle.world.lock().map(|w| super::mrkdwn::to_markdown(topic, &super::Named(&w))).unwrap_or_default();
@@ -198,6 +200,10 @@ pub async fn load(state: &AppState, handle: &Handle, _again: bool) {
         }
     }
     register_all(state, handle);
+    // What another of the organisation's workspaces shares with this one is now announced once.
+    for other in siblings(state, handle) {
+        register_all(state, &other);
+    }
     super::emoji::load(state, handle).await;
     super::own::load_dnd(state, handle).await;
     super::drafts::load(handle).await;
@@ -205,6 +211,9 @@ pub async fn load(state: &AppState, handle: &Handle, _again: bool) {
     // now, so the history kept has no hole for paging back to step over.
     let (state, handle) = (state.clone(), handle.clone());
     tokio::spawn(async move {
+        if let Err(e) = super::shared::refresh(&state, &handle).await {
+            tracing::debug!("slack[{}]: invitations: {e}", handle.account_id);
+        }
         super::huddles::refresh(&state, &handle).await;
         catch_up(&state, &handle).await;
     });
@@ -252,6 +261,24 @@ pub fn workspace_facts(handle: &Handle) -> Value {
 /// Tells the window what the workspace is and offers.
 pub fn tell_workspace(state: &AppState, handle: &Handle) {
     state.events.emit("slackWorkspace", workspace_facts(handle));
+}
+
+/// The person's other accounts in the same Enterprise Grid organisation (Slack gives one person one id across it).
+fn siblings(state: &AppState, handle: &Handle) -> Vec<Handle> {
+    let of = |h: &Handle| {
+        let w = h.world.lock().unwrap_or_else(|e| e.into_inner());
+        (w.own_id.clone(), w.team.enterprise_id.clone())
+    };
+    let me = of(handle);
+    if me.1.is_empty() {
+        return Vec::new();
+    }
+    state.runtime.all_slack_handles().into_iter().filter(|h| h.account_id != handle.account_id && of(h) == me).collect()
+}
+
+/// Whether a conversation is also in another of the organisation's workspaces, one that comes before this.
+fn elsewhere(state: &AppState, handle: &Handle, id: &str) -> bool {
+    siblings(state, handle).iter().any(|h| h.account_id < handle.account_id && h.world.lock().unwrap_or_else(|e| e.into_inner()).conversations.contains_key(id))
 }
 
 /// The rail and every conversation, from what the world holds; and anything the account no longer has, taken away.
@@ -378,6 +405,12 @@ fn message(state: &AppState, handle: &Handle, event: &Value) {
         _ if event["hidden"].as_bool() == Some(true) => {}
         _ => {
             let m = event.clone();
+            // Slack says over its websocket that an invitation came only by having Slackbot say so.
+            if m["user"].as_str() == Some("USLACKBOT") && channel.starts_with('D') {
+                later(state, handle, |state, handle| async move {
+                    let _ = super::shared::refresh(&state, &handle).await;
+                });
+            }
             // The newest message, for what is unread and the order of direct messages.
             if let Some(ts) = m["ts"].as_str() {
                 if let Some(c) = handle.world.lock().unwrap_or_else(|e| e.into_inner()).conversations.get_mut(&channel) {
@@ -413,8 +446,13 @@ fn bump_reply_count(state: &AppState, handle: &Handle, channel: &str, m: &Value)
     let Some(buffer) = messages::buffer_of(state, &handle.account_id, channel) else { return };
     let count = {
         let mut world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
-        let n = world.replies.entry(root.to_string()).or_insert(0);
+        let (n, newest) = world.replies.entry(root.to_string()).or_default();
+        // Slack may have counted it already, on the thread's first message.
+        if !newest.is_empty() && !world::ts_after(ts, newest) {
+            return;
+        }
         *n += 1;
+        *newest = ts.to_string();
         *n
     };
     state.events.emit("threadCount", json!({ "bufferId": buffer.id, "id": root, "count": count }));

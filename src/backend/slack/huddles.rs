@@ -157,6 +157,12 @@ pub async fn leave(handle: &Handle, buffer: &crate::model::Buffer, room: &str, a
     }
 }
 
+/// Turns a huddle's captions on for everybody in it, or off: Slack has Amazon write down what is said.
+pub async fn captions(handle: &Handle, room: &str, on: bool) -> Result<()> {
+    let method = if on { "rooms.startTranscription" } else { "rooms.stopTranscription" };
+    handle.api.call(method, &[("call_id", room.to_string())]).await.map(|_| ()).map_err(|e| anyhow!("{e}"))
+}
+
 /// `sh_room_join`, `sh_room_update`, `sh_room_leave`: the room as it now is, in each of its conversations.
 pub fn event(state: &AppState, handle: &Handle, event: &Value) {
     note(state, handle, &event["room"]);
@@ -172,6 +178,7 @@ pub fn note(state: &AppState, handle: &Handle, v: &Value) {
         let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
         room.participants.iter().filter(|u| !world.users.contains_key(*u)).cloned().collect()
     };
+    let mut was_going = false;
     {
         let mut all = rooms().lock().unwrap_or_else(|e| e.into_inner());
         let mine = all.entry(handle.account_id.clone()).or_default();
@@ -179,6 +186,7 @@ pub fn note(state: &AppState, handle: &Handle, v: &Value) {
             if ended {
                 // Only this huddle: an old one read from history does not end the one going on now.
                 if mine.get(c).is_some_and(|r| r.id == room.id) {
+                    was_going = true;
                     mine.remove(c);
                 }
             } else {
@@ -187,6 +195,21 @@ pub fn note(state: &AppState, handle: &Handle, v: &Value) {
         }
     }
     tell(state, handle, &channels);
+    // Everybody has left: its message says so now, where Slack changes it only some minutes later.
+    if was_going && !room.thread.is_empty() {
+        let (state, handle, ts) = (state.clone(), handle.clone(), room.thread.clone());
+        let channels = channels.clone();
+        tokio::spawn(async move {
+            for channel in channels {
+                let Ok(page) = handle.api.call("conversations.history", &[("channel", channel.clone()), ("latest", ts.clone()), ("inclusive", "true".into()), ("limit", "1".into())]).await else { continue };
+                let mut m = page["messages"][0].clone();
+                if m["ts"].as_str() == Some(ts.as_str()) && m["room"].is_object() {
+                    m["room"]["has_ended"] = json!(true);
+                    messages::update(&state, &handle, &channel, &m);
+                }
+            }
+        });
+    }
     if !unknown.is_empty() {
         let (state, handle) = (state.clone(), handle.clone());
         tokio::spawn(async move {

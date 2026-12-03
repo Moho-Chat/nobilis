@@ -99,6 +99,15 @@ pub async fn forward(state: &AppState, from: &Buffer, ts: &str, to: &Buffer) -> 
     Ok(())
 }
 
+/// What Slack calls a recording made in the box: a clip, played and transcribed where it is, rather than a file. Known by
+/// the names the recorders here give them (the microphone's `voice-message-….ogg`, the camera's `video_message-….webm`).
+pub fn clip_kind(name: &str) -> Option<&'static str> {
+    if name.starts_with("voice-message-") && name.ends_with(".ogg") {
+        return Some("slack_audio");
+    }
+    (name.starts_with("video_message-") && name.ends_with(".webm")).then_some("slack_video")
+}
+
 /// Shares files in a conversation (or a thread), with the words as their comment.
 pub async fn send_files(state: &AppState, buffer: &Buffer, caption: &str, files: &[(String, bool)], reply_to: Option<&str>, progress: Option<&crate::upload::Progress>) -> Result<(), String> {
     if files.is_empty() {
@@ -122,7 +131,11 @@ pub async fn send_files(state: &AppState, buffer: &Buffer, caption: &str, files:
         if length == 0 {
             return Err(format!("{name} is empty"));
         }
-        let slot = handle.api.call("files.getUploadURLExternal", &[("filename", name.clone()), ("length", length.to_string())]).await.map_err(words)?;
+        let mut slot_args = vec![("filename", name.clone()), ("length", length.to_string())];
+        if let Some(kind) = clip_kind(&name) {
+            slot_args.push(("subtype", kind.into()));
+        }
+        let slot = handle.api.call("files.getUploadURLExternal", &slot_args).await.map_err(words)?;
         let (Some(url), Some(id)) = (slot["upload_url"].as_str(), slot["file_id"].as_str()) else {
             return Err("Slack did not say where to send the file".to_string());
         };
@@ -216,6 +229,13 @@ pub async fn react(state: &AppState, buffer: &Buffer, ts: &str, shown: &str, add
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_is_a_clip_and_a_file_is_a_file() {
+        assert_eq!(clip_kind("video_message-17.webm"), Some("slack_video"));
+        assert_eq!(clip_kind("voice-message-9.ogg"), Some("slack_audio"));
+        assert_eq!(clip_kind("holiday.webm"), None);
+    }
 
     #[test]
     fn a_message_needs_something_in_it_and_not_more_than_slack_takes() {

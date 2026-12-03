@@ -24,6 +24,7 @@
 //! - `emoji` - Slack's names for emoji, and the workspace's own
 //! - `drafts` - unsent words, kept on the account for its other apps
 //! - `huddles` - who is in a huddle, and the way in to one
+//! - `shared` - Slack Connect: what is shared with another organisation, and the invitations to it
 //! - `people` - who is in a conversation, presence, profiles, the account's own status, direct messages opened by name
 //!
 //! # What moho tells Slack about itself
@@ -47,6 +48,7 @@ pub mod mrkdwn;
 pub mod own;
 pub mod people;
 pub mod send;
+pub mod shared;
 pub mod world;
 
 pub use connect::spawn;

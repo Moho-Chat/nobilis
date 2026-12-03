@@ -49,6 +49,9 @@ async fn find_by_name(handle: &Handle, name: &str) -> Result<String> {
 
 /// Joins a channel by its name, id or a link to it.
 pub async fn join(state: &AppState, handle: &Handle, what: &str) -> Result<()> {
+    if let Some((sig, direct)) = super::shared::link_of(what) {
+        return super::shared::join(state, handle, &sig, direct).await;
+    }
     let id = match id_in(what) {
         Some(id) => id,
         None => find_by_name(handle, what).await?,
@@ -131,6 +134,7 @@ pub async fn settings(handle: &Handle, buffer: &Buffer) -> Result<Value> {
         "archived": parsed.archived,
         "general": parsed.general,
         "shared": parsed.ext_shared,
+        "orgWide": parsed.org_shared,
         "members": c["num_members"].as_i64(),
         "creator": creator,
         "created": parsed.created,
@@ -138,6 +142,7 @@ pub async fn settings(handle: &Handle, buffer: &Buffer) -> Result<Value> {
         "powers": {
             "convert": channel && !parsed.general && admin && !parsed.archived,
             "posting": channel && admin && !parsed.archived,
+            "share": channel && !guest && !parsed.general && !parsed.archived,
             "rename": channel && !guest && !parsed.general || admin && channel,
             "topic": !guest,
             "archive": channel && !parsed.general && (admin || made_it),
