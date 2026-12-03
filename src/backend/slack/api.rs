@@ -48,6 +48,15 @@ pub fn ends_session(error: &str) -> bool {
     matches!(error, "invalid_auth" | "not_authed" | "token_revoked" | "token_expired" | "account_inactive" | "user_removed_from_team" | "team_disabled" | "org_login_required" | "two_factor_setup_required" | "enterprise_is_restricted")
 }
 
+/// Slack's word for a refusal. To a browser's session it says the same of one signed out and of one whose person an admin
+/// took out of the workspace, and tells them apart beside it.
+fn refusal(answer: &Value) -> String {
+    if answer["context"].as_str().is_some_and(|c| c.contains("deactivated")) {
+        return "account_inactive".to_string();
+    }
+    answer["error"].as_str().unwrap_or("").to_string()
+}
+
 /// Why the session ended, said so a person knows what to do.
 pub fn ended_words(error: &str) -> String {
     match error {
@@ -226,7 +235,7 @@ impl Api {
                 }
                 return Err(ApiError::Network(format!("{method} answered {status}")));
             }
-            let error = json["error"].as_str().unwrap_or("").to_string();
+            let error = refusal(&json);
             if ends_session(&error) {
                 self.halted.store(true, Ordering::Relaxed);
                 return Err(ApiError::Unauthorized(error));
@@ -255,7 +264,7 @@ impl Api {
         if json["ok"].as_bool() == Some(true) {
             return Ok(json);
         }
-        let error = json["error"].as_str().unwrap_or("").to_string();
+        let error = refusal(&json);
         if ends_session(&error) {
             self.halted.store(true, Ordering::Relaxed);
             return Err(ApiError::Unauthorized(error));
@@ -390,6 +399,12 @@ pub fn is_slack_file_host(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn being_taken_out_of_a_workspace_is_told_from_being_signed_out() {
+        assert_eq!(refusal(&serde_json::json!({ "ok": false, "error": "invalid_auth", "context": "admin_deactivated_account" })), "account_inactive");
+        assert_eq!(refusal(&serde_json::json!({ "ok": false, "error": "invalid_auth" })), "invalid_auth");
+    }
 
     #[test]
     fn a_session_that_has_ended_is_told_from_a_refusal() {

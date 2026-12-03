@@ -294,6 +294,8 @@ pub struct World {
     pub own_id: String,
     /// The person set themselves away, rather than Slack finding them quiet: the only "away" that is their choice.
     pub manual_away: bool,
+    /// The conversations opened on this connection, whose newest page has been read.
+    pub opened: std::collections::HashSet<String>,
     pub team: Team,
     pub users: HashMap<String, User>,
     pub conversations: HashMap<String, Conversation>,

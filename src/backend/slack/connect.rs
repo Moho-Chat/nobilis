@@ -206,6 +206,7 @@ async fn run(state: &AppState, config: &SlackAccountConfig, account_id: &str, ca
                         state.runtime.set_slack_handle(account_id, handle.clone());
                         state.runtime.set_conn_state(state, account_id, ConnState::Connected, None);
                         super::people::subscribe_presence(state, &handle);
+                        super::people::fill_open(state, &handle);
                         super::people::here(state, &handle);
                         super::workspaces::keep_up(state, account_id);
                         tracing::info!("slack[{account_id}]: connected{}", if resumed { " again" } else { "" });

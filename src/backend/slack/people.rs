@@ -109,6 +109,29 @@ pub fn watch_members(state: &AppState, handle: &Handle, buffer_id: &str) {
     subscribe_presence(state, handle);
 }
 
+/// The window opened this conversation before the account was connected.
+pub fn opened_early(buffer: &crate::model::Buffer) {
+    WATCHED.lock().unwrap_or_else(|e| e.into_inner()).insert(buffer.account_id.clone(), buffer.id.clone());
+}
+
+/// On connecting: the conversation the window has open gets its people and what was said in it.
+pub fn fill_open(state: &AppState, handle: &Handle) {
+    let watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).get(&handle.account_id).cloned();
+    let Some(buffer) = watched.and_then(|b| state.runtime.get_buffer(&b)) else { return };
+    let (state, handle) = (state.clone(), handle.clone());
+    tokio::spawn(async move {
+        if let Err(e) = refresh_members(&state, &handle, &buffer).await {
+            tracing::debug!("slack members: {e}");
+        }
+        subscribe_presence(&state, &handle);
+        if super::messages::first_opened(&handle, &buffer.id) {
+            if let Err(e) = super::messages::history(&state, &handle, &buffer, None).await {
+                tracing::debug!("slack history: {e:#}");
+            }
+        }
+    });
+}
+
 fn activity(user: &User) -> Value {
     if user.status_text.is_empty() && user.status_emoji.is_empty() {
         return Value::Null;

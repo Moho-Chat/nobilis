@@ -533,6 +533,11 @@ pub async fn learn_people(handle: &Handle, messages: &[Value]) {
     super::people::learn(handle, wanted).await;
 }
 
+/// Whether this is the first time a conversation is opened on this connection.
+pub fn first_opened(handle: &Handle, buffer_id: &str) -> bool {
+    handle.world.lock().unwrap_or_else(|e| e.into_inner()).opened.insert(buffer_id.to_string())
+}
+
 /// Reads a page of a conversation's history and records it, oldest first so a reply finds what it answers already kept.
 /// `before` is the `ts` of the oldest message held. Answers how many came.
 pub async fn history(state: &AppState, handle: &Handle, buffer: &crate::model::Buffer, before: Option<&str>) -> Result<usize> {

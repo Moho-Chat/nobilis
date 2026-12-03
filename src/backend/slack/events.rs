@@ -194,6 +194,7 @@ pub async fn load(state: &AppState, handle: &Handle, _again: bool) {
             }
         }
         world.limit_asked.clear();
+        world.opened.clear();
         world.conversations = conversations.into_iter().map(|c| (c.id.clone(), c)).collect();
         world.counts = counts;
         world.sections = sections;
