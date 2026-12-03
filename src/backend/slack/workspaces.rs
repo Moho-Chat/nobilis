@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 const EVERY: Duration = Duration::from_secs(300);
 const MOST_REDIRECTS: usize = 8;
 
+/// The cookies that are the sign-in: the session's, the browser's own id, and the emails confirmed (`oi`). The rest is
+/// measurement, and is not kept.
+const KEPT: [&str; 5] = ["b", "d", "d-s", "lc", "oi"];
+
 /// When each sign-in was last asked about, and the workspaces tried (once each while moho runs).
 static ASKED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
 static TRIED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
@@ -28,7 +32,7 @@ pub struct Jar(BTreeMap<String, String>);
 
 impl Jar {
     pub fn parse(header: &str) -> Self {
-        Self(header.split(';').filter_map(|p| p.trim().split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+        Self(header.split(';').filter_map(|p| p.trim().split_once('=')).filter(|(k, _)| KEPT.contains(k)).map(|(k, v)| (k.to_string(), v.to_string())).collect())
     }
 
     /// Takes in a `Set-Cookie`.
@@ -38,7 +42,7 @@ impl Jar {
         let over = value.is_empty() || value == "deleted" || parts.any(|p| p.trim().eq_ignore_ascii_case("max-age=0"));
         if over {
             self.0.remove(name);
-        } else {
+        } else if KEPT.contains(&name) {
             self.0.insert(name.to_string(), value.to_string());
         }
     }
@@ -158,9 +162,11 @@ async fn sync(state: &AppState, config: &SlackAccountConfig) -> Result<()> {
     let has = |team: &str| held.iter().any(|a| a.team_id == team || a.enterprise_id == team);
     let left = |team: &str| held.iter().any(|a| a.left_out.iter().any(|t| t == team));
     let mut jar = Jar::parse(held.iter().map(|a| a.jar.as_str()).find(|j| !j.is_empty()).unwrap_or(&config.cookie));
+    let mut listed = HashSet::new();
     if held.iter().any(|a| !a.jar.is_empty()) {
         match find(&id, &jar).await? {
             Some(found) => {
+                listed.extend(found.keys().cloned());
                 for a in held.iter().filter(|a| !a.listed && found.contains_key(&a.team_id)) {
                     state.accounts.mutate_slack(&a.account_id(), |a| a.listed = true)?;
                 }
@@ -194,8 +200,10 @@ async fn sync(state: &AppState, config: &SlackAccountConfig) -> Result<()> {
         let jar = if config.jar.is_empty() { String::new() } else { jar.header() };
         state.accounts.mutate_slack(&saved.account_id(), |a| {
             a.jar = jar;
-            a.listed = true;
-            a.left_out = held.iter().flat_map(|h| h.left_out.clone()).collect();
+            a.listed |= listed.contains(team);
+            a.left_out.extend(held.iter().flat_map(|h| h.left_out.clone()));
+            a.left_out.sort();
+            a.left_out.dedup();
         })?;
         if !has(team) {
             tracing::info!("slack: another of this sign-in's workspaces was added");
@@ -251,7 +259,7 @@ pub fn signed_in(state: &AppState, saved: &SlackAccountConfig, jar: &str) -> Res
         state.accounts.mutate_slack(&a.account_id(), |a| {
             a.left_out.retain(|t| *t != saved.team_id);
             if !jar.is_empty() {
-                a.jar = jar.to_string();
+                a.jar = Jar::parse(jar).header();
             }
         })?;
     }
@@ -272,9 +280,9 @@ mod tests {
 
     #[test]
     fn cookies_are_kept_as_a_browser_keeps_them() {
-        let mut jar = Jar::parse("d=xoxd-a%2F; d-s=1; ec=confirmed");
+        let mut jar = Jar::parse("d=xoxd-a%2F; d-s=1; oi=confirmed; _ga=1");
         jar.absorb("d=xoxd-b; path=/; domain=.slack.com; secure");
-        jar.absorb("ec=deleted; expires=Thu, 01-Jan-1970 00:00:01 GMT; Max-Age=0");
+        jar.absorb("oi=deleted; expires=Thu, 01-Jan-1970 00:00:01 GMT; Max-Age=0");
         assert_eq!(jar.header(), "d=xoxd-b; d-s=1");
         assert_eq!(jar.d(), "xoxd-b");
     }

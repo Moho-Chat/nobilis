@@ -3,7 +3,7 @@
 //! elsewhere.
 //!
 //! The workspace is a group on the rail; its channels are filed under the person's own sidebar sections, in their order
-//! (`users.channelSections.list`, which Slack's own apps read); direct and group messages are under Direct Messages.
+//! (`users.channelSections.list`, which Slack's own apps read); direct and group messages are under headings of their own.
 //! What is unread is what the account's other apps say (`client.counts`), so a conversation read on the phone is read
 //! here too.
 
@@ -88,11 +88,12 @@ pub fn register_conversation(state: &AppState, handle: &Handle, c: &Conversation
     };
     state.runtime.set_buffer_remote_id(state, &buffer.id, &c.id);
     let latest = world::ts_seconds(&c.latest).unwrap_or(c.created);
+    // Under the workspace, as Slack's sidebar has everything; a direct message is on the shared page as well.
+    state.runtime.set_buffer_group(state, &buffer.id, &rail_id(account_id, &team_id));
     if c.is_personal() {
         let heading = if c.kind == Kind::Mpim { "Group Messages" } else { "Direct Messages" };
         state.runtime.set_buffer_category(state, &buffer.id, Some(heading), -latest);
     } else {
-        state.runtime.set_buffer_group(state, &buffer.id, &rail_id(account_id, &team_id));
         match &filed {
             Some((heading, place)) => state.runtime.set_buffer_category(state, &buffer.id, Some(heading), *place),
             None => state.runtime.set_buffer_category(state, &buffer.id, Some("Channels"), 900_000),

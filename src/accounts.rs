@@ -1723,6 +1723,8 @@ impl AccountStore {
                 config.strict_route |= old.strict_route;
                 config.use_tor |= old.use_tor;
                 config.listed |= old.listed;
+                // Signing in to one workspace does not bring back another removed here.
+                config.left_out.extend(old.left_out.iter().filter(|t| **t != config.team_id).cloned());
                 if config.display_name.is_none() {
                     config.display_name = old.display_name.clone();
                 }

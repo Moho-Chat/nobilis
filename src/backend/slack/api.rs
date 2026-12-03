@@ -87,6 +87,7 @@ pub fn words(error: &str, needed: &str) -> String {
         "cant_leave_general" => "Nobody can leave the workspace's general channel".to_string(),
         "method_deprecated" | "unknown_method" => "Slack no longer offers that".to_string(),
         "paid_only" | "paid_teams_only" => "That is only on Slack's paid plans".to_string(),
+        "inviter_email_not_verified" | "accepter_email_not_verified" => "Slack wants your email verified first. Open the invitation in Slack itself and choose to verify it".to_string(),
         "" => "Slack refused that".to_string(),
         other => format!("Slack refused that ({other})"),
     }
