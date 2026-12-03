@@ -47,6 +47,13 @@ impl Jar {
         }
     }
 
+    /// Takes in what an answer set: Slack renews a sign-in's cookies as it is used, and one not renewed lapses.
+    fn take_in(&mut self, answer: &reqwest::Response) {
+        for set in answer.headers().get_all(reqwest::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok()) {
+            self.absorb(set);
+        }
+    }
+
     pub fn header(&self) -> String {
         self.0.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
     }
@@ -110,9 +117,7 @@ async fn page(account_id: &str, jar: &mut Jar, url: &str) -> Result<String> {
         }
         // The address may hold a code that signs somebody in: an error must not repeat it.
         let answer = http.get(&url).header(reqwest::header::COOKIE, jar.header()).send().await.map_err(|e| anyhow!("{}", e.without_url()))?;
-        for set in answer.headers().get_all(reqwest::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok()) {
-            jar.absorb(set);
-        }
+        jar.take_in(&answer);
         let next = answer.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).filter(|_| answer.status().is_redirection()).and_then(|l| answer.url().join(l).ok());
         match next {
             Some(n) => url = n.to_string(),
@@ -123,10 +128,12 @@ async fn page(account_id: &str, jar: &mut Jar, url: &str) -> Result<String> {
 }
 
 /// The workspaces the sign-in's email is in; None where Slack no longer knows the email.
-async fn find(account_id: &str, jar: &Jar) -> Result<Option<HashMap<String, Option<String>>>> {
+async fn find(account_id: &str, jar: &mut Jar) -> Result<Option<HashMap<String, Option<String>>>> {
     let router = crate::net::route::router();
     let http = router.client_if("slack-pages", router.routed(account_id), |b| b.user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(60)).redirect(reqwest::redirect::Policy::none()));
-    let answer: Value = http.post("https://slack.com/api/signin.findWorkspaces").header(reqwest::header::COOKIE, jar.header()).form(&[("_x_reason", "fetchGetStartedTeams")]).send().await?.json().await?;
+    let answer = http.post("https://slack.com/api/signin.findWorkspaces").header(reqwest::header::COOKIE, jar.header()).form(&[("_x_reason", "fetchGetStartedTeams")]).send().await?;
+    jar.take_in(&answer);
+    let answer: Value = answer.json().await?;
     if answer["ok"].as_bool() == Some(true) {
         return Ok(Some(joined(&answer)));
     }
@@ -164,7 +171,7 @@ async fn sync(state: &AppState, config: &SlackAccountConfig) -> Result<()> {
     let mut jar = Jar::parse(held.iter().map(|a| a.jar.as_str()).find(|j| !j.is_empty()).unwrap_or(&config.cookie));
     let mut listed = HashSet::new();
     if held.iter().any(|a| !a.jar.is_empty()) {
-        match find(&id, &jar).await? {
+        match find(&id, &mut jar).await? {
             Some(found) => {
                 listed.extend(found.keys().cloned());
                 for a in held.iter().filter(|a| !a.listed && found.contains_key(&a.team_id)) {
@@ -182,9 +189,6 @@ async fn sync(state: &AppState, config: &SlackAccountConfig) -> Result<()> {
             // The email has to be confirmed again, which signing in does.
             None => {
                 tracing::info!("slack: Slack no longer lists this sign-in's workspaces; signing in again brings that back");
-                for a in &held {
-                    state.accounts.mutate_slack(&a.account_id(), |a| a.jar.clear())?;
-                }
             }
         }
     }
@@ -211,6 +215,12 @@ async fn sync(state: &AppState, config: &SlackAccountConfig) -> Result<()> {
         super::spawn(state.clone(), saved);
         changed = true;
     }
+    // Kept as renewed, beside the same sign-in's session.
+    if !renewed && held.iter().any(|a| !a.jar.is_empty() && a.jar != jar.header()) {
+        for a in &held {
+            state.accounts.mutate_slack(&a.account_id(), |a| a.jar = jar.header())?;
+        }
+    }
     for gone in open["deleted_teams"].as_array().into_iter().flatten().filter_map(|t| t.as_str().or(t["id"].as_str())) {
         for a in held.iter().filter(|a| a.team_id == gone) {
             take_away(state, &a.account_id());
@@ -235,7 +245,7 @@ pub async fn no_longer_in(state: &AppState, config: &SlackAccountConfig) -> bool
     // Slack says the same of a session signed out and one whose workspace is gone; its list of workspaces tells them apart,
     // where this one was on it before.
     let jar = together(state, &sign_in_of(config)).into_iter().map(|a| a.jar).find(|j| !j.is_empty()).unwrap_or_default();
-    config.listed && !jar.is_empty() && matches!(find(&id, &Jar::parse(&jar)).await, Ok(Some(found)) if !found.contains_key(&config.team_id) && !found.contains_key(&config.enterprise_id))
+    config.listed && !jar.is_empty() && matches!(find(&id, &mut Jar::parse(&jar)).await, Ok(Some(found)) if !found.contains_key(&config.team_id) && !found.contains_key(&config.enterprise_id))
 }
 
 /// Removes an account its person no longer has, as removing it by hand does.
