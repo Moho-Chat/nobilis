@@ -157,6 +157,28 @@ pub async fn saved(state: &AppState, handle: &Handle) -> Result<Value> {
     Ok(json!({ "posts": rows, "ids": items.iter().map(|(_, ts)| ts.clone()).collect::<Vec<_>>() }))
 }
 
+/// The threads the account follows, newest first, with how many replies in each it has not read.
+pub async fn threads(state: &AppState, handle: &Handle) -> Result<Value> {
+    let v = handle.api.call("subscriptions.thread.getView", &[("limit", "25".into()), ("fetch_threads_state", "true".into()), ("priority_mode", "all".into())]).await.map_err(err)?;
+    let list: Vec<Value> = v["threads"].as_array().cloned().unwrap_or_default();
+    let roots: Vec<Value> = list.iter().map(|t| t["root_msg"].clone()).collect();
+    messages::learn_people(handle, &roots).await;
+    let rows: Vec<Value> = list
+        .iter()
+        .filter_map(|t| {
+            let root = &t["root_msg"];
+            let b = messages::buffer_of(state, &handle.account_id, root["channel"].as_str()?)?;
+            let mut r = row(handle, &b.id, root)?;
+            r["where"] = json!(b.name);
+            r["replies"] = root["reply_count"].clone();
+            r["unread"] = json!(t["unread_replies"].as_array().map_or(0, |u| u.len()));
+            r["latest"] = json!(root["latest_reply"].as_str().and_then(world::ts_seconds));
+            Some(r)
+        })
+        .collect();
+    Ok(json!({ "threads": rows }))
+}
+
 /// Reads the part of a conversation around one message and keeps it; answers when that message was said. A reply is
 /// read with its thread.
 pub async fn context(state: &AppState, handle: &Handle, buffer: &Buffer, ts: &str) -> Result<i64> {

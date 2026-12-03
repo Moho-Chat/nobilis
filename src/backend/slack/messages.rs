@@ -38,7 +38,7 @@ pub fn buffer_of(state: &AppState, account_id: &str, channel_id: &str) -> Option
 }
 
 /// Text from a `rich_text` block's elements, as the window's Markdown.
-fn rich_text(elements: &Value, world: &World) -> String {
+pub fn rich_text(elements: &Value, world: &World) -> String {
     let mut out = String::new();
     for el in elements.as_array().into_iter().flatten() {
         match el["type"].as_str().unwrap_or("") {
@@ -311,6 +311,8 @@ pub fn system_text(world: &World, m: &Value) -> String {
         "channel_name" | "group_name" => format!("{who} renamed the channel from #{} to #{}", m["old_name"].as_str().unwrap_or("?"), m["name"].as_str().unwrap_or("?")),
         "channel_archive" | "group_archive" => format!("{who} archived the channel"),
         "channel_unarchive" | "group_unarchive" => format!("{who} unarchived the channel"),
+        // Said as of the person: "made this channel private...".
+        "channel_convert_to_private" | "channel_convert_to_public" | "channel_posting_permissions" => format!("{who} {}", mrkdwn::to_markdown(m["text"].as_str().unwrap_or(""), &names)),
         _ => mrkdwn::to_markdown(m["text"].as_str().unwrap_or(""), &names),
     }
 }
@@ -582,6 +584,13 @@ pub async fn thread(state: &AppState, handle: &Handle, buffer: &crate::model::Bu
         record(state, handle, channel, m);
     }
     let messages: Vec<Value> = list.iter().filter_map(|m| m["ts"].as_str()).filter_map(|id| state.store.get_message(&buffer.id, id).ok().flatten()).filter_map(|m| serde_json::to_value(m).ok()).collect();
+    // Opened is read, on the account's other apps too. A thread it does not follow has nothing to mark.
+    if let Some(last) = list.last().and_then(|m| m["ts"].as_str()) {
+        let args = [("channel", channel.to_string()), ("thread_ts", root.to_string()), ("ts", last.to_string()), ("read", "true".to_string())];
+        if let Err(e) = handle.api.call("subscriptions.thread.mark", &args).await {
+            tracing::debug!("slack[{}]: marking a thread read: {e}", handle.account_id);
+        }
+    }
     Ok(json!({ "messages": messages }))
 }
 

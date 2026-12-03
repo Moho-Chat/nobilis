@@ -22,6 +22,8 @@
 //! - `send` - saying things: send, files, edit, delete, react, typing, read
 //! - `media` - pictures and files: public ones from Slack's image hosts, the workspace's own with the session
 //! - `emoji` - Slack's names for emoji, and the workspace's own
+//! - `drafts` - unsent words, kept on the account for its other apps
+//! - `huddles` - who is in a huddle, and the way in to one
 //! - `people` - who is in a conversation, presence, profiles, the account's own status, direct messages opened by name
 //!
 //! # What moho tells Slack about itself
@@ -31,6 +33,7 @@
 
 pub mod api;
 pub mod connect;
+pub mod drafts;
 pub mod emoji;
 pub mod events;
 pub mod extra;

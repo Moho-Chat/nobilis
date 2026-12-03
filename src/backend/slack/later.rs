@@ -24,8 +24,13 @@ fn channel_of(buffer: &Buffer) -> Result<String> {
     buffer.remote_id.clone().ok_or_else(|| anyhow!("this is not a Slack conversation"))
 }
 
+/// An id for something this client makes, as Slack's apps make them.
+pub fn client_id() -> String {
+    format!("{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}", rand::random::<u32>(), rand::random::<u16>(), rand::random::<u16>() & 0xfff, rand::random::<u16>() & 0xfff, rand::random::<u64>() & 0xffff_ffff_ffff)
+}
+
 /// Words as a `rich_text` block, which is what a draft holds.
-fn blocks_of(text: &str) -> Value {
+pub fn blocks_of(text: &str) -> Value {
     json!([{ "type": "rich_text", "elements": [{ "type": "rich_text_section", "elements": [{ "type": "text", "text": text }] }] }])
 }
 
@@ -83,10 +88,9 @@ pub async fn schedule(handle: &Handle, buffer: &Buffer, text: &str, at: i64, thr
     if let Some(t) = thread.filter(|t| t.contains('.')) {
         destination["thread_ts"] = json!(t);
     }
-    let client_id = format!("{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}", rand::random::<u32>(), rand::random::<u16>(), rand::random::<u16>() & 0xfff, rand::random::<u16>() & 0xfff, rand::random::<u64>() & 0xffff_ffff_ffff);
     let made = handle
         .api
-        .call("drafts.create", &[("client_msg_id", client_id), ("blocks", blocks_of(text).to_string()), ("destinations", json!([destination]).to_string()), ("date_scheduled", at.to_string()), ("file_ids", "[]".into()), ("is_from_composer", "true".into())])
+        .call("drafts.create", &[("client_msg_id", client_id()), ("blocks", blocks_of(text).to_string()), ("destinations", json!([destination]).to_string()), ("date_scheduled", at.to_string()), ("file_ids", "[]".into()), ("is_from_composer", "true".into())])
         .await
         .map_err(err)?;
     Ok(json!({ "id": made["draft"]["id"], "at": at }))

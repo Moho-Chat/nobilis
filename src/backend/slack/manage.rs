@@ -134,7 +134,10 @@ pub async fn settings(handle: &Handle, buffer: &Buffer) -> Result<Value> {
         "members": c["num_members"].as_i64(),
         "creator": creator,
         "created": parsed.created,
+        "posting": posting_of(c),
         "powers": {
+            "convert": channel && !parsed.general && admin && !parsed.archived,
+            "posting": channel && admin && !parsed.archived,
             "rename": channel && !guest && !parsed.general || admin && channel,
             "topic": !guest,
             "archive": channel && !parsed.general && (admin || made_it),
@@ -144,8 +147,23 @@ pub async fn settings(handle: &Handle, buffer: &Buffer) -> Result<Value> {
     }))
 }
 
-/// One change to a conversation's settings: `rename`, `topic`, `purpose`, `archive`, `unarchive`, `invite` (people by id
-/// or handle, comma-separated) or `remove` (one person).
+/// Who may post in a channel, and whether everybody may reply in its threads and call the whole channel (`@channel`).
+fn posting_of(c: &Value) -> Value {
+    let p = &c["properties"];
+    let kinds: Vec<&str> = p["posting_restricted_to"]["type"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let who = if kinds.is_empty() || kinds.contains(&"ra") { "ra" } else if kinds.contains(&"regular") { "regular" } else { "admin" };
+    let threads: Vec<&str> = p["threads_restricted_to"]["type"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    json!({
+        "who": who,
+        "people": p["posting_restricted_to"]["user"].as_array().cloned().unwrap_or_default(),
+        "threads": who == "ra" || threads.contains(&"ra"),
+        "mentions": !p["at_channel_restricted"].as_bool().unwrap_or(false),
+    })
+}
+
+/// One change to a conversation's settings: `rename`, `topic`, `purpose`, `archive`, `unarchive`, `private`, `public`,
+/// `posting` (what `posting_of` says, changed), `invite` (people by id or handle, comma-separated) or `remove` (one
+/// person).
 pub async fn change(state: &AppState, handle: &Handle, buffer: &Buffer, what: &str, value: &str) -> Result<()> {
     let id = buffer.remote_id.clone().ok_or_else(|| anyhow!("this is not a Slack conversation"))?;
     let call = |method: &'static str, args: Vec<(&'static str, String)>| async move { handle.api.call(method, &args).await.map_err(|e| anyhow!("{e}")) };
@@ -164,6 +182,29 @@ pub async fn change(state: &AppState, handle: &Handle, buffer: &Buffer, what: &s
         }
         "unarchive" => {
             call("conversations.unarchive", vec![("channel", id.clone())]).await?;
+        }
+        "private" | "public" => {
+            let method = if what == "private" { "conversations.convertToPrivate" } else { "conversations.convertToPublic" };
+            call(method, vec![("channel", id.clone())]).await?;
+            // Slack says yes at once and does it a moment later.
+            for _ in 0..12 {
+                let now = call("conversations.info", vec![("channel", id.clone())]).await?;
+                if now["channel"]["is_private"].as_bool() == Some(what == "private") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            }
+        }
+        "posting" => {
+            let v: Value = serde_json::from_str(value)?;
+            let who = v["who"].as_str().filter(|w| ["ra", "regular", "admin"].contains(w)).ok_or_else(|| anyhow!("say who may post"))?;
+            // The people named beside a role are kept; "everyone" names nobody.
+            let named: String = v["people"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|u| who != "ra" && world::is_slack_id(u)).map(|u| format!(",user:{u}")).collect();
+            let rule = format!("type:{who}{named}");
+            let threads = if v["threads"].as_bool().unwrap_or(true) { "type:ra".to_string() } else { rule.clone() };
+            let mentions = v["mentions"].as_bool().unwrap_or(true).to_string();
+            let prefs = json!({ "who_can_post": rule, "can_thread": threads, "enable_at_here": mentions, "enable_at_channel": mentions });
+            call("admin.conversations.setConversationPrefs", vec![("channel_id", id.clone()), ("prefs", prefs.to_string())]).await?;
         }
         "invite" => {
             let mut ids = Vec::new();
@@ -296,6 +337,14 @@ mod tests {
         assert_eq!(id_in("https://acme.slack.com/archives/C024BE91L/p1700000000000100").as_deref(), Some("C024BE91L"));
         assert_eq!(id_in("https://app.slack.com/client/T024BE7LD/C024BE91L").as_deref(), Some("C024BE91L"));
         assert_eq!(id_in("general"), None);
+    }
+
+    #[test]
+    fn who_may_post_is_read() {
+        let all = posting_of(&json!({}));
+        assert_eq!((all["who"].as_str(), all["threads"].as_bool(), all["mentions"].as_bool()), (Some("ra"), Some(true), Some(true)));
+        let admins = posting_of(&json!({ "properties": { "posting_restricted_to": { "type": ["admin"] }, "threads_restricted_to": { "type": ["ra"] }, "at_channel_restricted": true } }));
+        assert_eq!((admins["who"].as_str(), admins["threads"].as_bool(), admins["mentions"].as_bool()), (Some("admin"), Some(true), Some(false)));
     }
 
     #[test]

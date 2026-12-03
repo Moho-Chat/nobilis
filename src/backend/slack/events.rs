@@ -200,6 +200,7 @@ pub async fn load(state: &AppState, handle: &Handle, _again: bool) {
     register_all(state, handle);
     super::emoji::load(state, handle).await;
     super::own::load_dnd(state, handle).await;
+    super::drafts::load(handle).await;
     // What was said while this was away (closed, or between connections) in the conversations already held: read back
     // now, so the history kept has no hole for paging back to step over.
     let (state, handle) = (state.clone(), handle.clone());
@@ -292,6 +293,9 @@ pub async fn fetch_conversation(state: &AppState, handle: &Handle, id: &str) {
 /// A conversation as Slack described it, kept and registered (its person learned first).
 async fn adopt(state: &AppState, handle: &Handle, v: &Value) {
     let Some(c) = world::parse_conversation(v) else { return };
+    if handle.world.lock().unwrap_or_else(|e| e.into_inner()).conversations.get(&c.id).is_some_and(|kept| kept.updated > c.updated) {
+        return;
+    }
     let missing: Vec<String> = {
         let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
         (c.kind == Kind::Im && !world.users.contains_key(&c.user)).then(|| c.user.clone()).into_iter().collect()
@@ -492,8 +496,16 @@ pub fn handle(state: &AppState, handle: &Handle, event: &Value) -> Outcome {
         }
         "channel_rename" | "group_rename" | "channel_archive" | "channel_unarchive" | "group_archive" | "group_unarchive" | "channel_convert_to_private" | "channel_convert_to_public" | "channel_updated" | "channel_shared" | "channel_unshared" => {
             let id = channel_of();
+            let said = event["updates"].clone();
             if handle.world.lock().unwrap_or_else(|e| e.into_inner()).conversations.contains_key(&id) {
-                later(state, handle, move |state, handle| async move { fetch_conversation(&state, &handle, &id).await });
+                later(state, handle, move |state, handle| async move {
+                    // What the event says is newer than what Slack may still answer just after it.
+                    let Ok(mut v) = handle.api.call("conversations.info", &[("channel", id)]).await else { return };
+                    for (k, value) in said.as_object().into_iter().flatten().filter(|(k, _)| ["is_private", "properties", "updated", "name"].contains(&k.as_str())) {
+                        v["channel"][k] = value.clone();
+                    }
+                    adopt(&state, &handle, &v["channel"]).await;
+                });
             }
         }
         "pin_added" | "pin_removed" => {
@@ -559,6 +571,7 @@ pub fn handle(state: &AppState, handle: &Handle, event: &Value) -> Outcome {
                 handle.world.lock().unwrap_or_else(|e| e.into_inner()).groups.insert(id.to_string(), group);
             }
         }
+        "draft_create" | "draft_update" | "draft_delete" | "draft_sent" => super::drafts::event(state, handle, event),
         "team_rename" | "team_icon_change" | "team_domain_change" => {
             later(state, handle, |state, handle| async move {
                 if let Ok(t) = handle.api.call("team.info", &[]).await {

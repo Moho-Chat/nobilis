@@ -156,6 +156,7 @@ pub async fn profile(handle: &Handle) -> Result<Value> {
         (world.dnd.get(&world.own_id).cloned().unwrap_or_default(), world.me().map(|u| u.presence.clone()).unwrap_or_default())
     };
     let known = workspace_fields(handle).await;
+    let details: Vec<Value> = elements(handle).await.unwrap_or_default().into_iter().filter(|e| e["key"].as_str() != Some("title")).collect();
     let field = |name: &str| known.get(name).and_then(|id| p["fields"][id]["value"].as_str()).map(str::to_string);
     let picture = ["image_192", "image_72"].iter().filter_map(|k| p[*k].as_str()).next().and_then(|u| media::public(&handle.account_id, media::AVATARS, u));
     Ok(json!({
@@ -164,6 +165,7 @@ pub async fn profile(handle: &Handle) -> Result<Value> {
         "title": field("title").unwrap_or_else(|| p["title"].as_str().unwrap_or("").to_string()),
         "pronouns": field("pronouns").unwrap_or_else(|| p["pronouns"].as_str().unwrap_or("").to_string()),
         "pronounsKept": known.contains_key("pronouns") || p.get("pronouns").is_some(),
+        "details": details,
         "phone": p["phone"],
         "email": p["email"],
         "avatarUrl": picture,
@@ -176,8 +178,72 @@ pub async fn profile(handle: &Handle) -> Result<Value> {
     }))
 }
 
+/// The profile's own fields the account may fill in: the title, and the workspace's others (a date, a link, words).
+async fn elements(handle: &Handle) -> Result<Vec<Value>> {
+    let v = handle.api.call("users.profile.getSections", &[("user", handle.own_id())]).await.map_err(err)?;
+    Ok(fields_of(&v["result"]["data"]["user"]["profileSections"]))
+}
+
+fn fields_of(sections: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    for s in sections.as_array().into_iter().flatten() {
+        for e in s["profileElements"].as_array().into_iter().flatten() {
+            let kind = match e["type"].as_str().unwrap_or("") {
+                "TEXT" => "text",
+                "DATE" => "date",
+                "LINK" => "link",
+                _ => continue,
+            };
+            if e["permissions"]["ui"].as_bool() != Some(true) || e["isHidden"].as_bool() == Some(true) {
+                continue;
+            }
+            let value = match kind {
+                "date" => &e["date"],
+                "link" => &e["uri"],
+                _ => &e["text"],
+            };
+            out.push(json!({ "id": e["elementId"], "section": s["sectionId"], "key": e["elementKey"], "label": e["label"], "kind": kind, "value": value.as_str().unwrap_or("") }));
+        }
+    }
+    out
+}
+
+/// Fills in those fields, by their id (`title` for the title), as Slack's own app does: a section at a time, the fields
+/// not named left as they are.
+async fn set_elements(handle: &Handle, wanted: &serde_json::Map<String, Value>) -> Result<()> {
+    let known = elements(handle).await?;
+    let mut by_section: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
+    for e in &known {
+        let Some(value) = e["id"].as_str().and_then(|id| wanted.get(id)).or(e["key"].as_str().filter(|k| *k == "title").and_then(|k| wanted.get(k))).and_then(Value::as_str) else { continue };
+        let said = match e["kind"].as_str().unwrap_or("") {
+            "date" => json!({ "element_id": e["id"], "date": { "date": value } }),
+            "link" => json!({ "element_id": e["id"], "link": { "displayText": "", "uri": value } }),
+            _ => json!({ "element_id": e["id"], "text": { "text": value } }),
+        };
+        by_section.entry(e["section"].as_str().unwrap_or("").to_string()).or_default().push(said);
+    }
+    for (section, elements) in by_section {
+        handle.api.call("users.profile.setSections", &[("user", handle.own_id()), ("section", section), ("elements", Value::Array(elements).to_string())]).await.map_err(err)?;
+    }
+    Ok(())
+}
+
 /// Changes the account's own profile: what is given is changed, the rest left.
 pub async fn set_profile(state: &AppState, handle: &Handle, fields: &Value) -> Result<()> {
+    // Filled in first, so what Slack answers below already has them.
+    let mut filled: serde_json::Map<String, Value> = fields["details"].as_object().cloned().unwrap_or_default();
+    if fields["title"].is_string() {
+        filled.insert("title".into(), fields["title"].clone());
+    }
+    if !filled.is_empty() {
+        if let Err(e) = set_elements(handle, &filled).await {
+            // An older workspace has none of these, and takes the title with the rest.
+            tracing::debug!("slack[{}]: the profile's own fields: {e}", handle.account_id);
+            if fields["details"].is_object() {
+                return Err(e);
+            }
+        }
+    }
     let mut profile = serde_json::Map::new();
     // Title and pronouns are the workspace's own profile fields where it has them (a newer workspace keeps them there,
     // and takes the old top-level names without keeping them).

@@ -6457,6 +6457,13 @@ pub async fn dispatch(
                         backend::slack::huddles::leave(&handle, &b, p_str(params, "roomId", ""), p_str(params, "attendeeId", "")).await;
                         serde_json::json!({ "ok": true })
                     }
+                    "threads" => backend::slack::extra::threads(state, &handle).await?,
+                    "draft" => serde_json::json!({ "text": buffer.as_ref().map(|b| backend::slack::drafts::read(&handle, b, p_str(params, "rootId", ""))).unwrap_or_default() }),
+                    "saveDraft" => {
+                        let b = buffer.clone().ok_or_else(|| anyhow::anyhow!("saveDraft needs a Slack \"bufferId\""))?;
+                        backend::slack::drafts::save(&handle, &b, p_str(params, "rootId", ""), p_str(params, "text", "")).await?;
+                        serde_json::json!({ "ok": true })
+                    }
                     "scheduled" => backend::slack::later::scheduled(state, &handle).await?,
                     "schedule" => backend::slack::later::schedule(&handle, &buffer.clone().ok_or_else(|| anyhow::anyhow!("schedule needs a Slack \"bufferId\""))?, p_str(params, "text", ""), p_i64(params, "at", 0), p_str_opt(params, "threadId")).await?,
                     "unschedule" => {
@@ -10556,13 +10563,17 @@ pub async fn dispatch(
                     Ok(()) => (Some(ok_node()), None),
                     Err(e) => (None, Some(format!("{e:#}"))),
                 },
+                ("slack", "slack") if target.account_id == source.account_id => match backend::slack::send::forward(state, &source, message_id, &target).await {
+                    Ok(()) => (Some(ok_node()), None),
+                    Err(e) => (None, Some(e)),
+                },
                 ("telegram", "telegram") => match backend::telegram::people::forward(state, &source, message_id, &target).await {
                     Ok(()) => (Some(ok_node()), None),
                     Err(e) => (None, Some(e)),
                 },
                 _ => (
                     None,
-                    Some("forwarding goes within one Discord or Telegram account, or between Matrix rooms".to_string()),
+                    Some("forwarding goes within one Discord, Slack or Telegram account, or between Matrix rooms".to_string()),
                 ),
             }
         }

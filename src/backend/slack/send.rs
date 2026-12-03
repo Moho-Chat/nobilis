@@ -38,9 +38,9 @@ pub fn check(body: &str) -> Result<(), String> {
 }
 
 /// Refuses a message where the account may not write, saying why.
-fn writable(handle: &Handle, channel: &str) -> Result<(), String> {
+fn writable(handle: &Handle, channel: &str, thread: bool) -> Result<(), String> {
     let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
-    match world.conversations.get(channel).and_then(|c| world.read_only(c)) {
+    match world.conversations.get(channel).and_then(|c| if thread { world.read_only_thread(c) } else { world.read_only(c) }) {
         Some(why) => Err(why.to_string()),
         None => Ok(()),
     }
@@ -63,7 +63,7 @@ pub fn outgoing(handle: &Handle, body: &str) -> String {
 /// Sends a message, into the thread of `reply_to` if it names one; `broadcast` also sends a reply to the channel.
 pub async fn send(state: &AppState, buffer: &Buffer, body: &str, reply_to: Option<&str>, broadcast: bool) -> Result<(), String> {
     let (handle, channel) = handle_for(state, buffer)?;
-    writable(&handle, &channel)?;
+    writable(&handle, &channel, thread_of(state, buffer, reply_to).is_some() && !broadcast)?;
     check(body)?;
     // `/me` is Slack's own: an action, said in the third person.
     if let Some(action) = body.strip_prefix("/me ") {
@@ -90,13 +90,22 @@ pub async fn send(state: &AppState, buffer: &Buffer, body: &str, reply_to: Optio
     Ok(())
 }
 
+/// Sends a message on into another conversation, as Slack's own apps do: the original, shown in a card.
+pub async fn forward(state: &AppState, from: &Buffer, ts: &str, to: &Buffer) -> Result<(), String> {
+    let (handle, channel) = handle_for(state, from)?;
+    let (_, target) = handle_for(state, to)?;
+    writable(&handle, &target, false)?;
+    handle.api.call("chat.shareMessage", &[("channel", channel), ("timestamp", ts.to_string()), ("share_channel", target), ("text", String::new()), ("client_msg_id", super::later::client_id())]).await.map_err(words)?;
+    Ok(())
+}
+
 /// Shares files in a conversation (or a thread), with the words as their comment.
 pub async fn send_files(state: &AppState, buffer: &Buffer, caption: &str, files: &[(String, bool)], reply_to: Option<&str>, progress: Option<&crate::upload::Progress>) -> Result<(), String> {
     if files.is_empty() {
         return send(state, buffer, caption, reply_to, false).await;
     }
     let (handle, channel) = handle_for(state, buffer)?;
-    writable(&handle, &channel)?;
+    writable(&handle, &channel, thread_of(state, buffer, reply_to).is_some())?;
     if files.len() > MAX_FILES {
         return Err(format!("Slack shares at most {MAX_FILES} files in one message, and this has {}", files.len()));
     }

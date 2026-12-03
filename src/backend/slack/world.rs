@@ -141,14 +141,19 @@ pub struct Conversation {
     pub ext_shared: bool,
     pub pending_shared: bool,
     pub read_only: bool,
-    /// Who may post where Slack has restricted it (`posting_restricted_to`): `admin`, `owner`, or user ids.
+    /// Who may post, where Slack has restricted it (`posting_restricted_to`): `ra` (everyone), `regular` (not guests),
+    /// `admin`, `owner`, or user ids.
     pub posting_restricted: Option<Value>,
+    /// Who may reply in its threads, said the same way.
+    pub threads_restricted: Option<Value>,
     pub created: i64,
     /// The newest message's `ts`, as last heard.
     pub latest: String,
     /// The account's read position, as a `ts`.
     pub last_read: String,
     pub members: i64,
+    /// When it last changed at Slack (milliseconds): an older description than the one kept is passed over.
+    pub updated: i64,
 }
 
 impl Conversation {
@@ -167,8 +172,7 @@ pub fn parse_conversation(v: &Value) -> Option<Conversation> {
     } else {
         Kind::Public
     };
-    let restricted = v["properties"]["posting_restrictions"].clone();
-    let restricted = if restricted.is_object() { Some(restricted) } else { v["posting_restricted_to"].is_object().then(|| v["posting_restricted_to"].clone()) };
+    let rule = |k: &str| [&v["properties"][k], &v[k]].into_iter().find(|r| r.is_object()).cloned();
     Some(Conversation {
         id: v["id"].as_str()?.to_string(),
         kind,
@@ -181,11 +185,13 @@ pub fn parse_conversation(v: &Value) -> Option<Conversation> {
         ext_shared: v["is_ext_shared"].as_bool().unwrap_or(false),
         pending_shared: v["is_pending_ext_shared"].as_bool().unwrap_or(false),
         read_only: v["is_read_only"].as_bool().unwrap_or(false),
-        posting_restricted: restricted,
+        posting_restricted: rule("posting_restricted_to"),
+        threads_restricted: rule("threads_restricted_to"),
         created: v["created"].as_i64().unwrap_or(0),
         latest: real_ts(v["latest"]["ts"].as_str().or(v["latest"].as_str())),
         last_read: real_ts(v["last_read"].as_str()),
         members: v["num_members"].as_i64().unwrap_or(0),
+        updated: v["updated"].as_i64().unwrap_or(0),
     })
 }
 
@@ -302,6 +308,8 @@ pub struct World {
     pub keywords: Vec<String>,
     /// The messages the account saved for later, by `ts`.
     pub saved: std::collections::HashSet<String>,
+    /// Unsent words the account left in a conversation's box, or a thread's: by channel and thread.
+    pub drafts: HashMap<(String, String), super::drafts::Draft>,
     /// Replies counted under each thread's first message.
     pub replies: HashMap<String, i64>,
 }
@@ -344,21 +352,41 @@ impl World {
         if c.kind == Kind::Im && self.users.get(&c.user).is_some_and(|u| u.deleted) {
             return Some("This person's account is deactivated");
         }
-        let me = self.me();
-        let admin = me.is_some_and(|u| u.admin || u.owner || u.primary_owner);
-        let owner = me.is_some_and(|u| u.owner || u.primary_owner);
-        if let Some(r) = &c.posting_restricted {
-            let kinds: Vec<&str> = r["type"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            let users: Vec<&str> = r["user"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            let allowed = users.contains(&self.own_id.as_str()) || (kinds.contains(&"admin") && admin) || (kinds.contains(&"owner") && owner) || (kinds.is_empty() && users.is_empty());
-            if !allowed {
-                return Some("Only some people can post in this channel");
-            }
+        if !self.allowed(c.posting_restricted.as_ref()) {
+            // The window reads these words: a thread's box stays open under the second.
+            return Some(if self.allowed(c.threads_restricted.as_ref()) && c.threads_restricted.is_some() { "Only some people can post here, but you can reply in threads" } else { "Only some people can post in this channel" });
         }
-        if c.read_only && !admin {
+        if c.read_only && !self.me().is_some_and(|u| u.admin || u.owner || u.primary_owner) {
             return Some("This channel is read-only");
         }
         None
+    }
+
+    /// The same of a reply in one of its threads.
+    pub fn read_only_thread(&self, c: &Conversation) -> Option<&'static str> {
+        match self.read_only(c) {
+            Some(_) if !c.archived && !c.is_personal() && c.threads_restricted.is_some() && self.allowed(c.threads_restricted.as_ref()) => None,
+            None if !self.allowed(c.threads_restricted.as_ref()) => Some("Only some people can reply in this channel's threads"),
+            other => other,
+        }
+    }
+
+    /// Whether one of Slack's rules takes in the account; none takes in everybody.
+    fn allowed(&self, rule: Option<&Value>) -> bool {
+        let Some(r) = rule else { return true };
+        let me = self.me();
+        let admin = me.is_some_and(|u| u.admin || u.owner || u.primary_owner);
+        let guest = me.is_some_and(|u| u.restricted || u.ultra_restricted);
+        let list = |k: &str| r[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+        let (kinds, users) = (list("type"), list("user"));
+        kinds.is_empty() && users.is_empty()
+            || users.contains(&self.own_id.as_str())
+            || kinds.iter().any(|k| match *k {
+                "ra" => true,
+                "regular" => !guest,
+                "owner" => me.is_some_and(|u| u.owner || u.primary_owner),
+                _ => admin,
+            })
     }
 
     /// Where a conversation is filed in the sidebar: its section's heading and its place in the sidebar.
@@ -447,6 +475,17 @@ mod tests {
         assert!(w.read_only(&c).is_none(), "an admin may post in an admins-only channel");
         let c = parse_conversation(&json!({ "id": "C1" })).unwrap();
         assert!(w.read_only(&c).is_none());
+        // As Slack says it of a channel: its properties, and everybody again once it is opened up.
+        w.users.get_mut("U1").unwrap().admin = false;
+        let c = parse_conversation(&json!({ "id": "C1", "properties": { "posting_restricted_to": { "type": ["admin"] }, "threads_restricted_to": { "type": ["ra"] } } })).unwrap();
+        assert!(w.read_only(&c).unwrap().contains("reply in threads") && w.read_only_thread(&c).is_none());
+        let c = parse_conversation(&json!({ "id": "C1", "properties": { "posting_restricted_to": { "type": ["admin"] }, "threads_restricted_to": { "type": ["admin"] } } })).unwrap();
+        assert!(w.read_only(&c).is_some() && w.read_only_thread(&c).is_some());
+        let c = parse_conversation(&json!({ "id": "C1", "properties": { "posting_restricted_to": { "type": ["ra"] }, "threads_restricted_to": { "type": ["ra"] } } })).unwrap();
+        assert!(w.read_only(&c).is_none() && w.read_only_thread(&c).is_none());
+        w.users.get_mut("U1").unwrap().restricted = true;
+        let c = parse_conversation(&json!({ "id": "C1", "properties": { "posting_restricted_to": { "type": ["regular"] } } })).unwrap();
+        assert!(w.read_only(&c).is_some(), "a guest is not everybody but guests");
     }
 
     #[test]
