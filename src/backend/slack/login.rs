@@ -6,7 +6,9 @@
 //!   sign-on, SAML, two-factor - whatever the workspace asks - on Slack's page. Once signed in, the page keeps a session
 //!   token per workspace (`xoxc-`) and the browser holds the `d` cookie that token is only good beside. The window
 //!   hands both over for each workspace signed in to, and is thrown away.
-//! - A user token (`xoxp-`) the person made for a Slack app of their own (OAuth, user scopes) and pasted.
+//! - A user token (`xoxp-`) the person made for a Slack app of their own (OAuth, user scopes) and pasted, with the app's
+//!   own token (`xapp-`): Slack connects an app made today live through the app (Socket Mode, `connect.rs`), and lets only
+//!   the old kind of token open a live connection itself.
 //!
 //! Either is checked with `auth.test`, which says who and where it is, before anything is kept. moho never registers
 //! an account, and never answers a captcha.
@@ -22,6 +24,7 @@ pub fn token_kind(token: &str) -> Option<&'static str> {
         Some("xoxc-") => Some("browser"),
         Some("xoxp-") => Some("token"),
         Some("xoxb-") => Some("bot"),
+        Some("xapp-") => Some("app"),
         Some("xoxa-") | Some("xoxe-") | Some("xoxr-") => Some("other"),
         _ => None,
     }
@@ -42,17 +45,22 @@ pub fn normalize_cookie(raw: &str) -> String {
 }
 
 /// Checks a session and keeps it as an account. `url` is the workspace's address where the window knew it.
-pub async fn add(state: &AppState, token: &str, cookie: &str, url: Option<&str>, use_tor: bool) -> Result<SlackAccountConfig> {
+pub async fn add(state: &AppState, token: &str, cookie: &str, app_token: &str, url: Option<&str>, use_tor: bool) -> Result<SlackAccountConfig> {
     let token = token.trim().to_string();
     let kind = token_kind(&token).ok_or_else(|| anyhow!("that does not look like a Slack token (they begin xoxc- or xoxp-)"))?;
     match kind {
         "bot" => bail!("that is a bot token; moho signs in as a person, with a user token (xoxp-) or Slack's sign-in page"),
+        "app" => bail!("that is the app's own token; the user token (xoxp-) goes first, and this one beside it"),
         "other" => bail!("moho takes a user token (xoxp-), or the session Slack's sign-in page gives"),
         _ => {}
     }
     let cookie = normalize_cookie(cookie);
     if kind == "browser" && cookie.is_empty() {
         bail!("a browser session's token needs the d cookie beside it; sign in through Slack's page instead");
+    }
+    let app_token = if kind == "token" { app_token.trim() } else { "" };
+    if !app_token.is_empty() && token_kind(app_token) != Some("app") {
+        bail!("that does not look like an app-level token (they begin xapp-)");
     }
     let key = crate::net::route::pending_key("slack");
     let router = crate::net::route::router();
@@ -71,6 +79,17 @@ pub async fn add(state: &AppState, token: &str, cookie: &str, url: Option<&str>,
     };
     let base = who["url"].as_str().map(super::api::normalize_base).unwrap_or_else(|| api.base());
     api.set_base(&base);
+    // An account that could never hear anything is not kept: the live connection is asked for now.
+    if kind == "token" {
+        super::connect::address(&api, &key, app_token).await.map_err(|e| match e {
+            ApiError::Refused { error, .. } if app_token.is_empty() && matches!(error.as_str(), "missing_scope" | "not_allowed_token_type") => {
+                anyhow!("Slack lets this token read and write but not hear new messages. Give its app's own token (xapp-) beside it, with Socket Mode on")
+            }
+            ApiError::Unauthorized(_) if !app_token.is_empty() => anyhow!("Slack did not accept the app-level token"),
+            ApiError::Refused { error, .. } if error == "missing_scope" => anyhow!("The app-level token needs the connections:write scope"),
+            other => anyhow!("{other}"),
+        })?;
+    }
     let team_name = match api.call("team.info", &[]).await {
         Ok(t) => t["team"]["name"].as_str().unwrap_or("").to_string(),
         Err(_) => who["team"].as_str().unwrap_or("").to_string(),
@@ -84,6 +103,7 @@ pub async fn add(state: &AppState, token: &str, cookie: &str, url: Option<&str>,
         username: who["user"].as_str().unwrap_or("").to_string(),
         token,
         cookie,
+        app_token: app_token.to_string(),
         method: kind.to_string(),
         use_tor,
         unfurl: true,
@@ -119,6 +139,7 @@ mod tests {
         assert_eq!(token_kind("xoxc-123"), Some("browser"));
         assert_eq!(token_kind("xoxp-123"), Some("token"));
         assert_eq!(token_kind("xoxb-123"), Some("bot"));
+        assert_eq!(token_kind("xapp-1-A1-2-3"), Some("app"));
         assert_eq!(token_kind("hello"), None);
     }
 

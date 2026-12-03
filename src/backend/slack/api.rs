@@ -190,9 +190,14 @@ impl Api {
                 return Err(ApiError::Unauthorized("invalid_auth".into()));
             }
             self.pace(method).await;
-            let mut form: Vec<(&str, &str)> = vec![("token", self.session.token.as_str())];
+            // An app's own token is taken only in the header.
+            let header = self.session.token.starts_with("xapp-");
+            let mut form: Vec<(&str, &str)> = if header { Vec::new() } else { vec![("token", self.session.token.as_str())] };
             form.extend(args.iter().map(|(k, v)| (*k, v.as_str())));
             let mut request = self.http.post(format!("{}/api/{method}", self.base())).form(&form);
+            if header {
+                request = request.bearer_auth(&self.session.token);
+            }
             if let Some(cookie) = self.session.cookie_header() {
                 request = request.header(reqwest::header::COOKIE, cookie);
             }

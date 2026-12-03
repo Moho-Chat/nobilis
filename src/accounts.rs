@@ -822,6 +822,10 @@ pub struct SlackAccountConfig {
     /// The browser's `d` cookie (and `d-s`), which an `xoxc-` token needs beside it. Empty for a user token.
     #[serde(default)]
     pub cookie: String,
+    /// The Slack app's own token (`xapp-`), which a user token needs beside it: Slack gives the live connection of an
+    /// app made today to the app (Socket Mode), not to the person. Empty for a browser session.
+    #[serde(default)]
+    pub app_token: String,
     /// How the account signed in: `browser` or `token`. A browser session was made here and is signed out at Slack when
     /// the person asks; a pasted token belongs to their app and is left alone.
     #[serde(default)]
@@ -852,6 +856,7 @@ impl std::fmt::Debug for SlackAccountConfig {
             .field("method", &self.method)
             .field("token", &crate::backend::slack::api::redact(&self.token))
             .field("cookie", &if self.cookie.is_empty() { "none" } else { "[redacted]" })
+            .field("app_token", &if self.app_token.is_empty() { "none" } else { "[redacted]" })
             .field("use_tor", &self.use_tor)
             .finish()
     }

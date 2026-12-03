@@ -2559,10 +2559,7 @@ pub async fn dispatch(
                     });
                     true
                 } else if let Some(handle) = state.runtime.slack_handle(id).filter(|_| id.starts_with("slack:")) {
-                    let shown = shown.clone();
-                    tokio::spawn(async move {
-                        let _ = backend::slack::people::set_presence(&handle, &shown).await;
-                    });
+                    backend::slack::people::here(state, &handle);
                     true
                 } else if id.starts_with("telegram:") {
                     backend::telegram::account::presence_changed(state, id)
@@ -6322,13 +6319,13 @@ pub async fn dispatch(
         }
 
         // Adding a Slack account: the session Slack's sign-in page left in the window (a token and the `d` cookie, for each
-        // workspace signed in to), or a user token pasted (backend/slack/login.rs). Checked with Slack before it is kept.
+        // workspace signed in to), or a Slack app's user token and its app token pasted (backend/slack/login.rs). Checked with Slack before it is kept.
         "addSlackAccount" => {
             let Some(token) = p_str_opt(params, "token") else {
                 return (None, Some("addSlackAccount requires \"token\"".to_string()));
             };
             let use_tor = p_bool(params, "useTor", false);
-            match backend::slack::login::add(state, token, p_str(params, "cookie", ""), p_str_opt(params, "url"), use_tor).await {
+            match backend::slack::login::add(state, token, p_str(params, "cookie", ""), p_str(params, "appToken", ""), p_str_opt(params, "url"), use_tor).await {
                 Ok(saved) => {
                     let account = crate::accounts::slack_account_to_json(&saved, "connecting");
                     backend::slack::spawn(state.clone(), saved);

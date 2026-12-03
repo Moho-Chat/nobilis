@@ -6,8 +6,12 @@
 //! The connection says `hello` when it is ready; a ping (`{"type":"ping","id":n}`) goes every thirty seconds, answered by
 //! a pong; a connection that has heard nothing for ninety is let go. Slack says `goodbye` before it moves a connection,
 //! which is a reconnect, not an error.
+//!
+//! An account made from a Slack app's tokens connects through the app instead (Socket Mode): `apps.connections.open`, asked
+//! with the app's own token, gives the address, and what happens comes in envelopes that are each acknowledged. It says
+//! less - no typing, no presence, nothing of what was read on another app - because Slack tells apps less.
 
-use super::api::{Api, ApiError};
+use super::api::{Api, ApiError, Session};
 use super::world::World;
 use super::{events, Handle};
 use crate::accounts::SlackAccountConfig;
@@ -26,6 +30,8 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENT_FOR: Duration = Duration::from_secs(90);
 /// How many pings go between asking whether the session still is one (every ten minutes).
 const SESSION_CHECK_PINGS: u64 = 20;
+/// How many pings go between asking who is here, where Slack does not say (every three minutes).
+const PRESENCE_PINGS: u64 = 6;
 
 /// How a connection ended.
 #[derive(Debug, PartialEq)]
@@ -97,6 +103,22 @@ pub fn is_slack_socket(url: &str) -> bool {
     url::Url::parse(url).ok().is_some_and(|u| u.scheme() == "wss" && u.host_str().is_some_and(|h| h.ends_with(".slack.com") || h.ends_with(".slack-msgs.com")))
 }
 
+/// Where to connect: what `rtm.connect` answers, or for an app, what `apps.connections.open` answers the app's own token.
+pub async fn address(api: &Api, account_id: &str, app_token: &str) -> Result<Value, ApiError> {
+    if app_token.is_empty() {
+        return api.call("rtm.connect", &[("batch_presence_aware", "1".into()), ("presence_sub", "true".into())]).await;
+    }
+    let app = Api::new(account_id, "https://slack.com", Session { token: app_token.to_string(), cookie: String::new() });
+    app.call("apps.connections.open", &[]).await
+}
+
+/// What a Socket Mode frame holds: the event, and the acknowledgement Slack waits for (it sends again what it gets none for).
+pub fn unwrap_envelope(frame: &Value) -> (Option<String>, Option<&Value>) {
+    let ack = frame["envelope_id"].as_str().map(|id| json!({ "envelope_id": id }).to_string());
+    let event = (frame["type"].as_str() == Some("events_api")).then(|| &frame["payload"]["event"]).filter(|e| e.is_object());
+    (ack, event)
+}
+
 /// One go at being connected.
 async fn run(state: &AppState, config: &SlackAccountConfig, account_id: &str, carried: &mut Option<Arc<Mutex<World>>>) -> Result<Ending> {
     // A routed account waits for its route: moho's Tor started, or the proxy's address read.
@@ -111,7 +133,12 @@ async fn run(state: &AppState, config: &SlackAccountConfig, account_id: &str, ca
         api.set_base(url);
     }
     let own_id = who["user_id"].as_str().ok_or_else(|| anyhow!("Slack did not say who this is"))?.to_string();
-    let connect = api.call("rtm.connect", &[("batch_presence_aware", "1".into()), ("presence_sub", "true".into())]).await.map_err(anyhow::Error::from)?;
+    let through_app = !config.app_token.is_empty();
+    let connect = match address(&api, account_id, &config.app_token).await {
+        // The app's token, not the person's: theirs was good a moment ago.
+        Err(ApiError::Unauthorized(_)) if through_app => return Ok(Ending::SignInAgain("Slack does not accept the Slack app's own token (xapp-) any more".to_string())),
+        other => other.map_err(anyhow::Error::from)?,
+    };
     let address = connect["url"].as_str().ok_or_else(|| anyhow!("Slack gave no address to connect to"))?.to_string();
     if !is_slack_socket(&address) {
         return Err(anyhow!("Slack's address to connect to was not one of its own"));
@@ -152,7 +179,17 @@ async fn run(state: &AppState, config: &SlackAccountConfig, account_id: &str, ca
                     Ws::Close(_) => break Ending::Closed { at_once: false },
                     _ => continue,
                 };
-                let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
+                let Ok(mut event) = serde_json::from_str::<Value>(&text) else { continue };
+                if through_app {
+                    let (ack, inner) = unwrap_envelope(&event);
+                    let inner = inner.cloned();
+                    if let Some(ack) = ack {
+                        sink.send(Ws::text(ack)).await.context("acknowledging an event")?;
+                    }
+                    if let Some(inner) = inner {
+                        event = inner;
+                    }
+                }
                 match event["type"].as_str() {
                     Some("hello") => {
                         // Everything is read again, and on a reconnect what was said meanwhile is caught up.
@@ -161,7 +198,15 @@ async fn run(state: &AppState, config: &SlackAccountConfig, account_id: &str, ca
                         state.runtime.set_slack_handle(account_id, handle.clone());
                         state.runtime.set_conn_state(state, account_id, ConnState::Connected, None);
                         super::people::subscribe_presence(state, &handle);
+                        super::people::here(state, &handle);
                         tracing::info!("slack[{account_id}]: connected{}", if resumed { " again" } else { "" });
+                    }
+                    // Socket Mode's own: the connection is about to be moved, or the app's was switched off.
+                    Some("disconnect") if through_app => {
+                        if event["reason"].as_str() == Some("link_disabled") {
+                            break Ending::SignInAgain("Socket Mode was switched off in the Slack app".to_string());
+                        }
+                        break Ending::Closed { at_once: true };
                     }
                     Some("goodbye") => break Ending::Closed { at_once: true },
                     Some("error") => {
@@ -181,6 +226,8 @@ async fn run(state: &AppState, config: &SlackAccountConfig, account_id: &str, ca
             }
             line = outgoing.recv() => {
                 match line {
+                    // Typing and presence go over a person's connection, not an app's.
+                    Some(_) if through_app => {}
                     Some(line) => {
                         // Every message to the websocket is numbered by this connection.
                         let mut v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
@@ -199,7 +246,12 @@ async fn run(state: &AppState, config: &SlackAccountConfig, account_id: &str, ca
                 if api.halted() || (pings.is_multiple_of(SESSION_CHECK_PINGS) && matches!(api.call("auth.test", &[]).await, Err(ApiError::Unauthorized(_)))) {
                     break Ending::SignInAgain("Slack has ended this session".to_string());
                 }
-                sink.send(Ws::text(json!({ "id": next_id, "type": "ping" }).to_string())).await.context("pinging")?;
+                if through_app && pings.is_multiple_of(PRESENCE_PINGS) {
+                    super::people::subscribe_presence(state, &handle);
+                }
+                super::people::here(state, &handle);
+                let ping = if through_app { Ws::Ping(Default::default()) } else { Ws::text(json!({ "id": next_id, "type": "ping" }).to_string()) };
+                sink.send(ping).await.context("pinging")?;
                 next_id += 1;
             }
         }
@@ -216,6 +268,17 @@ async fn run(state: &AppState, config: &SlackAccountConfig, account_id: &str, ca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_apps_events_come_in_envelopes_that_are_acknowledged() {
+        let frame = json!({ "type": "events_api", "envelope_id": "e1", "payload": { "event": { "type": "message", "text": "hi" } } });
+        let (ack, event) = unwrap_envelope(&frame);
+        assert_eq!(ack.as_deref(), Some(r#"{"envelope_id":"e1"}"#));
+        assert_eq!(event.unwrap()["text"], "hi");
+        assert_eq!(unwrap_envelope(&json!({ "type": "hello", "num_connections": 1 })), (None, None));
+        // A button pressed in the app: acknowledged, and nothing of moho's.
+        assert!(unwrap_envelope(&json!({ "type": "interactive", "envelope_id": "e2", "payload": {} })).1.is_none());
+    }
 
     #[test]
     fn only_slacks_own_websocket_is_connected_to() {

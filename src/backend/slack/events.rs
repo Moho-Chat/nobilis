@@ -207,6 +207,7 @@ pub async fn load(state: &AppState, handle: &Handle, _again: bool) {
     }
     super::emoji::load(state, handle).await;
     super::own::load_dnd(state, handle).await;
+    people::load_own_presence(state, handle).await;
     super::drafts::load(handle).await;
     super::features::load(state, handle).await;
     // What was said while this was away (closed, or between connections) in the conversations already held: read back
@@ -488,8 +489,13 @@ pub fn handle(state: &AppState, handle: &Handle, event: &Value) -> Outcome {
         "presence_change" => people::presence_event(state, handle, event),
         "manual_presence_change" => {
             let own = handle.own_id();
-            if let Some(u) = handle.world.lock().unwrap_or_else(|e| e.into_inner()).users.get_mut(&own) {
-                u.presence = if event["presence"].as_str() == Some("away") { "away".into() } else { "active".into() };
+            let away = event["presence"].as_str() == Some("away");
+            {
+                let mut world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+                world.manual_away = away;
+                if let Some(u) = world.users.get_mut(&own) {
+                    u.presence = if away { "away".into() } else { "active".into() };
+                }
             }
             people::person_changed(state, handle, &own);
         }

@@ -346,10 +346,11 @@ pub fn shape(handle: &Handle, m: &Value) -> Shaped {
     let known = world.users.get(user);
     // A bot or an app may post under a name and picture of its own.
     let from = m["username"].as_str().filter(|n| !n.is_empty()).map(str::to_string).or_else(|| (!user.is_empty()).then(|| world.name_of(user))).or_else(|| bot["name"].as_str().map(str::to_string)).unwrap_or_else(|| "a bot".to_string());
-    let icon = m["icons"]["image_72"].as_str().or(m["icons"]["image_48"].as_str()).or(bot["icons"]["image_72"].as_str()).or(bot["icons"]["image_48"].as_str());
+    let by_app = by_an_app(m, known);
+    let icon = m["icons"]["image_72"].as_str().or(m["icons"]["image_48"].as_str()).or(bot["icons"]["image_72"].as_str().or(bot["icons"]["image_48"].as_str()).filter(|_| by_app));
     let avatar = icon.or(known.and_then(|u| u.image.as_deref())).and_then(|u| media::public(account_id, media::AVATARS, u));
     let mut badges = Vec::new();
-    if !m["bot_id"].is_null() || known.is_some_and(|u| u.bot) {
+    if by_app {
         badges.push(Badge { kind: "app".into(), text: if bot["app_id"].is_string() || !m["app_id"].is_null() { "App".into() } else { "Bot".into() }, ..Default::default() });
     }
     if let Some(u) = known {
@@ -605,8 +606,29 @@ pub async fn thread(state: &AppState, handle: &Handle, buffer: &crate::model::Bu
     Ok(json!({ "messages": messages }))
 }
 
+/// Whether a message is an app's. One a person sent through an app with their own token names the app too, and is theirs:
+/// Slack shows it as any other of theirs.
+fn by_an_app(m: &Value, author: Option<&super::world::User>) -> bool {
+    let renamed = m["username"].as_str().is_some_and(|n| !n.is_empty());
+    match author {
+        Some(u) if u.bot => true,
+        Some(_) => renamed,
+        None => !m["bot_id"].is_null(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_message_sent_with_a_persons_own_token_is_theirs() {
+        let m = serde_json::json!({ "user": "U1", "bot_id": "B1", "app_id": "A1", "text": "hi" });
+        let person = super::super::world::User::default();
+        let bot = super::super::world::User { bot: true, ..Default::default() };
+        assert!(!super::by_an_app(&m, Some(&person)));
+        assert!(super::by_an_app(&m, Some(&bot)));
+        assert!(super::by_an_app(&m, None));
+    }
+
     use super::*;
 
     fn world() -> World {

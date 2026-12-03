@@ -1,7 +1,7 @@
 //! What a workspace's plan lets it do. Slack says so feature by feature (`features.access.policies.list`: on or off, and
 //! why), and says it again when the plan changes, a trial ends, or an admin turns one off - so nothing here knows the plans
-//! by name, and the window offers only what would work. Where Slack does not say (a pasted token may not ask), everything
-//! is offered and Slack answers for itself.
+//! by name, and the window offers only what would work. What Slack does not speak of is offered, and Slack answers for
+//! itself. An account connected through a Slack app is refused what Slack keeps for its own apps, whatever the plan.
 
 use super::{events, Handle};
 use crate::state::AppState;
@@ -25,14 +25,24 @@ pub struct Features {
     own_retention: Option<bool>,
     /// Whether guests may be invited, and channels have managers: every paid plan, and Slack has no feature by that name.
     pub paid: Option<bool>,
+    /// Connected through a Slack app: no huddles, drafts, scheduled messages, Slack Connect or channel policies.
+    pub through_app: bool,
 }
 
 impl Features {
     pub fn may(&self, feature: &str) -> bool {
+        if self.through_app && feature != GROUPS {
+            return false;
+        }
         if feature == RETENTION && self.own_retention == Some(false) {
             return false;
         }
         self.on.get(feature).copied().unwrap_or(true)
+    }
+
+    /// Whether what every paid plan has is here.
+    pub fn paid(&self) -> bool {
+        !self.through_app && self.paid.unwrap_or(true)
     }
 
     /// Takes in what Slack says, which may be of some features only.
@@ -55,7 +65,8 @@ impl Features {
             "shareChannels": self.may(SHARE_CHANNEL),
             "posting": self.may(POSTING),
             "retention": self.may(RETENTION),
-            "guests": self.paid.unwrap_or(true),
+            "guests": self.paid(),
+            "ownApps": !self.through_app,
             "pairsOnly": self.pairs_only,
         })
     }
@@ -63,6 +74,11 @@ impl Features {
 
 /// Reads what the workspace may do, and tells the window.
 pub async fn load(state: &AppState, handle: &Handle) {
+    if handle.api.session().cookie.is_empty() {
+        handle.world.lock().unwrap_or_else(|e| e.into_inner()).features = Features { through_app: true, ..Default::default() };
+        events::tell_workspace(state, handle);
+        return;
+    }
     let (policies, guests, prefs) = tokio::join!(handle.api.call("features.access.policies.list", &[]), handle.api.call("users.admin.canAddUltraRestricted", &[]), handle.api.call("team.prefs.get", &[]));
     let mut now = Features::default();
     match policies {
@@ -111,5 +127,13 @@ mod tests {
         f.absorb(&json!({ POSTING: { "is_enabled": true } }));
         assert!(f.may(POSTING) && f.pairs_only);
         assert_eq!(f.facts()["posting"], json!(true));
+    }
+
+    #[test]
+    fn an_app_is_offered_only_what_slack_gives_apps() {
+        let f = Features { through_app: true, ..Default::default() };
+        assert!(f.may(GROUPS) && !f.may(POSTING) && !f.may(SHARE_DM) && !f.paid());
+        assert_eq!(f.facts()["ownApps"], json!(false));
+        assert_eq!(Features::default().facts()["ownApps"], json!(true));
     }
 }

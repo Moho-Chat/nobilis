@@ -125,12 +125,12 @@ pub async fn settings(handle: &Handle, buffer: &Buffer) -> Result<Value> {
     let guest = me.restricted || me.ultra_restricted;
     let channel = !parsed.is_personal();
     let made_it = c["creator"].as_str() == Some(me.id.as_str());
-    let paid = can.paid.unwrap_or(true);
+    let paid = can.paid();
     let managers = if channel && paid { managers(handle, &id).await } else { Vec::new() };
     // A channel's managers look after it as an admin does.
     let keeper = admin || managers.contains(&me.id);
     let retention = if channel && keeper && can.may(features::RETENTION) { retention(handle, &id).await } else { None };
-    let huddles = if channel && keeper { handle.api.call("channels.prefs.get", &[("channel_id", id.clone()), ("pref_name", "can_huddle".into())]).await.ok().map(|v| v["pref_value"]["enabled"].as_bool().or(v["pref_value"].as_bool()).unwrap_or(true)) } else { None };
+    let huddles = if channel && keeper && !can.through_app { handle.api.call("channels.prefs.get", &[("channel_id", id.clone()), ("pref_name", "can_huddle".into())]).await.ok().map(|v| v["pref_value"]["enabled"].as_bool().or(v["pref_value"].as_bool()).unwrap_or(true)) } else { None };
     Ok(json!({
         "managers": managers,
         "retention": retention,
@@ -149,11 +149,11 @@ pub async fn settings(handle: &Handle, buffer: &Buffer) -> Result<Value> {
         "created": parsed.created,
         "posting": posting_of(c),
         "powers": {
-            "convert": channel && !parsed.general && keeper && !parsed.archived,
+            "convert": channel && !parsed.general && keeper && !parsed.archived && !can.through_app,
             "managers": channel && keeper && paid && !parsed.archived,
-            "inviteNew": !guest,
+            "inviteNew": !guest && !can.through_app,
             "inviteGuests": admin && paid,
-            "posting": channel && keeper && !parsed.archived && (can.may(features::POSTING) || parsed.general),
+            "posting": channel && keeper && !parsed.archived && (can.may(features::POSTING) || parsed.general && !can.through_app),
             "share": channel && !guest && !parsed.general && !parsed.archived && can.may(features::SHARE_CHANNEL),
             "rename": channel && !guest && !parsed.general || admin && channel,
             "topic": !guest,

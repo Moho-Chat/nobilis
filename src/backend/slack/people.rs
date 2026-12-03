@@ -81,9 +81,25 @@ fn shown_people(state: &AppState, handle: &Handle) -> Vec<String> {
 
 static WATCHED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
 
-/// Tells the websocket whose presence to send.
+/// The most people asked after at once where Slack does not send presence (it answers fifty such questions a minute).
+const ASKED_AFTER: usize = 40;
+
+/// Tells the websocket whose presence to send. An account connected through a Slack app is sent none, and asks.
 pub fn subscribe_presence(state: &AppState, handle: &Handle) {
     let ids = shown_people(state, handle);
+    if handle.api.session().cookie.is_empty() {
+        let (state, handle) = (state.clone(), handle.clone());
+        tokio::spawn(async move {
+            for id in ids.into_iter().take(ASKED_AFTER) {
+                let Ok(v) = handle.api.call("users.getPresence", &[("user", id.clone())]).await else { return };
+                let known = handle.world.lock().unwrap_or_else(|e| e.into_inner()).users.get(&id).map(|u| u.presence.clone());
+                if known.as_deref() != v["presence"].as_str() {
+                    presence_event(&state, &handle, &json!({ "user": id, "presence": v["presence"] }));
+                }
+            }
+        });
+        return;
+    }
     let _ = handle.socket.send(json!({ "type": "presence_sub", "ids": ids }).to_string());
 }
 
@@ -212,7 +228,7 @@ pub fn person_changed(state: &AppState, handle: &Handle, user_id: &str) {
     let Some(user) = handle.world.lock().unwrap_or_else(|e| e.into_inner()).users.get(user_id).cloned() else { return };
     if user_id == handle.own_id() {
         let dnd = super::own::in_dnd(&handle.world.lock().unwrap_or_else(|e| e.into_inner()), user_id);
-        state.runtime.set_account_status(&handle.account_id, if dnd { "dnd" } else { status_word(&user.presence) });
+        state.runtime.set_account_status(&handle.account_id, chosen_status(dnd, handle.world.lock().unwrap_or_else(|e| e.into_inner()).manual_away));
         state.runtime.set_account_status_text(&handle.account_id, &user.status_text);
     }
     for buffer in state.runtime.list_buffers() {
@@ -287,6 +303,8 @@ pub async fn apply_status(state: &AppState, handle: &Handle, status: &str, text:
     };
     if let Some(p) = presence {
         handle.api.call("users.setPresence", &[("presence", p.into())]).await.map_err(|e| anyhow!("{e}"))?;
+        handle.world.lock().unwrap_or_else(|e| e.into_inner()).manual_away = p == "away";
+        here(state, handle);
     }
     if let Some(text) = text {
         set_custom_status(handle, if text.trim().is_empty() { "" } else { ":speech_balloon:" }, text, 0).await?;
@@ -294,11 +312,28 @@ pub async fn apply_status(state: &AppState, handle: &Handle, status: &str, text:
     Ok(())
 }
 
-/// Only presence, for going idle and coming back by itself: a snooze the person started is left as it is.
-pub async fn set_presence(handle: &Handle, status: &str) -> Result<()> {
-    let presence = if matches!(status, "idle" | "away" | "offline" | "invisible") { "away" } else { "auto" };
-    handle.api.call("users.setPresence", &[("presence", presence.into())]).await.map_err(|e| anyhow!("{e}"))?;
-    Ok(())
+/// What the person chose to be, as far as Slack knows: being found quiet is not a choice, and must not be kept as one.
+fn chosen_status(dnd: bool, manual_away: bool) -> &'static str {
+    match (dnd, manual_away) {
+        (true, _) => "dnd",
+        (_, true) => "idle",
+        _ => "online",
+    }
+}
+
+/// Whether the person set themselves away before this connection.
+pub async fn load_own_presence(state: &AppState, handle: &Handle) {
+    let Ok(v) = handle.api.call("users.getPresence", &[]).await else { return };
+    handle.world.lock().unwrap_or_else(|e| e.into_inner()).manual_away = v["manual_away"].as_bool().unwrap_or(false);
+    person_changed(state, handle, &handle.own_id());
+}
+
+/// Says the person is here, as Slack's own apps do while they are used: without it Slack shows them away. Nothing is
+/// said while they are not, and Slack finds that out for itself - setting them away would stay until they undid it.
+pub fn here(state: &AppState, handle: &Handle) {
+    if !state.runtime.user_idle() && !handle.world.lock().unwrap_or_else(|e| e.into_inner()).manual_away {
+        let _ = handle.socket.send(json!({ "type": "tickle" }).to_string());
+    }
 }
 
 /// Sets the account's custom status: an emoji (`:name:`), the words, and when it ends (unix seconds; 0 never).
@@ -413,6 +448,13 @@ pub async fn open_with(state: &AppState, handle: &Handle, users: &[String]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn being_found_quiet_is_not_a_choice() {
+        assert_eq!(chosen_status(false, false), "online");
+        assert_eq!(chosen_status(false, true), "idle");
+        assert_eq!(chosen_status(true, true), "dnd");
+    }
 
     #[test]
     fn presence_is_said_in_the_windows_words() {
