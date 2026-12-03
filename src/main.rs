@@ -1,3 +1,5 @@
+// The dispatcher awaits nearly everything the daemon does, as one type deeper than the compiler looks by default.
+#![recursion_limit = "256"]
 mod accounts;
 mod apm;
 mod audio;
