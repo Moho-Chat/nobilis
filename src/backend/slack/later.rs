@@ -200,7 +200,7 @@ pub async fn canvas(handle: &Handle, buffer: Option<&Buffer>, file: Option<&str>
     let info = handle.api.call("files.info", &[("file", file_id.clone())]).await.map_err(err)?;
     let f = &info["file"];
     let url = f["url_private"].as_str().ok_or_else(|| anyhow!("Slack did not say where the canvas is"))?;
-    let html = handle.api.canvas(url).await.map_err(err)?;
+    let html = unwrapped(&handle.api.canvas(url).await.map_err(err)?);
     // Its pictures are files of the workspace, named in the markup only by a placeholder. The window shows no picture that
     // somebody else's markup names, so the canvas is cut at each and the picture handed over as a cached file.
     let mut parts = Vec::new();
@@ -215,6 +215,13 @@ pub async fn canvas(handle: &Handle, buffer: Option<&Buffer>, file: Option<&str>
         }
     }
     Ok(json!({ "id": file_id, "title": f["title"].as_str().or(f["name"].as_str()).unwrap_or("Canvas"), "parts": parts, "updated": f["updated"].as_i64().or(f["timestamp"].as_i64()) }))
+}
+
+/// A canvas's markup without the boxes it is laid out in. The window keeps only tags it knows, and one it does not is
+/// taken as its bare words: left wrapped, a whole canvas would come out as one run-on line.
+pub fn unwrapped(html: &str) -> String {
+    static BOX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    BOX.get_or_init(|| regex::Regex::new(r"</?div\b[^>]*>|</img>|\x{200b}").expect("a fixed pattern parses")).replace_all(html, "").to_string()
 }
 
 /// A canvas's markup cut at its pictures: what comes before each, and the id of the picture's file (none after the last).
@@ -235,6 +242,11 @@ pub fn cut_at_pictures(html: &str) -> Vec<(String, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_canvas_keeps_its_lines_out_of_its_boxes() {
+        assert_eq!(unwrapped("<div class=\"quip-canvas-content\"><h1>Plan</h1><p>one</p><div class='flexbox'><p>two</p></img></div></div>"), "<h1>Plan</h1><p>one</p><p>two</p>");
+    }
 
     #[test]
     fn a_canvas_is_cut_at_its_pictures() {
