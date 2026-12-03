@@ -479,10 +479,9 @@ pub fn handle(state: &AppState, handle: &Handle, event: &Value) -> Outcome {
             } else if own {
                 later(state, handle, move |state, handle| async move { fetch_conversation(&state, &handle, &channel).await });
             } else if let Some(buffer) = messages::buffer_of(state, account_id, &channel) {
-                if state.runtime.get_presence(&buffer.id).is_some() {
-                    later(state, handle, move |state, handle| async move {
-                        let _ = people::refresh_members(&state, &handle, &buffer).await;
-                    });
+                // Said from the event itself: Slack's own list of members lags it by a moment.
+                if let Some(user) = event["user"].as_str() {
+                    people::member_moved(state, handle, &buffer.id, user, kind == "member_joined_channel");
                 }
             }
         }
@@ -513,7 +512,25 @@ pub fn handle(state: &AppState, handle: &Handle, event: &Value) -> Outcome {
                 state.events.emit("slackSaved", json!({ "accountId": account_id, "ids": ids }));
             }
         }
-        "emoji_changed" => later(state, handle, |state, handle| async move { super::emoji::load(&state, &handle).await }),
+        // Said from the event itself: `emoji.list` lags a new emoji by a while.
+        "emoji_changed" => match event["subtype"].as_str() {
+            Some("add") => {
+                if let (Some(name), Some(value)) = (event["name"].as_str(), event["value"].as_str()) {
+                    handle.world.lock().unwrap_or_else(|e| e.into_inner()).emoji.insert(name.to_string(), value.to_string());
+                    super::emoji::publish(state, handle);
+                }
+            }
+            Some("remove") => {
+                {
+                    let mut world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+                    for name in event["names"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        world.emoji.remove(name);
+                    }
+                }
+                super::emoji::publish(state, handle);
+            }
+            _ => later(state, handle, |state, handle| async move { super::emoji::load(&state, &handle).await }),
+        },
         "pref_change" => {
             if event["name"].as_str() == Some("all_notifications_prefs") {
                 let raw = match &event["value"] {

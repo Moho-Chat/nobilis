@@ -169,6 +169,44 @@ pub async fn refresh_members(state: &AppState, handle: &Handle, buffer: &Buffer)
     Ok(total)
 }
 
+/// Somebody joined or left a conversation whose member list the window holds: they are added or taken off it (and
+/// learned first, where not known yet).
+pub fn member_moved(state: &AppState, handle: &Handle, buffer_id: &str, user_id: &str, joined: bool) {
+    let Some(existing) = state.runtime.get_presence(buffer_id) else { return };
+    let mut members: Vec<Value> = existing.as_array().cloned().unwrap_or_default();
+    let total = state.runtime.get_presence_total(buffer_id).unwrap_or(members.len());
+    let had = members.iter().any(|m| m["userId"].as_str() == Some(user_id));
+    if joined == had {
+        return;
+    }
+    let total = if joined { total + 1 } else { total.saturating_sub(1) };
+    if !joined {
+        members.retain(|m| m["userId"].as_str() != Some(user_id));
+        let list = Value::Array(members);
+        state.runtime.set_presence(buffer_id, list.clone());
+        state.runtime.set_presence_total(buffer_id, total);
+        state.events.emit("presenceChange", json!({ "bufferId": buffer_id, "members": list, "total": total }));
+        return;
+    }
+    let (state, handle, buffer_id, user_id) = (state.clone(), handle.clone(), buffer_id.to_string(), user_id.to_string());
+    tokio::spawn(async move {
+        let known = handle.world.lock().unwrap_or_else(|e| e.into_inner()).users.contains_key(&user_id);
+        if !known {
+            learn(&handle, vec![user_id.clone()]).await;
+        }
+        let Some(user) = handle.world.lock().unwrap_or_else(|e| e.into_inner()).users.get(&user_id).cloned() else { return };
+        let mut members: Vec<Value> = state.runtime.get_presence(&buffer_id).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        if members.iter().any(|m| m["userId"].as_str() == Some(user_id.as_str())) {
+            return;
+        }
+        members.push(entry(&handle, &user));
+        let list = Value::Array(members);
+        state.runtime.set_presence(&buffer_id, list.clone());
+        state.runtime.set_presence_total(&buffer_id, total);
+        state.events.emit("presenceChange", json!({ "bufferId": buffer_id, "members": list, "total": total }));
+    });
+}
+
 /// Somebody's presence or profile changed: wherever they are listed, so they are now.
 pub fn person_changed(state: &AppState, handle: &Handle, user_id: &str) {
     let Some(user) = handle.world.lock().unwrap_or_else(|e| e.into_inner()).users.get(user_id).cloned() else { return };

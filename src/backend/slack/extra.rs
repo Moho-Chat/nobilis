@@ -240,7 +240,10 @@ pub fn parse_permalink(url: &str) -> Option<(String, String)> {
 pub async fn bookmarks(handle: &Handle, buffer: &Buffer) -> Result<Value> {
     let channel = channel_of(buffer)?;
     let answer = handle.api.call("bookmarks.list", &[("channel_id", channel)]).await.map_err(err)?;
-    let list: Vec<Value> = answer["bookmarks"].as_array().into_iter().flatten().map(|b| json!({ "id": b["id"], "title": b["title"], "link": b["link"], "emoji": b["emoji"], "type": b["type"] })).collect();
+    let list: Vec<Value> = answer["bookmarks"].as_array().into_iter().flatten().map(|b| {
+        let title = b["title"].as_str().filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| if b["type"].as_str() == Some("pinned_message") { "A pinned message".to_string() } else { b["link"].as_str().unwrap_or("A bookmark").to_string() });
+        json!({ "id": b["id"], "title": title, "link": b["link"], "emoji": b["emoji"], "type": b["type"] })
+    }).collect();
     Ok(json!({ "bookmarks": list }))
 }
 
