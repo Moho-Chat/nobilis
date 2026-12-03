@@ -6468,8 +6468,14 @@ pub async fn dispatch(
                         serde_json::json!({ "ok": true })
                     }
                     "share" => backend::slack::shared::share(&handle, &buffer.clone().ok_or_else(|| anyhow::anyhow!("share needs a Slack \"bufferId\""))?).await?,
+                    "shareDm" => backend::slack::shared::share_dm(&handle).await?,
+                    "inviteNew" => {
+                        let b = buffer.clone().ok_or_else(|| anyhow::anyhow!("inviteNew needs a Slack \"bufferId\""))?;
+                        backend::slack::manage::invite_new(&handle, &b, p_str(params, "email", ""), p_str(params, "as", "")).await?;
+                        serde_json::json!({ "ok": true })
+                    }
                     "unshare" => {
-                        backend::slack::shared::unshare(&handle, p_str(params, "id", "")).await?;
+                        backend::slack::shared::unshare(&handle, p_str(params, "id", ""), p_bool(params, "direct", false)).await?;
                         serde_json::json!({ "ok": true })
                     }
                     "threads" => backend::slack::extra::threads(state, &handle).await?,

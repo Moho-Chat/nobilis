@@ -22,6 +22,7 @@
 //! - `send` - saying things: send, files, edit, delete, react, typing, read
 //! - `media` - pictures and files: public ones from Slack's image hosts, the workspace's own with the session
 //! - `emoji` - Slack's names for emoji, and the workspace's own
+//! - `features` - what the workspace's plan lets it do, which decides what the window offers
 //! - `drafts` - unsent words, kept on the account for its other apps
 //! - `huddles` - who is in a huddle, and the way in to one
 //! - `shared` - Slack Connect: what is shared with another organisation, and the invitations to it
@@ -38,6 +39,7 @@ pub mod drafts;
 pub mod emoji;
 pub mod events;
 pub mod extra;
+pub mod features;
 pub mod huddles;
 pub mod later;
 pub mod login;

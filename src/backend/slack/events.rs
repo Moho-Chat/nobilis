@@ -192,6 +192,7 @@ pub async fn load(state: &AppState, handle: &Handle, _again: bool) {
                 }
             }
         }
+        world.limit_asked.clear();
         world.conversations = conversations.into_iter().map(|c| (c.id.clone(), c)).collect();
         world.counts = counts;
         world.sections = sections;
@@ -207,6 +208,7 @@ pub async fn load(state: &AppState, handle: &Handle, _again: bool) {
     super::emoji::load(state, handle).await;
     super::own::load_dnd(state, handle).await;
     super::drafts::load(handle).await;
+    super::features::load(state, handle).await;
     // What was said while this was away (closed, or between connections) in the conversations already held: read back
     // now, so the history kept has no hole for paging back to step over.
     let (state, handle) = (state.clone(), handle.clone());
@@ -251,6 +253,7 @@ pub fn workspace_facts(handle: &Handle) -> Value {
         "url": handle.api.base(),
         "plan": world.team.plan,
         "enterprise": (!world.team.enterprise_id.is_empty()).then(|| json!({ "id": world.team.enterprise_id, "name": world.team.enterprise_name })),
+        "can": world.features.facts(),
         "role": people::role_of(&me),
         "admin": me.admin || me.owner || me.primary_owner,
         "conversations": world.conversations.len(),
@@ -609,6 +612,7 @@ pub fn handle(state: &AppState, handle: &Handle, event: &Value) -> Outcome {
                 handle.world.lock().unwrap_or_else(|e| e.into_inner()).groups.insert(id.to_string(), group);
             }
         }
+        "feature_access_policies_updated" | "team_plan_change" | "team_pref_change" => super::features::event(state, handle, event),
         "draft_create" | "draft_update" | "draft_delete" | "draft_sent" => super::drafts::event(state, handle, event),
         "team_rename" | "team_icon_change" | "team_domain_change" => {
             later(state, handle, |state, handle| async move {

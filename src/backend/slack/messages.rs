@@ -534,6 +534,17 @@ pub async fn learn_people(handle: &Handle, messages: &[Value]) {
 /// `before` is the `ts` of the oldest message held. Answers how many came.
 pub async fn history(state: &AppState, handle: &Handle, buffer: &crate::model::Buffer, before: Option<&str>) -> Result<usize> {
     let channel = buffer.remote_id.as_deref().ok_or_else(|| anyhow!("this is not a Slack conversation"))?;
+    // Up against the free plan's limit: there is nothing further back, until the plan changes. Asked once more each time
+    // moho connects (and when Slack says the plan changed), from the oldest real message, with the notice taken away.
+    let mut oldest = None;
+    if before == Some(LIMIT_NOTICE) {
+        if !handle.world.lock().unwrap_or_else(|e| e.into_inner()).limit_asked.insert(channel.to_string()) {
+            return Ok(0);
+        }
+        state.runtime.delete_message(state, &buffer.id, LIMIT_NOTICE);
+        oldest = state.store.oldest_msg_id(&buffer.id).ok().flatten();
+    }
+    let before = oldest.as_deref().or(before);
     let mut args = vec![("channel", channel.to_string()), ("limit", PAGE.to_string()), ("include_pin_count", "false".to_string())];
     if let Some(before) = before.filter(|b| b.contains('.')) {
         args.push(("latest", before.to_string()));

@@ -4,7 +4,7 @@
 //! The directory is the workspace's public channels (`conversations.list`), searched by name and description.
 
 use super::world::{self, Kind};
-use super::{events, messages, Handle};
+use super::{events, features, messages, Handle};
 use crate::model::Buffer;
 use crate::state::AppState;
 use anyhow::{anyhow, bail, Result};
@@ -117,15 +117,24 @@ pub async fn settings(handle: &Handle, buffer: &Buffer) -> Result<Value> {
     let v = handle.api.call("conversations.info", &[("channel", id.clone()), ("include_num_members", "true".into())]).await.map_err(|e| anyhow!("{e}"))?;
     let c = &v["channel"];
     let parsed = world::parse_conversation(c).ok_or_else(|| anyhow!("Slack did not describe it"))?;
-    let (me, creator) = {
+    let (me, creator, can) = {
         let w = handle.world.lock().unwrap_or_else(|e| e.into_inner());
-        (w.me().cloned().unwrap_or_default(), c["creator"].as_str().map(|u| w.name_of(u)))
+        (w.me().cloned().unwrap_or_default(), c["creator"].as_str().map(|u| w.name_of(u)), w.features.clone())
     };
     let admin = me.admin || me.owner || me.primary_owner;
     let guest = me.restricted || me.ultra_restricted;
     let channel = !parsed.is_personal();
     let made_it = c["creator"].as_str() == Some(me.id.as_str());
+    let paid = can.paid.unwrap_or(true);
+    let managers = if channel && paid { managers(handle, &id).await } else { Vec::new() };
+    // A channel's managers look after it as an admin does.
+    let keeper = admin || managers.contains(&me.id);
+    let retention = if channel && keeper && can.may(features::RETENTION) { retention(handle, &id).await } else { None };
+    let huddles = if channel && keeper { handle.api.call("channels.prefs.get", &[("channel_id", id.clone()), ("pref_name", "can_huddle".into())]).await.ok().map(|v| v["pref_value"]["enabled"].as_bool().or(v["pref_value"].as_bool()).unwrap_or(true)) } else { None };
     Ok(json!({
+        "managers": managers,
+        "retention": retention,
+        "huddles": huddles,
         "id": id,
         "name": parsed.name,
         "topic": parsed.topic,
@@ -140,16 +149,60 @@ pub async fn settings(handle: &Handle, buffer: &Buffer) -> Result<Value> {
         "created": parsed.created,
         "posting": posting_of(c),
         "powers": {
-            "convert": channel && !parsed.general && admin && !parsed.archived,
-            "posting": channel && admin && !parsed.archived,
-            "share": channel && !guest && !parsed.general && !parsed.archived,
+            "convert": channel && !parsed.general && keeper && !parsed.archived,
+            "managers": channel && keeper && paid && !parsed.archived,
+            "inviteNew": !guest,
+            "inviteGuests": admin && paid,
+            "posting": channel && keeper && !parsed.archived && (can.may(features::POSTING) || parsed.general),
+            "share": channel && !guest && !parsed.general && !parsed.archived && can.may(features::SHARE_CHANNEL),
             "rename": channel && !guest && !parsed.general || admin && channel,
             "topic": !guest,
-            "archive": channel && !parsed.general && (admin || made_it),
+            "archive": channel && !parsed.general && (keeper || made_it),
             "invite": channel && !guest && !parsed.archived,
             "remove": channel && !parsed.general && (admin || made_it || parsed.kind == Kind::Private && !guest),
         },
     }))
+}
+
+/// Slack's own name for a channel manager.
+const MANAGER: &str = "Rl0A";
+
+/// A channel's managers.
+async fn managers(handle: &Handle, id: &str) -> Vec<String> {
+    let Ok(v) = handle.api.call("admin.roles.entity.listAssignments", &[("entity_id", id.to_string())]).await else { return Vec::new() };
+    v["role_assignments"].as_array().into_iter().flatten().filter(|r| r["role_id"].as_str() == Some(MANAGER)).flat_map(|r| r["users"].as_array().cloned().unwrap_or_default()).filter_map(|u| u.as_str().map(str::to_string)).collect()
+}
+
+/// How long a channel keeps its messages: `type` 0 as the workspace does, 1 for `days` days.
+async fn retention(handle: &Handle, id: &str) -> Option<Value> {
+    let v = handle.api.call("conversations.getRetention", &[("channel", id.to_string())]).await.ok()?;
+    let number = |k: &str| v["retention"][k].as_i64().or(v["retention"][k].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+    Some(json!({ "type": number("retention_type"), "days": number("retention_duration") }))
+}
+
+/// Invites somebody new to the workspace by email: a `member`, a `guest` of this channel and any added later, or a guest
+/// `here` only. Slack writes to them.
+pub async fn invite_new(handle: &Handle, buffer: &Buffer, email: &str, what: &str) -> Result<()> {
+    let id = buffer.remote_id.clone().ok_or_else(|| anyhow!("this is not a Slack conversation"))?;
+    let email = email.trim();
+    if !email.contains('@') || email.contains(char::is_whitespace) {
+        bail!("that is not an email address");
+    }
+    let (kind, flag) = match what {
+        "member" => ("regular", None),
+        "guest" => ("restricted", Some("restricted")),
+        "here" => ("ultra_restricted", Some("ultra_restricted")),
+        _ => bail!("say whether they are a member or a guest"),
+    };
+    let mut args = vec![("invites", json!([{ "email": email, "type": kind, "mode": "manual" }]).to_string()), ("source", "invite_modal".into()), ("channels", id)];
+    if let Some(f) = flag {
+        args.push((f, "true".into()));
+    }
+    let v = handle.api.call("users.admin.inviteBulk", &args).await.map_err(|e| anyhow!("{e}"))?;
+    match v["invites"][0]["ok"].as_bool() {
+        Some(true) => Ok(()),
+        _ => bail!("Slack did not invite them: {}", v["invites"][0]["error"].as_str().unwrap_or("no reason given").replace('_', " ")),
+    }
 }
 
 /// Who may post in a channel, and whether everybody may reply in its threads and call the whole channel (`@channel`).
@@ -210,6 +263,24 @@ pub async fn change(state: &AppState, handle: &Handle, buffer: &Buffer, what: &s
             let mentions = v["mentions"].as_bool().unwrap_or(true).to_string();
             let prefs = json!({ "who_can_post": rule, "can_thread": threads, "enable_at_here": mentions, "enable_at_channel": mentions });
             call("admin.conversations.setConversationPrefs", vec![("channel_id", id.clone()), ("prefs", prefs.to_string())]).await?;
+        }
+        "huddles" => {
+            call("channels.prefs.set", vec![("channel_id", id.clone()), ("prefs", json!({ "can_huddle": value == "true" }).to_string())]).await?;
+        }
+        "retention" => {
+            let v: Value = serde_json::from_str(value)?;
+            let kind = v["type"].as_i64().filter(|k| (0..=1).contains(k)).ok_or_else(|| anyhow!("say how long to keep messages"))?;
+            let mut args = vec![("channel", id.clone()), ("retention_type", kind.to_string())];
+            if kind == 1 {
+                let days = v["days"].as_i64().filter(|d| (1..36_500).contains(d)).ok_or_else(|| anyhow!("say for how many days"))?;
+                args.push(("retention_duration", days.to_string()));
+            }
+            call("conversations.setRetention", args).await?;
+        }
+        "manager" | "notManager" => {
+            let user = user_id_of(handle, value).await?;
+            let method = if what == "manager" { "admin.roles.addMembers" } else { "admin.roles.removeMembers" };
+            call(method, vec![("role_id", MANAGER.into()), ("role_scopes", json!([id]).to_string()), ("user_ids", json!([user]).to_string())]).await?;
         }
         "invite" => {
             let mut ids = Vec::new();

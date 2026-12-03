@@ -140,6 +140,8 @@ pub struct Conversation {
     /// Slack Connect: shared with another organisation's workspace.
     pub ext_shared: bool,
     pub pending_shared: bool,
+    /// Whether huddles are turned off in it.
+    pub no_huddles: bool,
     /// One of an Enterprise Grid organisation's, in more than one of its workspaces.
     pub org_shared: bool,
     pub read_only: bool,
@@ -186,6 +188,7 @@ pub fn parse_conversation(v: &Value) -> Option<Conversation> {
         general: v["is_general"].as_bool().unwrap_or(false),
         ext_shared: v["is_ext_shared"].as_bool().unwrap_or(false),
         pending_shared: v["is_pending_ext_shared"].as_bool().unwrap_or(false),
+        no_huddles: v["properties"]["huddles_restricted"].as_bool().unwrap_or(false),
         org_shared: v["is_org_shared"].as_bool().unwrap_or(false),
         read_only: v["is_read_only"].as_bool().unwrap_or(false),
         posting_restricted: rule("posting_restricted_to"),
@@ -311,6 +314,10 @@ pub struct World {
     pub keywords: Vec<String>,
     /// The messages the account saved for later, by `ts`.
     pub saved: std::collections::HashSet<String>,
+    /// What the workspace's plan lets it do.
+    pub features: super::features::Features,
+    /// Conversations asked again, since connecting, whether the free plan still hides their older messages.
+    pub limit_asked: std::collections::HashSet<String>,
     /// Invitations from other organisations, waiting for an answer.
     pub invites: Vec<super::shared::Invite>,
     /// Unsent words the account left in a conversation's box, or a thread's: by channel and thread.

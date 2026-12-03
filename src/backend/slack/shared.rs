@@ -126,9 +126,16 @@ pub async fn share(handle: &Handle, buffer: &Buffer) -> Result<Value> {
     Ok(json!({ "id": invite, "url": url }))
 }
 
+/// A link with which somebody outside the workspace can write to the account.
+pub async fn share_dm(handle: &Handle) -> Result<Value> {
+    let v = handle.api.call("sharedInvites.getLink", &[]).await.map_err(|e| anyhow!("{e}"))?;
+    Ok(json!({ "id": v["id"], "url": v["link"] }))
+}
+
 /// Takes such a link back.
-pub async fn unshare(handle: &Handle, id: &str) -> Result<()> {
-    handle.api.call("conversations.revokeSharedInvite", &[("invite_id", id.to_string())]).await.map(|_| ()).map_err(|e| anyhow!("{e}"))
+pub async fn unshare(handle: &Handle, id: &str, direct: bool) -> Result<()> {
+    let (method, name) = if direct { ("sharedInvites.revoke", "id") } else { ("conversations.revokeSharedInvite", "invite_id") };
+    handle.api.call(method, &[(name, id.to_string())]).await.map(|_| ()).map_err(|e| anyhow!("{e}"))
 }
 
 #[cfg(test)]

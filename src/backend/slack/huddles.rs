@@ -133,6 +133,16 @@ pub async fn join(handle: &Handle, buffer: &crate::model::Buffer) -> Result<Valu
         bail!("{why}");
     }
     let channel = buffer.remote_id.clone().ok_or_else(|| anyhow!("this is not a Slack conversation"))?;
+    {
+        let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+        if world.conversations.get(&channel).is_some_and(|c| c.no_huddles) {
+            bail!("Huddles are turned off in this channel");
+        }
+        let inside = rooms().lock().unwrap_or_else(|e| e.into_inner()).get(&handle.account_id).and_then(|r| r.get(&channel)).map(|r| r.participants.clone()).unwrap_or_default();
+        if world.features.pairs_only && inside.len() >= 2 && !inside.contains(&world.own_id) {
+            bail!("On this workspace's plan a huddle holds two people, and two are in it");
+        }
+    }
     // Slack seats an account once, so joining here takes the huddle over from its other device. The probe, which may
     // have one account only, asks for a seat beside the other.
     let beside = std::env::var_os("NOBILIS_HUDDLE_BESIDE").is_some();
