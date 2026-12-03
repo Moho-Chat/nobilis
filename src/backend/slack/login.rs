@@ -94,12 +94,17 @@ pub async fn add(state: &AppState, token: &str, cookie: &str, url: Option<&str>,
     Ok(saved)
 }
 
-/// Signs the session out at Slack (`auth.revoke`): asked for by the person, never done behind their back. A pasted token
-/// is revoked only when they say so, since it belongs to their app.
-/// A session Slack has already ended is signed out already.
+/// What ends a session: a browser's is signed out as Slack's own app signs one out (it refuses `auth.revoke`), and a
+/// pasted token is revoked.
+fn ending(token: &str) -> &'static str {
+    if token_kind(token) == Some("browser") { "auth.signout" } else { "auth.revoke" }
+}
+
+/// Signs the session out at Slack: asked for by the person, never done behind their back. A pasted token is revoked only
+/// when they say so, since it belongs to their app. A session Slack has already ended is signed out already.
 pub async fn sign_out(config: &SlackAccountConfig) -> Result<()> {
     let api = Api::new(&config.account_id(), &config.url, config.session());
-    match api.call("auth.revoke", &[]).await {
+    match api.call(ending(&config.token), &[]).await {
         Ok(_) | Err(ApiError::Unauthorized(_)) => Ok(()),
         Err(e) => Err(anyhow!("{e}")),
     }
@@ -115,6 +120,12 @@ mod tests {
         assert_eq!(token_kind("xoxp-123"), Some("token"));
         assert_eq!(token_kind("xoxb-123"), Some("bot"));
         assert_eq!(token_kind("hello"), None);
+    }
+
+    #[test]
+    fn each_kind_of_session_is_ended_its_own_way() {
+        assert_eq!(ending("xoxc-1"), "auth.signout");
+        assert_eq!(ending("xoxp-1"), "auth.revoke");
     }
 
     #[test]
