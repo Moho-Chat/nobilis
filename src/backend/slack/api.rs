@@ -293,6 +293,25 @@ impl Api {
     /// Reads a file the workspace keeps (`url_private`, a thumbnail), with the session: Slack serves none of them to a
     /// stranger. Only Slack's own hosts are asked, so a message cannot send the session elsewhere.
     pub async fn bytes(&self, url: &str) -> Result<(Vec<u8>, Option<String>), ApiError> {
+        let (bytes, content_type) = self.fetch(url).await?;
+        // A session Slack does not take is answered with its sign-in page rather than the file.
+        if content_type.as_deref().is_some_and(|t| t.starts_with("text/html")) {
+            return Err(ApiError::Network("Slack answered with a web page, not the file".into()));
+        }
+        Ok((bytes, content_type))
+    }
+
+    /// A canvas's content, which is itself HTML: told from a sign-in page by the block Slack puts every canvas in.
+    pub async fn canvas(&self, url: &str) -> Result<String, ApiError> {
+        let (bytes, _) = self.fetch(url).await?;
+        let html = String::from_utf8_lossy(&bytes).to_string();
+        if !is_canvas(&html) {
+            return Err(ApiError::Network("Slack answered with a web page, not the canvas".into()));
+        }
+        Ok(html)
+    }
+
+    async fn fetch(&self, url: &str) -> Result<(Vec<u8>, Option<String>), ApiError> {
         if self.halted() {
             return Err(ApiError::Unauthorized("invalid_auth".into()));
         }
@@ -309,10 +328,6 @@ impl Api {
             return Err(ApiError::Network(format!("the file answered {}", status.as_u16())));
         }
         let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        // A session Slack does not take is answered with its sign-in page rather than the file.
-        if content_type.as_deref().is_some_and(|t| t.starts_with("text/html")) {
-            return Err(ApiError::Network("Slack answered with a web page, not the file".into()));
-        }
         let bytes = response.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
         Ok((bytes.to_vec(), content_type))
     }
@@ -334,6 +349,11 @@ impl Api {
         }
         Ok(())
     }
+}
+
+/// Whether a page is a canvas's content (Slack wraps each in this block) rather than some other page of Slack's.
+pub fn is_canvas(html: &str) -> bool {
+    html.trim_start().starts_with("<div class=\"quip-canvas-content\"")
 }
 
 /// `Retry-After`, in seconds.
@@ -387,6 +407,12 @@ mod tests {
         let both = Session { token: "xoxc-1".into(), cookie: "d=xoxd-a; d-s=123".into() };
         assert_eq!(both.cookie_header().as_deref(), Some("d=xoxd-a; d-s=123"));
         assert_eq!(Session { token: "xoxp-1".into(), cookie: String::new() }.cookie_header(), None);
+    }
+
+    #[test]
+    fn a_canvas_is_told_from_a_sign_in_page() {
+        assert!(is_canvas("<div class=\"quip-canvas-content\"><h1>Plan</h1></div>"));
+        assert!(!is_canvas("<!DOCTYPE html><html><title>Sign in | Slack</title></html>"));
     }
 
     #[test]

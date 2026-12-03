@@ -203,7 +203,10 @@ pub async fn load(state: &AppState, handle: &Handle, _again: bool) {
     // What was said while this was away (closed, or between connections) in the conversations already held: read back
     // now, so the history kept has no hole for paging back to step over.
     let (state, handle) = (state.clone(), handle.clone());
-    tokio::spawn(async move { catch_up(&state, &handle).await });
+    tokio::spawn(async move {
+        super::huddles::refresh(&state, &handle).await;
+        catch_up(&state, &handle).await;
+    });
     tracing::info!("slack[{account_id}]: {} conversations", seen.len());
 }
 
@@ -215,7 +218,9 @@ async fn catch_up(state: &AppState, handle: &Handle) {
         let Some(buffer) = messages::buffer_of(state, &handle.account_id, &c.id) else { continue };
         let newest = state.store.newest_message_id(&buffer.id).ok().flatten().filter(|id| id.contains('.'));
         let Some(newest) = newest else { continue };
-        if !c.latest.is_empty() && !world::ts_after(&c.latest, &newest) {
+        // Nothing said since the newest kept. Not by `latest`, which passes over what does not make a channel unread.
+        let updated = handle.world.lock().unwrap_or_else(|e| e.into_inner()).counts.get(&c.id).map(|n| n.updated.clone()).unwrap_or_default();
+        if !updated.is_empty() && !world::ts_after(&updated, &newest) {
             continue;
         }
         if let Err(e) = messages::catch_up(state, handle, &buffer, &newest).await {

@@ -200,14 +200,48 @@ pub async fn canvas(handle: &Handle, buffer: Option<&Buffer>, file: Option<&str>
     let info = handle.api.call("files.info", &[("file", file_id.clone())]).await.map_err(err)?;
     let f = &info["file"];
     let url = f["url_private"].as_str().ok_or_else(|| anyhow!("Slack did not say where the canvas is"))?;
-    let (bytes, _) = handle.api.bytes(url).await.map_err(err)?;
-    let html = String::from_utf8_lossy(&bytes).to_string();
-    Ok(json!({ "id": file_id, "title": f["title"].as_str().or(f["name"].as_str()).unwrap_or("Canvas"), "html": html, "updated": f["updated"].as_i64().or(f["timestamp"].as_i64()) }))
+    let html = handle.api.canvas(url).await.map_err(err)?;
+    // Its pictures are files of the workspace, named in the markup only by a placeholder. The window shows no picture that
+    // somebody else's markup names, so the canvas is cut at each and the picture handed over as a cached file.
+    let mut parts = Vec::new();
+    for (text, picture) in cut_at_pictures(&html) {
+        if !text.trim().is_empty() {
+            parts.push(json!({ "html": text }));
+        }
+        let Some(id) = picture else { continue };
+        let Ok(v) = handle.api.call("files.info", &[("file", id)]).await else { continue };
+        if let Some(a) = messages::attachment_of(&handle.account_id, &v["file"]).filter(|a| a.kind == "image") {
+            parts.push(json!({ "image": a.path, "name": a.filename }));
+        }
+    }
+    Ok(json!({ "id": file_id, "title": f["title"].as_str().or(f["name"].as_str()).unwrap_or("Canvas"), "parts": parts, "updated": f["updated"].as_i64().or(f["timestamp"].as_i64()) }))
+}
+
+/// A canvas's markup cut at its pictures: what comes before each, and the id of the picture's file (none after the last).
+pub fn cut_at_pictures(html: &str) -> Vec<(String, Option<String>)> {
+    static PICTURE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let picture = PICTURE.get_or_init(|| regex::Regex::new(r"<img\b[^>]*_SLACK_FILE_ALT_PLACEHOLDER_(F[A-Z0-9]+)[^>]*>").expect("a fixed pattern parses"));
+    let mut out = Vec::new();
+    let mut at = 0;
+    for c in picture.captures_iter(html) {
+        let whole = c.get(0).expect("a match has a whole");
+        out.push((html[at..whole.start()].to_string(), Some(c[1].to_string())));
+        at = whole.end();
+    }
+    out.push((html[at..].to_string(), None));
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_canvas_is_cut_at_its_pictures() {
+        let parts = cut_at_pictures("<p>one</p><img src='/collab/x' alt=\"_SLACK_FILE_ALT_PLACEHOLDER_F0CPUH4J37A\"><p>two</p>");
+        assert_eq!(parts, vec![("<p>one</p>".to_string(), Some("F0CPUH4J37A".to_string())), ("<p>two</p>".to_string(), None)]);
+        assert_eq!(cut_at_pictures("<p>none</p>").len(), 1);
+    }
 
     #[test]
     fn a_drafts_words_are_read_out_of_its_blocks() {

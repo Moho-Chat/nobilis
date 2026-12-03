@@ -417,8 +417,9 @@ fn quoted(state: &AppState, buffer_id: &str, root: &str, thread: bool) -> ReplyP
 }
 
 /// A huddle's message carries the huddle as a card: who is in it, and the way to it while it goes.
-fn with_huddle(handle: &Handle, channel: &str, m: &Value, mut embeds: Vec<Embed>) -> Vec<Embed> {
+fn with_huddle(state: &AppState, handle: &Handle, channel: &str, m: &Value, mut embeds: Vec<Embed>) -> Vec<Embed> {
     if m["subtype"].as_str() == Some("huddle_thread") {
+        super::huddles::note(state, handle, &m["room"]);
         embeds.extend(super::huddles::huddle_card(handle, channel, m));
     }
     embeds
@@ -458,7 +459,7 @@ pub fn record(state: &AppState, handle: &Handle, channel_id: &str, m: &Value) ->
     let reply = root.map(|r| quoted(state, &buffer.id, r, !broadcast));
     let author = m["user"].as_str().or(m["bot_id"].as_str()).map(str::to_string);
     let style = (!shaped.badges.is_empty()).then_some(crate::model::SenderStyle { color: None, badges: shaped.badges });
-    let embeds = with_jumps(state, account_id, with_huddle(handle, channel_id, m, shaped.embeds));
+    let embeds = with_jumps(state, account_id, with_huddle(state, handle, channel_id, m, shaped.embeds));
     let recorded = state.runtime.record_message_at(state, account_id, &buffer.name, &buffer.kind, &shaped.from, &shaped.body, shaped.action, "chat", reply, Some(ts.to_string()), shaped.highlight, shaped.avatar, embeds, shaped.attachments, author, when, None, style);
     if !shaped.reactions.is_empty() && state.store.set_reactions(&buffer.id, ts, &shaped.reactions).unwrap_or(false) {
         state.events.emit("reactionsChanged", json!({ "bufferId": buffer.id, "id": ts, "reactions": shaped.reactions }));
@@ -486,7 +487,7 @@ pub fn update(state: &AppState, handle: &Handle, channel_id: &str, m: &Value) {
         return;
     }
     let shaped = shape(handle, m);
-    let embeds = with_jumps(state, &handle.account_id, with_huddle(handle, channel_id, m, shaped.embeds));
+    let embeds = with_jumps(state, &handle.account_id, with_huddle(state, handle, channel_id, m, shaped.embeds));
     if m["edited"].is_object() || m["subtype"].as_str() == Some("tombstone") {
         state.runtime.update_message(state, &buffer.id, ts, &shaped.body, &embeds, &shaped.attachments);
     } else {

@@ -74,7 +74,11 @@ pub fn all_members(state: &AppState, handle: &Handle) -> Vec<(String, Value)> {
 
 /// `sh_room_join`, `sh_room_update`, `sh_room_leave`: the room as it now is, in each of its conversations.
 pub fn event(state: &AppState, handle: &Handle, event: &Value) {
-    let v = &event["room"];
+    note(state, handle, &event["room"]);
+}
+
+/// A room as Slack describes it now - in an event, or in the huddle's own message read from history.
+pub fn note(state: &AppState, handle: &Handle, v: &Value) {
     let Some(room) = parse_room(v) else { return };
     let ended = v["has_ended"].as_bool().unwrap_or(false) || room.participants.is_empty();
     let channels: Vec<String> = v["channels"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
@@ -88,7 +92,10 @@ pub fn event(state: &AppState, handle: &Handle, event: &Value) {
         let mine = all.entry(handle.account_id.clone()).or_default();
         for c in &channels {
             if ended {
-                mine.remove(c);
+                // Only this huddle: an old one read from history does not end the one going on now.
+                if mine.get(c).is_some_and(|r| r.id == room.id) {
+                    mine.remove(c);
+                }
             } else {
                 mine.insert(c.clone(), room.clone());
             }
@@ -101,6 +108,26 @@ pub fn event(state: &AppState, handle: &Handle, event: &Value) {
             super::people::learn(&handle, unknown).await;
             tell(&state, &handle, &channels);
         });
+    }
+}
+
+/// The title of a huddle's card while it goes.
+const GOING_ON: &str = "Huddle going on";
+
+/// On connecting: the huddles last heard of are forgotten, and those whose message still says they are going on are read
+/// again - so one that began or ended while this was away is shown as it is.
+pub async fn refresh(state: &AppState, handle: &Handle) {
+    let before: Vec<String> = rooms().lock().unwrap_or_else(|e| e.into_inner()).remove(&handle.account_id).map(|r| r.into_keys().collect()).unwrap_or_default();
+    tell(state, handle, &before);
+    for buffer in state.runtime.list_buffers().into_iter().filter(|b| b.account_id == handle.account_id) {
+        let Some(channel) = buffer.remote_id.clone() else { continue };
+        let kept = state.store.get_backlog(&buffer.id, 0, 300).unwrap_or_default();
+        for m in kept.iter().filter(|m| m.embeds.iter().any(|e| e.title.as_deref() == Some(GOING_ON))) {
+            let Ok(page) = handle.api.call("conversations.history", &[("channel", channel.clone()), ("latest", m.id.clone()), ("inclusive", "true".into()), ("limit", "1".into())]).await else { continue };
+            if page["messages"][0]["ts"].as_str() == Some(m.id.as_str()) {
+                messages::update(state, handle, &channel, &page["messages"][0]);
+            }
+        }
     }
 }
 
@@ -136,7 +163,7 @@ pub fn huddle_card(handle: &Handle, channel: &str, m: &Value) -> Option<Embed> {
     }
     Some(Embed {
         kind: Some("call".into()),
-        title: Some(if ended { "Huddle ended".into() } else { "Huddle going on".into() }),
+        title: Some(if ended { "Huddle ended".into() } else { GOING_ON.into() }),
         description: (!description.is_empty()).then_some(description),
         cta: (!ended).then(|| EmbedLink { label: "Open the huddle in Slack".into(), url: Some(web_address(&world.team.id, channel)) }),
         ..Default::default()

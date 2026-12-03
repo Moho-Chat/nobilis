@@ -238,7 +238,10 @@ pub struct Count {
     pub has_unreads: bool,
     pub mentions: i64,
     pub last_read: String,
+    /// The newest message that counts as unread.
     pub latest: String,
+    /// When anything was last said there: what does not make it unread (a huddle's message, a join) moves this alone.
+    pub updated: String,
 }
 
 pub fn parse_counts(v: &Value) -> HashMap<String, Count> {
@@ -253,6 +256,7 @@ pub fn parse_counts(v: &Value) -> HashMap<String, Count> {
                     mentions: c["mention_count"].as_i64().unwrap_or(0),
                     last_read: real_ts(c["last_read"].as_str()),
                     latest: real_ts(c["latest"].as_str()),
+                    updated: real_ts(c["updated"].as_str()),
                 },
             );
         }
