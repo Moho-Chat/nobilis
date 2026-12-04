@@ -1,3 +1,5 @@
+// The dispatcher awaits nearly everything the daemon does, as one type deeper than the compiler looks by default.
+#![recursion_limit = "256"]
 mod accounts;
 mod apm;
 mod audio;
@@ -181,6 +183,13 @@ fn init_logging() {
     tracing_subscriber::fmt()
         .with_max_level(level)
         .with_ansi(std::io::stdout().is_terminal())
+        // A line that cannot be written is dropped, and nothing else. The
+        // daemon outlives the window that started it, and takes that window's
+        // pipes with it as dead ends: tracing-subscriber's default reports
+        // the failed write with `eprintln!`, which panics when stderr is gone
+        // too, so every task died at its first log line - which for a
+        // connection is the moment it drops, before it can reconnect.
+        .log_internal_errors(false)
         .init();
 }
 
@@ -401,6 +410,11 @@ async fn run() -> Result<()> {
     for cfg in state.accounts.all_rocketchat() {
         if !state.accounts.is_disconnected(&cfg.account_id()) {
             backend::rocketchat::spawn(state.clone(), cfg);
+        }
+    }
+    for cfg in state.accounts.all_slack() {
+        if !state.accounts.is_disconnected(&cfg.account_id()) {
+            backend::slack::spawn(state.clone(), cfg);
         }
     }
     for cfg in state.accounts.all_googlechat() {

@@ -12,6 +12,7 @@
 //! nobody can name.
 pub mod discord;
 pub mod googlechat;
+pub mod slack;
 pub mod irc;
 pub mod kick;
 pub mod matrix;

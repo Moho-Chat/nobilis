@@ -238,6 +238,7 @@ pub fn ready(state: &AppState, handle: &Handle, data: &Value) {
         for g in data["guilds"].as_array().into_iter().flatten() {
             world.put_guild(g);
             for s in g["voice_states"].as_array().into_iter().flatten() {
+                super::voice::keep_member(&mut world, s);
                 super::voice::keep_state(handle, s);
             }
         }

@@ -791,6 +791,103 @@ impl GoogleChatAccountConfig {
     }
 }
 
+/// A Slack account: a person in one workspace (see backend/slack and Gitea issue #24). The account is a session: either
+/// the one Slack's own sign-in page gave a browser window here (an `xoxc-` token, good only beside the browser's `d`
+/// cookie), or a user token (`xoxp-`) the person made for an app of their own and pasted. Both are as private as a
+/// password: kept here (this file is the owner's only), never logged, never put in an address. The debug print of this
+/// record leaves them out.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct SlackAccountConfig {
+    /// The workspace's id (`T...`). With the user's, the account's id here.
+    #[serde(default)]
+    pub team_id: String,
+    /// The person's id in the workspace (`U...` or `W...`).
+    #[serde(default)]
+    pub user_id: String,
+    /// The workspace's address (`https://acme.slack.com`), where its Web API is asked.
+    #[serde(default)]
+    pub url: String,
+    /// The workspace's name, for the sidebar.
+    #[serde(default)]
+    pub team_name: String,
+    /// The Enterprise Grid organisation the workspace belongs to, where it does.
+    #[serde(default)]
+    pub enterprise_id: String,
+    /// The person's handle in the workspace.
+    #[serde(default)]
+    pub username: String,
+    /// The session's token: `xoxc-` (a browser's) or `xoxp-` (a user token).
+    #[serde(default)]
+    pub token: String,
+    /// The browser's `d` cookie (and `d-s`), which an `xoxc-` token needs beside it. Empty for a user token.
+    #[serde(default)]
+    pub cookie: String,
+    /// The Slack app's own token (`xapp-`), which a user token needs beside it: Slack gives the live connection of an
+    /// app made today to the app (Socket Mode), not to the person. Empty for a browser session.
+    #[serde(default)]
+    pub app_token: String,
+    /// The sign-in's other cookies, by which Slack knows the email confirmed there and lists its workspaces
+    /// (backend/slack/workspaces.rs). As private as the session.
+    #[serde(default)]
+    pub jar: String,
+    /// Slack has listed this workspace among its person's, so its absence means something.
+    #[serde(default)]
+    pub listed: bool,
+    /// Workspaces of the same sign-in the person removed here.
+    #[serde(default)]
+    pub left_out: Vec<String>,
+    /// How the account signed in: `browser` or `token`. A browser session was made here and is signed out at Slack when
+    /// the person asks; a pasted token belongs to their app and is left alone.
+    #[serde(default)]
+    pub method: String,
+    /// What to call this account here. Local: Slack is never told about it.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Whether this account's connections go through Tor or the SOCKS5 proxy set in the network settings.
+    #[serde(default)]
+    pub use_tor: bool,
+    /// Strict routing: everything the window loads for this account's conversations goes through the route too.
+    #[serde(default)]
+    pub strict_route: bool,
+    /// Whether a message sent with a link asks Slack to show the link's preview (Slack's own default is to).
+    #[serde(default = "default_true")]
+    pub unfurl: bool,
+    /// How long moho's Do not disturb pauses Slack's notifications for, in minutes (0: a day).
+    #[serde(default)]
+    pub dnd_minutes: i64,
+}
+
+impl std::fmt::Debug for SlackAccountConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackAccountConfig")
+            .field("team_id", &self.team_id)
+            .field("user_id", &self.user_id)
+            .field("url", &self.url)
+            .field("method", &self.method)
+            .field("token", &crate::backend::slack::api::redact(&self.token))
+            .field("cookie", &if self.cookie.is_empty() { "none" } else { "[redacted]" })
+            .field("app_token", &if self.app_token.is_empty() { "none" } else { "[redacted]" })
+            .field("use_tor", &self.use_tor)
+            .finish()
+    }
+}
+
+impl SlackAccountConfig {
+    pub fn account_id(&self) -> String {
+        crate::backend::slack::account_id(&self.team_id, &self.user_id)
+    }
+
+    /// Whether there is a sign-in behind this account.
+    pub fn is_signed_in(&self) -> bool {
+        !self.user_id.is_empty() && !self.token.is_empty()
+    }
+
+    /// The session's secrets, for the Web API client.
+    pub fn session(&self) -> crate::backend::slack::api::Session {
+        crate::backend::slack::api::Session { token: self.token.clone(), cookie: self.cookie.clone() }
+    }
+}
+
 /// An XMPP account: a JID on a server the account names (XMPP has no operator, so every account is "self-hosted" in
 /// the way a Matrix account is), signed in with a password. The password is as private as a Discord token is: kept
 /// here, never logged, never put in an address. See backend/xmpp and Gitea issue #23.
@@ -977,6 +1074,8 @@ struct AccountsFile {
     rocketchat: Vec<RocketChatAccountConfig>,
     #[serde(default, rename = "googlechat_account")]
     googlechat: Vec<GoogleChatAccountConfig>,
+    #[serde(default, rename = "slack_account")]
+    slack: Vec<SlackAccountConfig>,
     /// Account ids the user explicitly disconnected, so they stay disconnected
     /// across restarts until reconnected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1016,6 +1115,8 @@ pub struct AccountStore {
     rocketchat: Mutex<HashMap<String, RocketChatAccountConfig>>,
     /// And this one.
     googlechat: Mutex<HashMap<String, GoogleChatAccountConfig>>,
+    /// And this one.
+    slack: Mutex<HashMap<String, SlackAccountConfig>>,
     /// Account ids the user explicitly disconnected.
     disconnected: Mutex<std::collections::BTreeSet<String>>,
 }
@@ -1028,7 +1129,7 @@ impl AccountStore {
     }
 
     pub fn open(path: PathBuf) -> Result<Self> {
-        let (irc, discord, sneedchat, matrix, kick, steam, twitch, telegram, stoat, xmpp, signal, fluxer, mattermost, rocketchat, googlechat, disconnected) = if path.exists() {
+        let (irc, discord, sneedchat, matrix, kick, steam, twitch, telegram, stoat, xmpp, signal, fluxer, mattermost, rocketchat, googlechat, slack, disconnected) = if path.exists() {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
             let file: AccountsFile = toml::from_str(&text)
@@ -1048,10 +1149,11 @@ impl AccountStore {
             let mattermost = file.mattermost.into_iter().map(|a| (a.account_id(), a)).collect();
             let rocketchat = file.rocketchat.into_iter().map(|a| (a.account_id(), a)).collect();
             let googlechat = file.googlechat.into_iter().map(|a| (a.account_id(), a)).collect();
+            let slack = file.slack.into_iter().map(|a| (a.account_id(), a)).collect();
             let disconnected = file.disconnected.into_iter().collect();
-            (irc, discord, sneedchat, matrix, kick, steam, twitch, telegram, stoat, xmpp, signal, fluxer, mattermost, rocketchat, googlechat, disconnected)
+            (irc, discord, sneedchat, matrix, kick, steam, twitch, telegram, stoat, xmpp, signal, fluxer, mattermost, rocketchat, googlechat, slack, disconnected)
         } else {
-            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), std::collections::BTreeSet::new())
+            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), std::collections::BTreeSet::new())
         };
         Ok(Self {
             path,
@@ -1070,6 +1172,7 @@ impl AccountStore {
             xmpp: Mutex::new(xmpp),
             rocketchat: Mutex::new(rocketchat),
             googlechat: Mutex::new(googlechat),
+            slack: Mutex::new(slack),
             disconnected: Mutex::new(disconnected),
         })
     }
@@ -1101,6 +1204,7 @@ impl AccountStore {
             xmpp: self.xmpp.lock().unwrap().values().cloned().collect(),
             rocketchat: self.rocketchat.lock().unwrap().values().cloned().collect(),
             googlechat: self.googlechat.lock().unwrap().values().cloned().collect(),
+            slack: self.slack.lock().unwrap().values().cloned().collect(),
             disconnected: self.disconnected.lock().unwrap().iter().cloned().collect(),
         };
         let text = toml::to_string_pretty(&file)?;
@@ -1143,6 +1247,7 @@ impl AccountStore {
             || self.get_signal(account_id).is_some()
             || self.get_rocketchat(account_id).is_some()
             || self.get_googlechat(account_id).is_some()
+            || self.get_slack(account_id).is_some()
     }
 
     pub fn all_irc(&self) -> Vec<IrcAccountConfig> {
@@ -1599,6 +1704,49 @@ impl AccountStore {
         Ok(true)
     }
 
+    pub fn get_slack(&self, account_id: &str) -> Option<SlackAccountConfig> {
+        self.slack.lock().unwrap().get(account_id).cloned()
+    }
+
+    pub fn all_slack(&self) -> Vec<SlackAccountConfig> {
+        self.slack.lock().unwrap().values().cloned().collect()
+    }
+
+    /// Upserts: signing in again replaces the session and keeps what the person set up here.
+    pub fn add_slack(&self, mut config: SlackAccountConfig) -> Result<SlackAccountConfig> {
+        let id = config.account_id();
+        {
+            let mut slack = self.slack.lock().unwrap();
+            if let Some(old) = slack.get(&id) {
+                config.unfurl = old.unfurl;
+                config.dnd_minutes = old.dnd_minutes;
+                config.strict_route |= old.strict_route;
+                config.use_tor |= old.use_tor;
+                config.listed |= old.listed;
+                // Signing in to one workspace does not bring back another removed here.
+                config.left_out.extend(old.left_out.iter().filter(|t| **t != config.team_id).cloned());
+                if config.display_name.is_none() {
+                    config.display_name = old.display_name.clone();
+                }
+            }
+            slack.insert(id, config.clone());
+        }
+        self.persist(&self.irc.lock().unwrap(), &self.discord.lock().unwrap(), &self.sneedchat.lock().unwrap(), &self.matrix.lock().unwrap(), &self.kick.lock().unwrap())?;
+        Ok(config)
+    }
+
+    pub fn mutate_slack(&self, account_id: &str, change: impl FnOnce(&mut SlackAccountConfig)) -> Result<bool> {
+        {
+            let mut slack = self.slack.lock().unwrap();
+            match slack.get_mut(account_id) {
+                None => return Ok(false),
+                Some(account) => change(account),
+            }
+        }
+        self.persist(&self.irc.lock().unwrap(), &self.discord.lock().unwrap(), &self.sneedchat.lock().unwrap(), &self.matrix.lock().unwrap(), &self.kick.lock().unwrap())?;
+        Ok(true)
+    }
+
     pub fn get_xmpp(&self, account_id: &str) -> Option<XmppAccountConfig> {
         self.xmpp.lock().unwrap().get(account_id).cloned()
     }
@@ -1875,6 +2023,10 @@ impl AccountStore {
             a.use_tor = routed;
             a.strict_route = strict;
             true
+        } else if let Some(a) = self.slack.lock().unwrap().get_mut(account_id) {
+            a.use_tor = routed;
+            a.strict_route = strict;
+            true
         } else {
             false
         };
@@ -1927,6 +2079,9 @@ impl AccountStore {
             return pick(a.use_tor, a.strict_route);
         }
         if let Some(a) = self.get_googlechat(account_id) {
+            return pick(a.use_tor, a.strict_route);
+        }
+        if let Some(a) = self.get_slack(account_id) {
             return pick(a.use_tor, a.strict_route);
         }
         self.get_kick(account_id).and_then(|a| pick(a.use_tor, a.strict_route))
@@ -2087,7 +2242,8 @@ impl AccountStore {
         {
             let removed = self.mattermost.lock().unwrap().remove(account_id).is_some()
                 || self.rocketchat.lock().unwrap().remove(account_id).is_some()
-                || self.googlechat.lock().unwrap().remove(account_id).is_some();
+                || self.googlechat.lock().unwrap().remove(account_id).is_some()
+                || self.slack.lock().unwrap().remove(account_id).is_some();
             if removed {
                 self.persist(&self.irc.lock().unwrap(), &self.discord.lock().unwrap(), &self.sneedchat.lock().unwrap(), &self.matrix.lock().unwrap(), &self.kick.lock().unwrap())?;
                 return Ok(true);
@@ -2295,6 +2451,9 @@ impl AccountStore {
         if self.mutate_googlechat(account_id, |a| a.display_name = value.clone())? {
             return Ok(true);
         }
+        if self.mutate_slack(account_id, |a| a.display_name = value.clone())? {
+            return Ok(true);
+        }
         let mut kick = self.kick.lock().unwrap();
         match kick.get_mut(account_id) {
             None => Ok(false),
@@ -2353,6 +2512,9 @@ impl AccountStore {
             return named(&a.display_name);
         }
         if let Some(a) = self.googlechat.lock().unwrap().get(account_id) {
+            return named(&a.display_name);
+        }
+        if let Some(a) = self.slack.lock().unwrap().get(account_id) {
             return named(&a.display_name);
         }
         self.kick.lock().unwrap().get(account_id).and_then(|a| named(&a.display_name))
@@ -2879,6 +3041,56 @@ pub fn mattermost_account_to_json(a: &MattermostAccountConfig, state: &str) -> A
         sasl_mechanism: String::new(),
         has_sasl_certificate: false,
         current_nick: String::new(),
+        highlight_keywords: Vec::new(),
+        ssl: true,
+        has_password: a.is_signed_in(),
+        avatar_url: None,
+        sneedchat_rooms: Vec::new(),
+        tor_mode: None,
+        tor_proxy: None,
+        use_tor: a.use_tor,
+        route_level: route_level(a.use_tor, a.strict_route),
+        has_key_backup: false,
+        rtc_focus_url: None,
+        sliding_sync: false,
+        dehydration: false,
+        web_session: false,
+        moderation: false,
+        disconnected: false,
+        stop_reason: String::new(),
+        reactions: false,
+    }
+}
+
+/// Slack has none of IRC's concepts either. `has_password` says there is a session behind the account; the sidebar
+/// names it by the workspace and the person's handle.
+pub fn slack_account_to_json(a: &SlackAccountConfig, state: &str) -> Account {
+    Account {
+        id: a.account_id(),
+        service: "slack".to_string(),
+        status: "online".to_string(),
+        status_text: String::new(),
+        auto_idle: false,
+        display_name: a
+            .display_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(match (a.team_name.is_empty(), a.username.is_empty()) {
+                (false, false) => format!("{} ({})", a.team_name, a.username),
+                (false, true) => a.team_name.clone(),
+                _ => a.username.clone(),
+            }).filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| a.user_id.clone()),
+        state: state.to_string(),
+        autojoin: String::new(),
+        has_nickserv_password: false,
+        sasl_enabled: false,
+        sasl_username: String::new(),
+        allow_plaintext_sasl: false,
+        reconnect_for_sasl: false,
+        sasl_mechanism: String::new(),
+        has_sasl_certificate: false,
+        current_nick: a.username.clone(),
         highlight_keywords: Vec::new(),
         ssl: true,
         has_password: a.is_signed_in(),

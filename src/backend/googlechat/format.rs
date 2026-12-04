@@ -40,6 +40,64 @@ fn kind_from_mime(mime: &str) -> String {
     .to_string()
 }
 
+/// Extracts a Google Chat Space ID from a `chat.google.com/room/<id>` or `mail.google.com/chat/...#chat/space/<id>` URL.
+fn google_chat_space_id(href: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(href).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let valid_id = |s: &str| s.len() >= 4 && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if host == "chat.google.com" {
+        let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+        let p = if segs.first() == Some(&"u") && segs.get(1).is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())) {
+            &segs[2..]
+        } else {
+            &segs[..]
+        };
+        if p.first() == Some(&"room") {
+            let id = *p.get(1)?;
+            if valid_id(id) {
+                return Some(id.to_string());
+            }
+        }
+    } else if host == "mail.google.com" && parsed.path().starts_with("/chat") {
+        let frag = parsed.fragment()?.trim_start_matches('/');
+        let parts: Vec<&str> = frag.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.first() == Some(&"chat") && parts.get(1) == Some(&"space") {
+            let id = *parts.get(2)?;
+            if valid_id(id) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a Google Meet meeting code from `https://meet.google.com/abc-defg-hij` or `lookup/<code>`.
+fn google_meet_code(href: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(href).ok()?;
+    if parsed.scheme() != "https" || !parsed.host_str()?.eq_ignore_ascii_case("meet.google.com") {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() == 1 {
+        let code = segs[0];
+        let parts: Vec<&str> = code.split('-').collect();
+        if parts.len() == 3
+            && parts[0].len() == 3
+            && parts[1].len() == 4
+            && parts[2].len() == 3
+            && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_alphabetic()))
+        {
+            return Some(code.to_ascii_lowercase());
+        }
+    } else if segs.len() == 2 && segs[0].eq_ignore_ascii_case("lookup") {
+        let token = segs[1];
+        if token.len() >= 4 && token.len() <= 64 && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Some(format!("lookup/{token}"));
+        }
+    }
+    None
+}
+
 /// Whether a `UrlMetadata` annotation carries an inlineable image/GIF supplied by Google (`image_url`).
 fn is_inlineable_url_media(ann: &pb::Annotation, meta: &pb::UrlMetadata) -> bool {
     if meta.should_not_render() || meta.image_url().is_empty() {
@@ -107,17 +165,48 @@ pub fn render(message: &pb::Message, own: &str, account_id: &str) -> Rendered {
                             ..Default::default()
                         });
                     }
-                } else if valid_href && !url.should_not_render() && (!url.title().is_empty() || !url.snippet().is_empty()) {
-                    let image_url = (!url.image_url().is_empty() && !account_id.is_empty())
-                        .then(|| media::cached_external(account_id, url.image_url(), None))
-                        .flatten();
-                    embeds.push(Embed {
-                        title: (!url.title().is_empty()).then(|| url.title().to_string()),
-                        description: (!url.snippet().is_empty()).then(|| url.snippet().to_string()),
-                        url: Some(href),
-                        image_url,
-                        ..Default::default()
-                    });
+                } else if valid_href && !url.should_not_render() {
+                    if let Some(space_id) = google_chat_space_id(&href) {
+                        let image_url = (!url.image_url().is_empty() && !account_id.is_empty())
+                            .then(|| media::cached_external(account_id, url.image_url(), None))
+                            .flatten();
+                        let title = if url.title().is_empty() { format!("Google Chat Space ({space_id})") } else { url.title().to_string() };
+                        let target = format!("space:{space_id}");
+                        embeds.push(Embed {
+                            kind: Some("invite".to_string()),
+                            title: Some(title),
+                            description: (!url.snippet().is_empty()).then(|| url.snippet().to_string()),
+                            provider: Some("Google Chat".to_string()),
+                            target: Some(target.clone()),
+                            cta: Some(EmbedLink { label: "Join".to_string(), url: Some(target) }),
+                            url: Some(href),
+                            image_url,
+                            ..Default::default()
+                        });
+                    } else if let Some(code) = google_meet_code(&href) {
+                        embeds.push(Embed {
+                            kind: Some("meet".to_string()),
+                            color: Some(0x00897b),
+                            icon: Some("videocam".to_string()),
+                            title: Some(if !url.title().is_empty() { url.title().to_string() } else { "Google Meet".to_string() }),
+                            description: Some(format!("meet.google.com/{code}")),
+                            provider: Some("Google Meet".to_string()),
+                            cta: Some(EmbedLink { label: "Join".to_string(), url: Some(href.clone()) }),
+                            url: Some(href),
+                            ..Default::default()
+                        });
+                    } else if !url.title().is_empty() || !url.snippet().is_empty() {
+                        let image_url = (!url.image_url().is_empty() && !account_id.is_empty())
+                            .then(|| media::cached_external(account_id, url.image_url(), None))
+                            .flatten();
+                        embeds.push(Embed {
+                            title: (!url.title().is_empty()).then(|| url.title().to_string()),
+                            description: (!url.snippet().is_empty()).then(|| url.snippet().to_string()),
+                            url: Some(href),
+                            image_url,
+                            ..Default::default()
+                        });
+                    }
                 }
             }
             Some(Metadata::UserMentionMetadata(mention)) => {
@@ -637,5 +726,41 @@ mod tests {
         assert_eq!(rendered.embeds[1].title.as_deref(), Some("App Card"));
         // Raw HTML in body is never emitted unescaped in `html`.
         assert!(rendered.html.as_deref().map(|h| !h.contains("<script>")).unwrap_or(true));
+    }
+
+    #[test]
+    fn google_chat_space_and_meet_url_annotations_become_native_cards() {
+        let space_ann = pb::Annotation {
+            start_index: Some(0),
+            length: Some(0),
+            metadata: Some(Metadata::UrlMetadata(pb::UrlMetadata {
+                title: Some("Design Team".into()),
+                snippet: Some("Join our Space".into()),
+                url: Some(pb::Url { url: Some("https://chat.google.com/room/AAQAbCdEfGh".into()) }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let meet_ann = pb::Annotation {
+            start_index: Some(0),
+            length: Some(0),
+            metadata: Some(Metadata::UrlMetadata(pb::UrlMetadata {
+                url: Some(pb::Url { url: Some("https://meet.google.com/abc-defg-hij".into()) }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let m = pb::Message {
+            text_body: Some(String::new()),
+            annotations: vec![space_ann, meet_ann],
+            ..Default::default()
+        };
+        let rendered = render(&m, "", "");
+        assert_eq!(rendered.embeds.len(), 2);
+        assert_eq!(rendered.embeds[0].kind.as_deref(), Some("invite"));
+        assert_eq!(rendered.embeds[0].target.as_deref(), Some("space:AAQAbCdEfGh"));
+        assert_eq!(rendered.embeds[0].cta.as_ref().and_then(|c| c.url.as_deref()), Some("space:AAQAbCdEfGh"));
+        assert_eq!(rendered.embeds[1].kind.as_deref(), Some("meet"));
+        assert_eq!(rendered.embeds[1].description.as_deref(), Some("meet.google.com/abc-defg-hij"));
     }
 }

@@ -987,7 +987,7 @@ pub async fn start_huddle(state: &AppState, handle: &Handle, buffer: &Buffer) ->
     let meeting_url = url.ok_or_else(|| "Google Chat did not return a Meet/Huddle URL".to_string())?;
     let meeting_code = meeting_url
         .split('/')
-        .last()
+        .next_back()
         .unwrap_or("")
         .split('?')
         .next()
