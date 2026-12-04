@@ -4,7 +4,8 @@
 //! Slack's sign-in page knows somebody by the email they confirmed (a cookie it leaves beside the session's), lists every
 //! workspace that email is in (`signin.findWorkspaces`) and opens each without asking again. What is open is listed, with
 //! a session for each, by the page Slack's web app starts from. moho keeps the sign-in's cookies and asks both, every few
-//! minutes: Slack sends nothing when somebody is added to a workspace they are not connected to.
+//! minutes: Slack sends nothing when somebody is added to a workspace they are not connected to. Slack takes an email as
+//! confirmed for about an hour; after that a workspace joined elsewhere is found by signing in again.
 
 use super::api::{Api, ApiError};
 use crate::accounts::SlackAccountConfig;
@@ -47,7 +48,7 @@ impl Jar {
         }
     }
 
-    /// Takes in what an answer set: Slack renews a sign-in's cookies as it is used, and one not renewed lapses.
+    /// Takes in what an answer set, as a browser does.
     fn take_in(&mut self, answer: &reqwest::Response) {
         for set in answer.headers().get_all(reqwest::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok()) {
             self.absorb(set);
@@ -56,6 +57,11 @@ impl Jar {
 
     pub fn header(&self) -> String {
         self.0.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+    }
+
+    /// Whether it still says which emails were confirmed.
+    fn knows_email(&self) -> bool {
+        self.0.contains_key("oi")
     }
 
     /// What tells one sign-in from another.
@@ -170,7 +176,7 @@ async fn sync(state: &AppState, config: &SlackAccountConfig) -> Result<()> {
     let left = |team: &str| held.iter().any(|a| a.left_out.iter().any(|t| t == team));
     let mut jar = Jar::parse(held.iter().map(|a| a.jar.as_str()).find(|j| !j.is_empty()).unwrap_or(&config.cookie));
     let mut listed = HashSet::new();
-    if held.iter().any(|a| !a.jar.is_empty()) {
+    if jar.knows_email() {
         match find(&id, &mut jar).await? {
             Some(found) => {
                 listed.extend(found.keys().cloned());
@@ -186,9 +192,10 @@ async fn sync(state: &AppState, config: &SlackAccountConfig) -> Result<()> {
                     }
                 }
             }
-            // The email has to be confirmed again, which signing in does.
+            // The email has to be confirmed again, which signing in does: not asked until then.
             None => {
                 tracing::info!("slack: Slack no longer lists this sign-in's workspaces; signing in again brings that back");
+                jar.0.remove("oi");
             }
         }
     }
