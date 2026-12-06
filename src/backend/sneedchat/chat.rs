@@ -566,10 +566,18 @@ pub(super) async fn admit(session: &Session, host: &str) -> Result<()> {
     Ok(())
 }
 
-/// A JSON read from the chat's own API, admitted.
+/// A JSON read from the chat's own API, admitted. The chat's session cookie
+/// runs out while the socket it opened stays up, so a read the chat no
+/// longer recognises is admitted again and asked once more.
 pub(super) async fn api_get(session: &Session, host: &str, path: &str) -> Result<Value> {
     let base = format!("https://{host}");
-    let resp = session.http.request(hyper::Method::GET, &format!("{base}/chat/v1/{path}"), None, None, &[("Accept", "application/json"), ("Origin", &base)]).await?;
+    let url = format!("{base}/chat/v1/{path}");
+    let headers = [("Accept", "application/json"), ("Origin", base.as_str())];
+    let mut resp = session.http.request(hyper::Method::GET, &url, None, None, &headers).await?;
+    if resp.status == 401 {
+        admit(session, host).await.context("admitting the chat session again")?;
+        resp = session.http.request(hyper::Method::GET, &url, None, None, &headers).await?;
+    }
     if !(200..300).contains(&resp.status) {
         bail!("the chat answered HTTP {} for {path}", resp.status);
     }

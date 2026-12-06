@@ -307,22 +307,33 @@ pub async fn react(account_id: &str, msg_id: &str, emoji: &str, add: bool) -> Re
     chat.command(&format!("react:{message}"), json!({ "t": "react", "chat_message_uuid": message, "reaction_code": reaction })).await
 }
 
-/// Who reacted to a message with a reaction, by name.
+/// How many of a reaction's reactors are asked for: the window names a few and counts the rest.
+const REACTORS_ASKED: usize = 10;
+
+/// Who reacted to a message with a reaction, by name. The chat is asked for
+/// this one reaction's first reactors, as its own page asks, not left to
+/// answer every reaction on the message at its own default.
 pub async fn reactors(account_id: &str, buffer_name: &str, msg_id: &str, emoji: &str) -> Result<Vec<String>> {
     let chat = super::chat::chat(account_id);
     let code = super::catalogue::reaction_code(emoji).ok_or_else(|| anyhow!("not one of the chat's reactions"))?;
     let room = chat.room_of_buffer(buffer_name).ok_or_else(|| anyhow!("not one of this account's rooms"))?;
     let session = chat.session.lock().unwrap().clone().ok_or_else(|| anyhow!("not connected to the chat right now"))?;
     let host = chat.host.lock().unwrap().clone();
-    let v = super::chat::api_get(&session, &host, &format!("rooms/{room}/messages/{}/reactions", msg_id.to_lowercase())).await?;
-    Ok(v["reactions"]
+    let v = super::chat::api_get(&session, &host, &format!("rooms/{room}/messages/{}/reactions?code={code}&limit={REACTORS_ASKED}", msg_id.to_lowercase())).await?;
+    Ok(reactor_names(&v, &code, REACTORS_ASKED))
+}
+
+/// The names the chat lists for one reaction code, no more than `limit`.
+fn reactor_names(answer: &serde_json::Value, code: &str, limit: usize) -> Vec<String> {
+    answer["reactions"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|r| r["reaction_code"].as_str() == Some(code.as_str()))
+        .filter(|r| r["reaction_code"].as_str() == Some(code))
         .flat_map(|r| r["reactors"].as_array().cloned().unwrap_or_default())
-        .filter_map(|p| p["display_name"].as_str().map(str::to_string))
-        .collect())
+        .filter_map(|p| p["display_name"].as_str().filter(|n| !n.is_empty()).map(str::to_string))
+        .take(limit)
+        .collect()
 }
 
 /// What the reaction picker offers for this account: the site's reactions.
@@ -643,5 +654,21 @@ mod tests {
         assert_eq!(compose("@Ryo Max hi", Some(&mention)), "@Ryo Ma, @Ryo Max hi");
         let nobody = ReplyTo { from: " ".into(), id: "".into(), body: "".into() };
         assert_eq!(compose("hi", Some(&nobody)), "hi");
+    }
+
+    #[test]
+    fn reactor_names_are_one_reactions_and_few() {
+        let answer = json!({ "reactions": [
+            { "reaction_code": "reaction_1", "count": 1, "reactors": [{ "principal_uuid": "u1", "display_name": "Ann" }] },
+            { "reaction_code": "reaction_2", "count": 12, "reactors": (0..12).map(|i| json!({ "principal_uuid": format!("u{i}"), "display_name": format!("P{i}") })).collect::<Vec<_>>() },
+        ] });
+        // A lone reactor is named.
+        assert_eq!(reactor_names(&answer, "reaction_1", REACTORS_ASKED), vec!["Ann"]);
+        // A crowd is cut to what was asked for.
+        assert_eq!(reactor_names(&answer, "reaction_2", REACTORS_ASKED).len(), REACTORS_ASKED);
+        assert!(reactor_names(&answer, "reaction_3", REACTORS_ASKED).is_empty());
+        // Nameless ones are left out.
+        let nameless = json!({ "reactions": [{ "reaction_code": "reaction_1", "reactors": [{ "display_name": "" }, { "principal_uuid": "x" }] }] });
+        assert!(reactor_names(&nameless, "reaction_1", REACTORS_ASKED).is_empty());
     }
 }
