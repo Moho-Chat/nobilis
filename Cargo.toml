@@ -43,7 +43,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # there); without that, the first TLS connection panics ("Could not
 # automatically determine the process-level CryptoProvider").
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rsa = "0.9"
+# RSA (Discord QR login, Rocket.Chat E2EE, Steam password login) on AWS-LC's constant-time
+# implementation, not RustCrypto `rsa` (Marvin timing attack, RUSTSEC-2023-0071, #252). Already in
+# the tree through rustls; see src/rsa_keys.rs.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 sha2 = "0.10"
 # Fluxer's ALTCHA proof of work (backend/fluxer/altcha.rs): PBKDF2-SHA256, as the server derives it.
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }

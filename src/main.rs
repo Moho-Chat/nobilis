@@ -23,6 +23,7 @@ mod opus_packet;
 mod profile;
 mod releases;
 mod rpc;
+mod rsa_keys;
 mod runtime;
 mod secure;
 mod state;

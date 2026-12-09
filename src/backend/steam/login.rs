@@ -327,8 +327,6 @@ mod tests {
     use crate::backend::steam::proto::*;
     use crate::backend::steam::wire::Packet;
     use prost::Message;
-    use rsa::traits::PublicKeyParts;
-    use rsa::RsaPrivateKey;
     use std::sync::Arc;
 
     fn begun(guards: &[(Guard, Option<&str>)]) -> Begun {
@@ -416,9 +414,9 @@ mod tests {
     }
 
     fn keys() -> (String, String) {
-        let private = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
-        let public = private.to_public_key();
-        (public.n().to_str_radix(16), public.e().to_str_radix(16))
+        let private = crate::rsa_keys::generate_2048().unwrap();
+        let (n, e) = crate::rsa_keys::public_components(&crate::rsa_keys::public_of(&private)).unwrap();
+        (hex::encode_upper(n), hex::encode_upper(e))
     }
 
     async fn next_event(rx: &mut tokio::sync::broadcast::Receiver<crate::events::Event>, name: &str) -> serde_json::Value {

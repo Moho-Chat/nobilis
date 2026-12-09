@@ -28,8 +28,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use base64::Engine;
 use rand::RngCore;
-use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-use rsa::{BigUint, Oaep, RsaPrivateKey, RsaPublicKey};
+use crate::rsa_keys::{PrivateComponents, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -56,22 +55,22 @@ pub struct E2eeState {
 
 /// Generate a fresh 2048-bit RSA-OAEP keypair.
 pub fn generate_rsa_keypair() -> Result<(RsaPrivateKey, RsaPublicKey)> {
-    let mut rng = rand::thread_rng();
-    let priv_key = RsaPrivateKey::new(&mut rng, 2048).context("generating 2048-bit RSA keypair")?;
-    let pub_key = RsaPublicKey::from(&priv_key);
+    let priv_key = crate::rsa_keys::generate_2048().context("generating 2048-bit RSA keypair")?;
+    let pub_key = crate::rsa_keys::public_of(&priv_key);
     Ok((priv_key, pub_key))
 }
 
 /// Export an RSA public key as a WebCrypto-compatible JWK.
-pub fn public_key_to_jwk(pub_key: &RsaPublicKey) -> Value {
-    json!({
+pub fn public_key_to_jwk(pub_key: &RsaPublicKey) -> Result<Value> {
+    let (n, e) = crate::rsa_keys::public_components(pub_key)?;
+    Ok(json!({
         "kty": "RSA",
         "alg": "RSA-OAEP-256",
         "ext": true,
         "key_ops": ["encrypt"],
-        "n": B64URL.encode(pub_key.n().to_bytes_be()),
-        "e": B64URL.encode(pub_key.e().to_bytes_be()),
-    })
+        "n": B64URL.encode(n),
+        "e": B64URL.encode(e),
+    }))
 }
 
 /// Parse an RSA public key from a JWK JSON object.
@@ -82,59 +81,48 @@ pub fn public_key_from_jwk(jwk: &Value) -> Result<RsaPublicKey> {
     let e_bytes = B64URL
         .decode(jwk["e"].as_str().ok_or_else(|| anyhow!("JWK missing e"))?)
         .context("decoding JWK e")?;
-    RsaPublicKey::new(BigUint::from_bytes_be(&n_bytes), BigUint::from_bytes_be(&e_bytes))
-        .context("constructing RSA public key from JWK")
+    crate::rsa_keys::public_from_components(&n_bytes, &e_bytes).context("constructing RSA public key from JWK")
 }
 
 /// Export an RSA private key as a WebCrypto-compatible JWK.
 pub fn private_key_to_jwk(priv_key: &RsaPrivateKey) -> Result<Value> {
-    let primes = priv_key.primes();
-    if primes.len() < 2 {
-        anyhow::bail!("RSA private key missing prime factors");
-    }
-    let p = &primes[0];
-    let q = &primes[1];
-    let dp = priv_key.dp().ok_or_else(|| anyhow!("missing dp"))?;
-    let dq = priv_key.dq().ok_or_else(|| anyhow!("missing dq"))?;
-    let qi = priv_key
-        .qinv()
-        .ok_or_else(|| anyhow!("missing qinv"))?
-        .to_biguint()
-        .ok_or_else(|| anyhow!("negative qinv"))?;
+    let c = crate::rsa_keys::private_components(priv_key)?;
     Ok(json!({
         "kty": "RSA",
         "alg": "RSA-OAEP-256",
         "ext": true,
         "key_ops": ["decrypt"],
-        "n": B64URL.encode(priv_key.n().to_bytes_be()),
-        "e": B64URL.encode(priv_key.e().to_bytes_be()),
-        "d": B64URL.encode(priv_key.d().to_bytes_be()),
-        "p": B64URL.encode(p.to_bytes_be()),
-        "q": B64URL.encode(q.to_bytes_be()),
-        "dp": B64URL.encode(dp.to_bytes_be()),
-        "dq": B64URL.encode(dq.to_bytes_be()),
-        "qi": B64URL.encode(qi.to_bytes_be()),
+        "n": B64URL.encode(&c.n),
+        "e": B64URL.encode(&c.e),
+        "d": B64URL.encode(&*c.d),
+        "p": B64URL.encode(&*c.p),
+        "q": B64URL.encode(&*c.q),
+        "dp": B64URL.encode(&*c.dp),
+        "dq": B64URL.encode(&*c.dq),
+        "qi": B64URL.encode(&*c.qi),
     }))
 }
 
-/// Parse an RSA private key from a JWK JSON object.
+/// Parse an RSA private key from a JWK JSON object. WebCrypto always exports
+/// the CRT parameters (`dp`, `dq`, `qi`), and AWS-LC checks them against the rest.
 pub fn private_key_from_jwk(jwk: &Value) -> Result<RsaPrivateKey> {
-    let dec = |field: &str| -> Result<BigUint> {
+    let dec = |field: &str| -> Result<zeroize::Zeroizing<Vec<u8>>> {
         let s = jwk[field]
             .as_str()
             .ok_or_else(|| anyhow!("private JWK missing {field}"))?;
-        let b = B64URL.decode(s).with_context(|| format!("decoding JWK {field}"))?;
-        Ok(BigUint::from_bytes_be(&b))
+        Ok(zeroize::Zeroizing::new(B64URL.decode(s).with_context(|| format!("decoding JWK {field}"))?))
     };
-    let n = dec("n")?;
-    let e = dec("e")?;
-    let d = dec("d")?;
-    let p = dec("p")?;
-    let q = dec("q")?;
-    let mut key = RsaPrivateKey::from_components(n, e, d, vec![p, q])
-        .context("constructing RSA private key from JWK")?;
-    key.precompute().context("precomputing RSA private key CRT")?;
-    Ok(key)
+    let c = PrivateComponents {
+        n: dec("n")?.to_vec(),
+        e: dec("e")?.to_vec(),
+        d: dec("d")?,
+        p: dec("p")?,
+        q: dec("q")?,
+        dp: dec("dp")?,
+        dq: dec("dq")?,
+        qi: dec("qi")?,
+    };
+    crate::rsa_keys::private_from_components(&c).context("constructing RSA private key from JWK")
 }
 
 /// Derive a 256-bit master key from the user's E2EE passphrase via PBKDF2-HMAC-SHA256.
@@ -242,9 +230,7 @@ pub fn wrap_room_key(ks: &[u8], key_id: &str, recipient_pub: &RsaPublicKey) -> R
         "key_ops": ["encrypt", "decrypt"],
         "k": B64URL.encode(ks),
     });
-    let mut rng = rand::thread_rng();
-    let enc = recipient_pub
-        .encrypt(&mut rng, Oaep::new::<Sha256>(), serde_json::to_vec(&jwk)?.as_slice())
+    let enc = crate::rsa_keys::oaep_sha256_encrypt(recipient_pub, serde_json::to_vec(&jwk)?.as_slice())
         .context("RSA-OAEP encrypting room key")?;
     Ok(format!("{key_id}{}", B64.encode(enc)))
 }
@@ -256,9 +242,7 @@ pub fn wrap_room_key(ks: &[u8], key_id: &str, recipient_pub: &RsaPublicKey) -> R
 pub fn unwrap_room_key(e2e_key: &str, priv_key: &RsaPrivateKey) -> Result<(String, Vec<u8>)> {
     let try_decrypt = |b64_str: &str| -> Result<Vec<u8>> {
         let enc = B64.decode(b64_str.trim()).context("decoding E2EKey base64")?;
-        let pt = priv_key
-            .decrypt(Oaep::new::<Sha256>(), &enc)
-            .context("RSA-OAEP decrypting room key")?;
+        let pt = crate::rsa_keys::oaep_sha256_decrypt(priv_key, &enc).context("RSA-OAEP decrypting room key")?;
         let jwk: Value = serde_json::from_slice(&pt).context("parsing room key JWK")?;
         let k_bytes = B64URL
             .decode(jwk["k"].as_str().ok_or_else(|| anyhow!("room key JWK missing k"))?)
@@ -486,11 +470,14 @@ pub async fn unlock_with_passphrase(handle: &Handle, passphrase: &str) -> Result
         fetched["private_key"].as_str().filter(|s| !s.is_empty()),
     ) {
         let priv_key = unwrap_private_key(priv_str, passphrase, &own_id)?;
-        let pub_jwk: Value = serde_json::from_str(pub_str).unwrap_or_else(|_| public_key_to_jwk(&RsaPublicKey::from(&priv_key)));
+        let pub_jwk: Value = match serde_json::from_str(pub_str) {
+            Ok(jwk) => jwk,
+            Err(_) => public_key_to_jwk(&crate::rsa_keys::public_of(&priv_key))?,
+        };
         (priv_key, pub_jwk, false)
     } else {
         let (priv_key, pub_key) = generate_rsa_keypair()?;
-        let pub_jwk = public_key_to_jwk(&pub_key);
+        let pub_jwk = public_key_to_jwk(&pub_key)?;
         let priv_jwk = private_key_to_jwk(&priv_key)?;
         let enc_priv = wrap_private_key(&priv_jwk, passphrase, &own_id)?;
         handle
@@ -748,7 +735,7 @@ mod tests {
     fn full_e2ee_roundtrip_rsa_pbkdf2_cbc_gcm_and_files() {
         // 1. RSA-OAEP 2048-bit keypair + JWK round-trip
         let (priv_key, pub_key) = generate_rsa_keypair().unwrap();
-        let pub_jwk = public_key_to_jwk(&pub_key);
+        let pub_jwk = public_key_to_jwk(&pub_key).unwrap();
         let priv_jwk = private_key_to_jwk(&priv_key).unwrap();
         let pub_parsed = public_key_from_jwk(&pub_jwk).unwrap();
 
@@ -793,5 +780,36 @@ mod tests {
         assert_eq!(meta["encryption"]["key"]["alg"], "A256CTR");
         let dec_file = decrypt_file_bytes(&enc_file, &meta).unwrap();
         assert_eq!(dec_file.as_slice(), file_bytes);
+    }
+
+    /// A key and ciphertext made outside nobilis, by the OpenSSL CLI
+    /// (`genpkey` 2048-bit; `pkeyutl -encrypt` with OAEP, SHA-256 and
+    /// MGF1-SHA-256, as WebCrypto's `RSA-OAEP-256`), so the JWK import and
+    /// OAEP decryption are checked against another implementation, not only
+    /// against themselves.
+    #[test]
+    fn a_jwk_and_room_key_from_another_implementation_are_read() {
+        let jwk: Value = serde_json::from_str(include_str!("golden/openssl_private_jwk.json")).unwrap();
+        let priv_key = private_key_from_jwk(&jwk).unwrap();
+        // Exported again, every component comes back exactly as it went in.
+        let again = private_key_to_jwk(&priv_key).unwrap();
+        for f in ["n", "e", "d", "p", "q", "dp", "dq", "qi"] {
+            assert_eq!(again[f], jwk[f], "{f}");
+        }
+        let pub_jwk = public_key_to_jwk(&crate::rsa_keys::public_of(&priv_key)).unwrap();
+        assert_eq!((&pub_jwk["n"], &pub_jwk["e"]), (&jwk["n"], &jwk["e"]));
+
+        let wrapped = format!("legacykeyid1{}", include_str!("golden/openssl_oaep_room_key.b64").trim());
+        let (kid, ks) = unwrap_room_key(&wrapped, &priv_key).unwrap();
+        assert_eq!(kid, "legacykeyid1");
+        assert_eq!(ks, (0u8..32).collect::<Vec<_>>());
+
+        // A JWK whose CRT values do not belong to its key is refused, not used.
+        let mut bad = jwk.clone();
+        bad["dp"] = jwk["dq"].clone();
+        assert!(private_key_from_jwk(&bad).is_err());
+        let mut short = jwk.clone();
+        short.as_object_mut().unwrap().remove("qi");
+        assert!(private_key_from_jwk(&short).is_err());
     }
 }
