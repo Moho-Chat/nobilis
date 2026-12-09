@@ -198,14 +198,11 @@ libc = "0.2"
 # which it has. Reported upstream; drop this once a release carries the fix.
 [patch.crates-io]
 saturating-time = { path = "vendor/saturating-time" }
-# DAVE (Discord voice, davey -> openmls -> hpke-rs) uses libcrux crates that pin hax-lib =0.3.6; libsignal's own, newer
-# libcrux crates want hax-lib ^0.3.7, and cargo keeps one hax-lib per 0.3 series. hax-lib is proof annotations only, so the
-# four older crates are vendored (vendor/libcrux-*, unchanged but for that one line, "=0.3.6" -> ">=0.3.6, <0.4").
-libcrux-intrinsics-0-0-6 = { path = "vendor/libcrux-intrinsics-0.0.6", package = "libcrux-intrinsics" }
-libcrux-ml-kem-0-0-8 = { path = "vendor/libcrux-ml-kem-0.0.8", package = "libcrux-ml-kem" }
-libcrux-secrets-0-0-5 = { path = "vendor/libcrux-secrets-0.0.5", package = "libcrux-secrets" }
-libcrux-sha3-0-0-8 = { path = "vendor/libcrux-sha3-0.0.8", package = "libcrux-sha3" }
-core-models-0-0-5 = { path = "vendor/core-models-0.0.5", package = "core-models" }
+# DAVE (Discord voice): davey, newest 0.2.0 included, still asks for openmls 0.8 / openmls_rust_crypto 0.5, whose hpke-rs 0.6
+# pins libcrux-sha3 0.0.8 (RUSTSEC-2026-0207, -0208) and libcrux-secrets 0.0.5 (RUSTSEC-2026-0212). The copy in vendor/davey
+# is davey 0.1.5 moved to openmls 0.9 / openmls_rust_crypto 0.6 (hpke-rs 0.7), with the one source change that needs: see
+# vendor/davey/PATCHED.md.
+davey = { path = "vendor/davey" }
 # libsignal builds against Signal's own curve25519-dalek (extra functions it calls); a patch is global, so every other
 # crate here that uses dalek (Tor, Matrix) gets the fork too - same version number, checked by the build.
 curve25519-dalek = { git = "https://github.com/signalapp/curve25519-dalek", tag = "signal-curve25519-4.1.3" }
