@@ -227,6 +227,10 @@ presage = { path = "vendor/presage" }
 
 [dev-dependencies]
 tempfile = "3"
+# The SIMD layer under sonora (136 lines of unsafe, no scalar-only feature,
+# #255): the tests in apm.rs run every kernel on every backend this CPU has
+# against the scalar one. Same line as sonora's own, so it is the same crate.
+sonora-simd = "0.2"
 
 # Local debug builds keep line numbers for backtraces and not the full debug
 # information, which made each one several times the size of the program. A
