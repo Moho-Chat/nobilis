@@ -353,12 +353,15 @@ mod tests {
 
     #[test]
     fn the_file_keeps_everything_and_is_private() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("moho-omemo-{}", std::process::id()));
         let path = dir.join("a.omemo");
         let s = Store::open(Some(path.clone()));
         let id = s.state.device_id;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let again = Store::open(Some(path));
         assert_eq!((again.state.device_id, again.identity().public), (id, s.identity().public));
         std::fs::remove_dir_all(dir).ok();

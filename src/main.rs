@@ -1,5 +1,8 @@
 // The dispatcher awaits nearly everything the daemon does, as one type deeper than the compiler looks by default.
 #![recursion_limit = "256"]
+// Nothing in nobilis is unsafe but the two allocator calls below, each allowed
+// on its own function. A new `unsafe` anywhere else fails the build (#256).
+#![deny(unsafe_code)]
 mod accounts;
 mod apm;
 mod audio;
@@ -216,6 +219,7 @@ fn init_logging() {
 /// Linux and glibc only. A musl build has neither symbol and needs neither -
 /// its allocator returns memory as it goes.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
 fn cap_malloc_arenas() {
     // SAFETY: mallopt takes two ints and touches nothing of ours. Fewer arenas
     // mean more threads sharing one, which a daemon that spends its life
@@ -235,6 +239,7 @@ fn cap_malloc_arenas() {}
 /// already free inside one. `malloc_trim` walks them releasing whole free
 /// pages - a few milliseconds, and nothing else in the process notices.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
 fn trim_the_heap_periodically() {
     tokio::spawn(async {
         // Not on startup and not often: the point is what a long day leaves

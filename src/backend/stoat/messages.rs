@@ -451,7 +451,7 @@ mod tests {
         // An emoji from a server this account is not in is still a picture, named by its id.
         let instance = Instance { autumn: Some("https://cdn.example".into()), ..Default::default() };
         let said = words(&w, Some((&instance, "stoat:me")), None, ":01NONE000000000000000000AA:");
-        assert!(said.starts_with("[stoat:emoji:01NONE000000000000000000AA:file://") && said.contains("/stoat-media/"), "{said}");
+        assert!(said.starts_with("[stoat:emoji:01NONE000000000000000000AA:file://") && said.replace('\\', "/").contains("/stoat-media/"), "{said}");
         assert_eq!(words(&w, None, None, "nobody <@01GONE0000000000000000000>"), "nobody <@01GONE0000000000000000000>", "an id that is not 26 characters is not a mention");
     }
 
@@ -467,7 +467,7 @@ mod tests {
         let w = world();
         let instance = Instance { autumn: Some("https://cdn.example".into()), ..Default::default() };
         let said = words(&w, Some((&instance, "stoat:me")), None, "yay :01EMOJ000000000000000000AA:");
-        assert!(said.starts_with("yay [stoat:emoji:party:file://") && said.contains("/stoat-media/") && said.ends_with(".png]"), "{said}");
+        assert!(said.starts_with("yay [stoat:emoji:party:file://") && said.replace('\\', "/").contains("/stoat-media/") && said.ends_with(".png]"), "{said}");
         assert_eq!(words(&w, Some((&Instance::default(), "stoat:me")), None, "yay :01EMOJ000000000000000000AA:"), "yay :party:", "without a file server it is its name");
     }
 
@@ -533,7 +533,7 @@ mod tests {
         let i = Instance { january: Some("https://proxy.example".into()), ..Default::default() };
         let card = embed_of("stoat:me", &i, &json!({ "type": "Website", "url": "https://x.com/e/status/1", "title": "Elon Musk (@elonmusk) on X", "description": "Correct.", "site_name": "X (formerly Twitter)", "image": { "url": "https://pbs.twimg.com/a.jpg", "width": 1, "height": 1 } })).unwrap();
         assert_eq!((card.title.as_deref(), card.provider.as_deref(), card.url.as_deref()), (Some("Elon Musk (@elonmusk) on X"), Some("X (formerly Twitter)"), Some("https://x.com/e/status/1")));
-        assert!(card.image_url.is_some_and(|p| p.contains("/stoat-media/")), "its picture comes through the proxy and the cache");
+        assert!(card.image_url.is_some_and(|p| p.replace('\\', "/").contains("/stoat-media/")), "its picture comes through the proxy and the cache");
     }
 
     #[test]

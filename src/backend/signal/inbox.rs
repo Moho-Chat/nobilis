@@ -1418,7 +1418,7 @@ pub(super) mod tests {
         let rows = backlog(&state, &only_buffer(&state));
         assert_eq!(rows[0].body, "look");
         assert_eq!((rows[0].attachments.len(), rows[0].attachments[0].kind.as_str()), (1, "image"));
-        assert!(rows[0].attachments[0].path.as_deref().is_some_and(|p| p.contains("/signal-media/")));
+        assert!(rows[0].attachments[0].path.as_deref().is_some_and(|p| p.replace('\\', "/").contains("/signal-media/")));
         assert!(rows[1].body.contains("not supported in moho"), "{}", rows[1].body);
     }
 
