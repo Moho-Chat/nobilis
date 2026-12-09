@@ -42,7 +42,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # one explicitly at startup (see rustls::crypto::ring::default_provider()
 # there); without that, the first TLS connection panics ("Could not
 # automatically determine the process-level CryptoProvider").
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rsa = "0.9"
 sha2 = "0.10"
 # Fluxer's ALTCHA proof of work (backend/fluxer/altcha.rs): PBKDF2-SHA256, as the server derives it.
@@ -102,7 +102,7 @@ sasl = "0.5"
 rustls-native-certs = "0.8"
 
 # Sneedchat backend (SneedChat over embedded Tor)
-arti-client = { version = "0.47", default-features = false, features = ["tokio", "rustls", "onion-service-client", "compression"] }
+arti-client = { version = "0.47", default-features = false, features = ["tokio", "rustls", "onion-service-client"] }
 tor-rtcompat = { version = "0.47", features = ["tokio", "rustls"] }
 tokio-socks = "0.5"
 hyper = { version = "1", features = ["client", "http1"] }
