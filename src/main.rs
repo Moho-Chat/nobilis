@@ -290,8 +290,27 @@ fn main() -> Result<()> {
     runtime().context("building the async runtime")?.block_on(run())
 }
 
+/// Formats the startup version banner logged by `nobilis` so any attached log
+/// immediately identifies the daemon version, git commit, target OS/arch, and
+/// build profile.
+fn format_startup_banner(version: &str, commit: &str, os: &str, arch: &str, is_debug: bool) -> String {
+    let profile = if is_debug { "debug" } else { "release" };
+    format!("nobilis {version} ({commit}, {os}/{arch}, {profile})")
+}
+
+fn startup_banner() -> String {
+    format_startup_banner(
+        env!("NOBILIS_VERSION_LABEL"),
+        env!("NOBILIS_BUILD_COMMIT"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(debug_assertions),
+    )
+}
+
 async fn run() -> Result<()> {
     init_logging();
+    tracing::info!("{}", startup_banner());
     trim_the_heap_periodically();
 
     // Both the `irc` crate's tls-rust feature and the Discord backend's
@@ -581,5 +600,28 @@ mod runtime_tests {
             .expect("the request's task")
         });
         assert!(answer.1.is_none(), "listAccounts failed: {:?}", answer.1);
+    }
+
+    #[test]
+    fn startup_banner_formats_version_commit_os_arch_and_profile() {
+        assert_eq!(
+            super::format_startup_banner("1.6.2", "abc1234", "linux", "x86_64", false),
+            "nobilis 1.6.2 (abc1234, linux/x86_64, release)"
+        );
+        assert_eq!(
+            super::format_startup_banner("development", "abc1234-modified", "windows", "x86_64", true),
+            "nobilis development (abc1234-modified, windows/x86_64, debug)"
+        );
+
+        let live = super::startup_banner();
+        assert!(live.starts_with("nobilis "), "unexpected banner: {live}");
+        assert!(live.contains(env!("NOBILIS_VERSION_LABEL")), "missing version label: {live}");
+        assert!(live.contains(env!("NOBILIS_BUILD_COMMIT")), "missing commit: {live}");
+        assert!(
+            live.contains(&format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)),
+            "missing os/arch: {live}"
+        );
+        let expected_profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        assert!(live.ends_with(&format!(", {expected_profile})")), "missing profile: {live}");
     }
 }
