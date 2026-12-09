@@ -471,7 +471,7 @@ mod tests {
         let saved = state.accounts.get_steam("steam:someone").expect("saved under the lower-case name Steam gave");
         assert_eq!((saved.refresh_token.as_str(), saved.guard_data.as_deref(), saved.steamid), ("refresh", Some("remember"), 76561197960287930));
         assert_eq!(saved.session, "chat");
-        let file = std::fs::read_to_string(state.accounts.path_for_tests()).unwrap();
+        let file = crate::vault::testing::read_text(state.accounts.path_for_tests(), crate::vault::label::ACCOUNTS);
         assert!(file.contains("refresh") && !file.contains("hunter2"), "the token is on disk and the password is not: {file}");
 
         // Everything Steam was sent about the password was encrypted.

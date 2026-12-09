@@ -29,6 +29,7 @@ mod state;
 mod store;
 mod unfurl;
 mod upload;
+mod vault;
 mod voicenote;
 
 use accounts::AccountStore;
@@ -336,6 +337,9 @@ async fn run() -> Result<()> {
         tracing::info!("{e}, exiting");
         return Ok(());
     }
+
+    // Before anything sealed is read: accounts.toml, Telegram sessions, OMEMO keys.
+    vault::set_key_dir(opts.data_dir.clone());
 
     let store = Store::open(&opts.data_dir.join("scrollback.db"))
         .context("opening scrollback store")?;

@@ -15,7 +15,7 @@ use grammers_session::types::{ChannelState, DcOption, PeerId, PeerInfo, UpdateSt
 use grammers_session::{BoxFuture, Session, SessionData};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -58,12 +58,12 @@ impl FileSession {
 
     /// The session a file holds, or a fresh one if there is no file.
     pub fn open(path: PathBuf) -> Result<Self> {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::fresh(path)),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        // Sealed at rest (#357); a plaintext session from before is sealed as it is read.
+        let Some(bytes) = crate::vault::read(&path, crate::vault::label::TELEGRAM_SESSION)? else {
+            return Ok(Self::fresh(path));
         };
-        let saved: Saved = serde_json::from_str(&text).with_context(|| format!("reading the session in {}", path.display()))?;
+        let bytes = zeroize::Zeroizing::new(bytes);
+        let saved: Saved = serde_json::from_slice(&bytes).with_context(|| format!("reading the session in {}", path.display()))?;
         let mut data = SessionData::default();
         if saved.home_dc != 0 {
             data.home_dc = saved.home_dc;
@@ -104,7 +104,8 @@ impl FileSession {
             let data = self.data();
             Saved { home_dc: data.home_dc, dc_options: data.dc_options.values().cloned().collect(), peers: data.peer_infos.values().cloned().collect(), updates: data.updates_state.clone() }
         };
-        write_private(&path, serde_json::to_string(&saved)?.as_bytes())?;
+        let text = zeroize::Zeroizing::new(serde_json::to_vec(&saved)?);
+        crate::vault::write(&path, crate::vault::label::TELEGRAM_SESSION, &text)?;
         self.dirty.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -127,20 +128,6 @@ impl FileSession {
     fn touch(&self) {
         self.dirty.store(true, Ordering::Relaxed);
     }
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("making {}", parent.display()))?;
-    }
-    let tmp = path.with_extension("session.tmp");
-    {
-        // Private from the moment it exists, as the accounts file is.
-        let mut file = crate::secure::create_private_file(&tmp)?;
-        file.write_all(bytes)?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
 }
 
 impl Session for FileSession {
@@ -248,6 +235,9 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "the key in it is the account");
         }
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(crate::vault::is_sealed(&on_disk), "sealed at rest");
+        assert!(!on_disk.windows(8).any(|w| w == [9u8; 8]), "the key is not on disk in the clear");
         let back = FileSession::open(path.clone()).unwrap();
         assert!(back.has_key());
         assert_eq!(back.dc_option(2).unwrap().unwrap().auth_key, Some([9u8; 256]));
@@ -272,6 +262,36 @@ mod tests {
         assert!(moved.exists() && !path.exists(), "a sign-in's file moves to the account's name");
         session.delete();
         assert!(!moved.exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_session_from_before_is_sealed_on_first_load_and_left_alone_after() {
+        let dir = dir("migrate");
+        let path = dir.join("4.session");
+        let saved = Saved {
+            home_dc: 2,
+            dc_options: vec![{
+                let mut o = FileSession::fresh(path.clone()).dc_option(2).unwrap().unwrap();
+                o.auth_key = Some([5u8; 256]);
+                o
+            }],
+            peers: Vec::new(),
+            updates: UpdatesState::default(),
+        };
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let first = FileSession::open(path.clone()).unwrap();
+        assert!(first.has_key());
+        assert_eq!(first.dc_option(2).unwrap().unwrap().auth_key, Some([5u8; 256]));
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(crate::vault::is_sealed(&on_disk), "sealed on first load");
+        let second = FileSession::open(path.clone()).unwrap();
+        assert_eq!(second.dc_option(2).unwrap().unwrap().auth_key, Some([5u8; 256]));
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk, "a sealed session is not rewritten by opening it");
+        let mut tampered = on_disk;
+        tampered[20] ^= 1;
+        std::fs::write(&path, &tampered).unwrap();
+        assert!(FileSession::open(path.clone()).is_err(), "a changed session is refused, not taken as fresh");
         std::fs::remove_dir_all(dir).ok();
     }
 }

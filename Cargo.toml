@@ -54,6 +54,8 @@ rand = "0.8"
 # crate runs itself - see backend/discord/voicecrypto.rs.
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
+# Wiping the at-rest vault key (src/vault.rs) from memory when it is dropped.
+zeroize = "1"
 # DAVE, Discord's end-to-end encryption for voice. Discord refuses a voice
 # connection that cannot speak it (close code 4017).
 davey = "0.1"
@@ -183,6 +185,10 @@ protobuf = "3.7"
 # daemon has anything to say to its allocator.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+# DPAPI, which wraps the at-rest vault key on Windows (src/vault.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 # Tor's certificate validation hangs on Windows without this.
 #
