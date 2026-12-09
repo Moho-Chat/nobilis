@@ -1,0 +1,59 @@
+# Cargo-audit configuration for nobilis (#253, #256).
+#
+# Only upstream-blocked advisories that have been reviewed and have no clean
+# upgrade path belong here, each with the reason beside it. Run `cargo audit`
+# from inside `nobilis/` so cargo-audit loads this file automatically.
+
+[advisories]
+ignore = [
+    # rsa 0.9.10 — Marvin Attack timing side-channel on PKCS#1 v1.5 decryption.
+    # Pulled in transitively by arti-client (tor-llcrypto / tor-key-forge /
+    # ssh-key-fork-arti); nobilis performs no PKCS#1 v1.5 decryption (and its
+    # own direct RSA use is being migrated off rsa in #252). Blocked upstream
+    # on Arti moving to rsa 0.10+.
+    "RUSTSEC-2023-0071",
+
+    # rustls-pemfile 2.2.0 (unmaintained) — pulled in by `irc 1.1.0`
+    # (`tls-rust` feature). 1.1.0 is the latest release on crates.io; blocked
+    # upstream on `irc` migrating to `rustls-pki-types::pem::PemObject`.
+    "RUSTSEC-2025-0134",
+
+    # paste 1.0.15 (unmaintained, proc-macro) — pulled in by `arti-client` /
+    # `tor-*` 0.47.0 (`fs-mistrust`, `pwd-grp`, `tor-memquota-cost`, etc.).
+    # Compile-time proc-macro only; blocked upstream on Arti.
+    "RUSTSEC-2024-0436",
+
+    # bincode 1.3.3 / 2.0.1 (unmaintained) — pulled in by Signal crates
+    # (`libsignal-net`, `zkgroup`, `libsignal-service` via `presage`).
+    # Blocked upstream on signalapp/libsignal and whisperfish/presage.
+    "RUSTSEC-2025-0141",
+
+    # atomic-polyfill 1.0.3 (unmaintained) — pulled in via `heapless 0.7.17`
+    # -> `postcard 1.1.3` -> `phonenumber 0.3.10+9.0.33` (latest on crates.io)
+    # -> `libsignal-service` -> `presage`. Blocked upstream on phonenumber /
+    # postcard.
+    "RUSTSEC-2023-0089",
+
+    # proc-macro-error2 2.0.1 (unmaintained, proc-macro) — pulled in via
+    # `hax-lib-macros` -> `hax-lib` -> `libcrux-*` (Signal and DAVE).
+    # Compile-time proc-macro only; blocked upstream on cryspen/libcrux & hax.
+    "RUSTSEC-2026-0173",
+
+    # humantime 2.4.0 (unmaintained) — pulled in by `arti-client` / `tor-*`
+    # 0.47.0 (including `humantime-serde`). Blocked upstream on Arti.
+    "RUSTSEC-2026-0542",
+
+    # chrono 0.4.45 (unmaintained) — direct dependency of `nobilis` and
+    # transitive dependency of `irc`, `xmpp-parsers`, `presage`, and
+    # `libsignal` (`attest`). Tracked for future migration once upstream
+    # dependencies drop it.
+    "RUSTSEC-2026-0543",
+]
+
+# Notes on other crates tracked under #253 that have no active RustSec entry:
+# - `bitmaps` and `instant`: already removed from Cargo.lock by the
+#   `matrix-sdk 0.19.1` upgrade (#249).
+# - `void 1.0.2` (via `arti-client` / `derive-deftly`): no RustSec advisory.
+# - `linked-hash-map 0.5.6` (via `lru-cache` -> `regex-cache` ->
+#   `phonenumber` -> `libsignal-service`): no unmaintained RustSec advisory
+#   (RUSTSEC-2020-0026 was fixed in 0.5.3).
