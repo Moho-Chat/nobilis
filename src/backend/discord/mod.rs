@@ -108,8 +108,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use futures::{FutureExt, SinkExt, StreamExt};
-use rsa::pkcs8::EncodePublicKey;
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;

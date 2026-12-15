@@ -2,7 +2,6 @@ use crate::model::Account;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -1129,10 +1128,12 @@ impl AccountStore {
     }
 
     pub fn open(path: PathBuf) -> Result<Self> {
-        let (irc, discord, sneedchat, matrix, kick, steam, twitch, telegram, stoat, xmpp, signal, fluxer, mattermost, rocketchat, googlechat, slack, disconnected) = if path.exists() {
-            let text = std::fs::read_to_string(&path)
+        let (irc, discord, sneedchat, matrix, kick, steam, twitch, telegram, stoat, xmpp, signal, fluxer, mattermost, rocketchat, googlechat, slack, disconnected) = if let Some(bytes) = crate::vault::read(&path, crate::vault::label::ACCOUNTS)? {
+            // Sealed at rest (#357); a plaintext file from before is sealed as it is read.
+            let bytes = zeroize::Zeroizing::new(bytes);
+            let text = std::str::from_utf8(&bytes)
                 .with_context(|| format!("reading {}", path.display()))?;
-            let file: AccountsFile = toml::from_str(&text)
+            let file: AccountsFile = toml::from_str(text)
                 .with_context(|| format!("parsing {}", path.display()))?;
             let irc = file.irc.into_iter().map(|a| (a.account_id(), a)).collect();
             let discord = file.discord.into_iter().map(|a| (a.account_id(), a)).collect();
@@ -1207,22 +1208,12 @@ impl AccountStore {
             slack: self.slack.lock().unwrap().values().cloned().collect(),
             disconnected: self.disconnected.lock().unwrap().iter().cloned().collect(),
         };
-        let text = toml::to_string_pretty(&file)?;
-        // Atomic write-temp-then-rename, same spirit as libpurple's periodic
-        // accounts.xml flush - a crash mid-write can't corrupt the file.
-        let tmp_path = self.path.with_extension("toml.tmp");
-        {
-            // Private from the moment it exists rather than tightened after -
-            // this file holds Discord tokens and IRC passwords, and a window
-            // in which it was readable is a window that counts.
-            let mut f = crate::secure::create_private_file(&tmp_path)?;
-            f.write_all(text.as_bytes())?;
-        }
-        std::fs::rename(&tmp_path, &self.path)?;
-        // The rename carries the temporary file's permissions on Unix, but
-        // say so explicitly: an accounts.toml that predates this code, or one
-        // restored from a backup, would otherwise keep whatever it had.
-        crate::secure::restrict_file_to_owner(&self.path)?;
+        let text = zeroize::Zeroizing::new(toml::to_string_pretty(&file)?);
+        // Sealed (#357), through a private temporary file renamed over the
+        // last - same spirit as libpurple's periodic accounts.xml flush: a
+        // crash mid-write can't corrupt the file, and it is never readable by
+        // anyone else, not even for the moment before its mode is set.
+        crate::vault::write(&self.path, crate::vault::label::ACCOUNTS, text.as_bytes())?;
         Ok(())
     }
 
@@ -3413,7 +3404,7 @@ mod steam_account_tests {
     fn a_steam_account_survives_a_restart_with_its_token_and_not_a_password() {
         let (s, path) = store("restart");
         s.add_steam(account("Someone", "eyJ.token")).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = crate::vault::testing::read_text(&path, crate::vault::label::ACCOUNTS);
         assert!(text.contains("[[steam_account]]"), "{text}");
         assert!(text.contains("eyJ.token"));
         assert!(!text.to_lowercase().contains("password"), "no password is ever written: {text}");
@@ -3507,7 +3498,7 @@ mod twitch_account_tests {
     fn a_twitch_account_survives_a_restart_with_its_tokens() {
         let s = store("restart");
         s.add_twitch(account("Someone", "acc")).unwrap();
-        let text = std::fs::read_to_string(s.path_for_tests()).unwrap();
+        let text = crate::vault::testing::read_text(s.path_for_tests(), crate::vault::label::ACCOUNTS);
         assert!(text.contains("[[twitch_account]]"), "{text}");
         let reopened = AccountStore::open(s.path_for_tests().to_path_buf()).unwrap();
         let got = reopened.get_twitch("twitch:someone").expect("found under its lower-case id");
@@ -3571,7 +3562,7 @@ mod telegram_account_tests {
     fn a_telegram_account_survives_a_restart_without_its_session_in_the_file() {
         let (s, path) = store("restart");
         s.add_telegram(account(777)).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = crate::vault::testing::read_text(&path, crate::vault::label::ACCOUNTS);
         assert!(text.contains("[[telegram_account]]"), "{text}");
         assert!(!text.contains("session"), "the session is a file of its own, not a field here: {text}");
         let reopened = AccountStore::open(path.clone()).unwrap();
@@ -3627,7 +3618,7 @@ mod stoat_account_tests {
     fn a_stoat_account_survives_a_restart_and_is_found_by_the_id_built_from_stoats() {
         let (s, path) = store("restart");
         s.add_stoat(account("01USER")).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = crate::vault::testing::read_text(&path, crate::vault::label::ACCOUNTS);
         assert!(text.contains("[[stoat_account]]"), "{text}");
         let reopened = AccountStore::open(path.clone()).unwrap();
         let got = reopened.get_stoat("stoat:01USER").expect("found");
@@ -3683,7 +3674,7 @@ mod xmpp_account_tests {
     fn an_xmpp_account_survives_a_restart_and_is_found_by_its_jid() {
         let (s, path) = store("restart");
         s.add_xmpp(XmppAccountConfig { ca_pem: "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----\n".into(), pin_sha256: "ab".repeat(32), ..account("alice@example.org") }).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = crate::vault::testing::read_text(&path, crate::vault::label::ACCOUNTS);
         assert!(text.contains("[[xmpp_account]]"), "{text}");
         let got = AccountStore::open(path.clone()).unwrap().get_xmpp("xmpp:alice@example.org").expect("found");
         assert_eq!((got.host.as_str(), got.port, got.security.as_str(), got.pin_sha256.len(), got.ca_pem.contains("BEGIN")), ("xmpp.example.org", 5222, "starttls", 64, true));
@@ -3737,7 +3728,7 @@ mod signal_account_tests {
     fn a_signal_account_survives_a_restart_and_is_found_by_the_id_built_from_its_aci() {
         let (s, path) = store("restart");
         s.add_signal(account("11111111-1111-4111-8111-111111111111")).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = crate::vault::testing::read_text(&path, crate::vault::label::ACCOUNTS);
         assert!(text.contains("[[signal_account]]"), "{text}");
         let reopened = AccountStore::open(path.clone()).unwrap();
         let got = reopened.get_signal("signal:11111111-1111-4111-8111-111111111111").expect("found");
@@ -3840,5 +3831,46 @@ mod has_account_tests {
         assert!(!reopened3.is_disconnected(&b));
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod sealed_at_rest_tests {
+    use super::*;
+
+    /// #357: an accounts.toml from before sealing is read, sealed in place, and reads the same after.
+    #[test]
+    fn a_plaintext_accounts_file_is_sealed_on_first_load_and_keeps_every_account() {
+        let dir = std::env::temp_dir().join(format!("nobilis-accounts-sealed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("accounts.toml");
+        // What an older version wrote: the same file, in plain TOML.
+        let plain = {
+            let s = AccountStore::open(dir.join("scratch.toml")).unwrap();
+            s.add_stoat(StoatAccountConfig { instance: "https://api.stoat.chat".into(), user_id: "01USER".into(), token: "hunter2-token".into(), session_id: "01SESSION".into(), ..Default::default() }).unwrap();
+            crate::vault::testing::read_text(&dir.join("scratch.toml"), crate::vault::label::ACCOUNTS)
+        };
+        std::fs::write(&path, &plain).unwrap();
+
+        let first = AccountStore::open(path.clone()).unwrap();
+        assert_eq!(first.get_stoat("stoat:01USER").unwrap().token, "hunter2-token");
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(crate::vault::is_sealed(&on_disk), "sealed on first load");
+        assert!(!on_disk.windows(7).any(|w| w == b"hunter2"), "the token is not on disk in the clear");
+
+        // Loading again changes nothing on disk and finds the same account.
+        let second = AccountStore::open(path.clone()).unwrap();
+        assert_eq!(second.get_stoat("stoat:01USER").unwrap().token, "hunter2-token");
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+
+        // A sealed file that was changed is refused rather than read as empty and saved over.
+        let mut tampered = on_disk.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 1;
+        std::fs::write(&path, &tampered).unwrap();
+        assert!(AccountStore::open(path.clone()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), tampered, "left as it was");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

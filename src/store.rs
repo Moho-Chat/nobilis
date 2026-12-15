@@ -1431,6 +1431,11 @@ impl Store {
         // A full vacuum rather than the incremental one: this is one deliberate
         // act, and the point of it is the space.
         conn.execute_batch("VACUUM;")?;
+        // In WAL mode the vacuum writes the rebuilt database into the -wal file
+        // first, so until it is checkpointed the two files together are bigger
+        // than before - which is what Settings, counting both, would report.
+        // TRUNCATE folds it into the main file and empties the -wal.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(removed)
     }
 
@@ -1744,6 +1749,29 @@ mod tests {
         let path = dir.join("scrollback.db");
         let _ = std::fs::remove_file(&path);
         (Store::open(&path).expect("opening store"), dir)
+    }
+
+    #[test]
+    fn clearing_history_gives_the_space_back_at_once() {
+        let (s, dir) = store();
+        let body = "x".repeat(2000);
+        for i in 0..500 {
+            s.append_message("b", &format!("m{i}"), "someone", &body, i, false, false, "chat", None, &[], false, None, &[], &[], None, None, "channel", None, &[])
+                .unwrap();
+        }
+        // What Settings counts: the database and its write-ahead log.
+        let size = || {
+            ["scrollback.db", "scrollback.db-wal"]
+                .iter()
+                .map(|f| std::fs::metadata(dir.join(f)).map(|m| m.len()).unwrap_or(0))
+                .sum::<u64>()
+        };
+        let before = size();
+        assert!(before > 500 * 2000, "the fixture did not fill the database: {before}");
+        assert_eq!(s.clear_history().unwrap(), 500);
+        let after = size();
+        assert!(after < before / 4, "clearing left {after} bytes of {before}");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

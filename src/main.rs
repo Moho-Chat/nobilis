@@ -1,5 +1,8 @@
 // The dispatcher awaits nearly everything the daemon does, as one type deeper than the compiler looks by default.
 #![recursion_limit = "256"]
+// Nothing in nobilis is unsafe but the two allocator calls below, each allowed
+// on its own function. A new `unsafe` anywhere else fails the build (#256).
+#![deny(unsafe_code)]
 mod accounts;
 mod apm;
 mod audio;
@@ -20,12 +23,14 @@ mod opus_packet;
 mod profile;
 mod releases;
 mod rpc;
+mod rsa_keys;
 mod runtime;
 mod secure;
 mod state;
 mod store;
 mod unfurl;
 mod upload;
+mod vault;
 mod voicenote;
 
 use accounts::AccountStore;
@@ -216,6 +221,7 @@ fn init_logging() {
 /// Linux and glibc only. A musl build has neither symbol and needs neither -
 /// its allocator returns memory as it goes.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
 fn cap_malloc_arenas() {
     // SAFETY: mallopt takes two ints and touches nothing of ours. Fewer arenas
     // mean more threads sharing one, which a daemon that spends its life
@@ -235,6 +241,7 @@ fn cap_malloc_arenas() {}
 /// already free inside one. `malloc_trim` walks them releasing whole free
 /// pages - a few milliseconds, and nothing else in the process notices.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
 fn trim_the_heap_periodically() {
     tokio::spawn(async {
         // Not on startup and not often: the point is what a long day leaves
@@ -285,8 +292,27 @@ fn main() -> Result<()> {
     runtime().context("building the async runtime")?.block_on(run())
 }
 
+/// Formats the startup version banner logged by `nobilis` so any attached log
+/// immediately identifies the daemon version, git commit, target OS/arch, and
+/// build profile.
+fn format_startup_banner(version: &str, commit: &str, os: &str, arch: &str, is_debug: bool) -> String {
+    let profile = if is_debug { "debug" } else { "release" };
+    format!("nobilis {version} ({commit}, {os}/{arch}, {profile})")
+}
+
+fn startup_banner() -> String {
+    format_startup_banner(
+        env!("NOBILIS_VERSION_LABEL"),
+        env!("NOBILIS_BUILD_COMMIT"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(debug_assertions),
+    )
+}
+
 async fn run() -> Result<()> {
     init_logging();
+    tracing::info!("{}", startup_banner());
     trim_the_heap_periodically();
 
     // Both the `irc` crate's tls-rust feature and the Discord backend's
@@ -312,6 +338,9 @@ async fn run() -> Result<()> {
         tracing::info!("{e}, exiting");
         return Ok(());
     }
+
+    // Before anything sealed is read: accounts.toml, Telegram sessions, OMEMO keys.
+    vault::set_key_dir(opts.data_dir.clone());
 
     let store = Store::open(&opts.data_dir.join("scrollback.db"))
         .context("opening scrollback store")?;
@@ -576,5 +605,28 @@ mod runtime_tests {
             .expect("the request's task")
         });
         assert!(answer.1.is_none(), "listAccounts failed: {:?}", answer.1);
+    }
+
+    #[test]
+    fn startup_banner_formats_version_commit_os_arch_and_profile() {
+        assert_eq!(
+            super::format_startup_banner("1.6.2", "abc1234", "linux", "x86_64", false),
+            "nobilis 1.6.2 (abc1234, linux/x86_64, release)"
+        );
+        assert_eq!(
+            super::format_startup_banner("development", "abc1234-modified", "windows", "x86_64", true),
+            "nobilis development (abc1234-modified, windows/x86_64, debug)"
+        );
+
+        let live = super::startup_banner();
+        assert!(live.starts_with("nobilis "), "unexpected banner: {live}");
+        assert!(live.contains(env!("NOBILIS_VERSION_LABEL")), "missing version label: {live}");
+        assert!(live.contains(env!("NOBILIS_BUILD_COMMIT")), "missing commit: {live}");
+        assert!(
+            live.contains(&format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)),
+            "missing os/arch: {live}"
+        );
+        let expected_profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        assert!(live.ends_with(&format!(", {expected_profile})")), "missing profile: {live}");
     }
 }

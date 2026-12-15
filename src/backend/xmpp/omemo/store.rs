@@ -101,7 +101,19 @@ pub fn key(jid: &str, device: u32) -> String {
 impl Store {
     /// Opens the account's file, or makes the device from nothing.
     pub fn open(path: Option<PathBuf>) -> Store {
-        let state = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<State>(&t).ok());
+        // Sealed at rest (#357); a plaintext store from before is sealed as it is read.
+        let mut path = path;
+        let state = match path.as_deref().map(|p| crate::vault::read(p, crate::vault::label::XMPP_OMEMO)) {
+            Some(Ok(Some(bytes))) => serde_json::from_slice::<State>(&zeroize::Zeroizing::new(bytes)).ok(),
+            Some(Err(e)) => {
+                // Not one to start over from: a new device saved over it would lose this one's keys for good.
+                // So this run keeps its keys in memory and the file stays as it is.
+                tracing::error!("xmpp: the OMEMO keys could not be opened, and are left as they are: {e:#}");
+                path = None;
+                None
+            }
+            _ => None,
+        };
         let mut store = Store { path, state: state.unwrap_or_default() };
         if store.state.identity.is_none() {
             store.make_device();
@@ -177,20 +189,10 @@ impl Store {
 
     pub fn save(&self) {
         let Some(path) = &self.path else { return };
-        let Ok(text) = serde_json::to_string(&self.state) else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("tmp");
-        let written = crate::secure::create_private_file(&tmp).and_then(|mut f| {
-            use std::io::Write;
-            f.write_all(text.as_bytes())?;
-            f.sync_all().map_err(Into::into)
-        });
-        if written.is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        } else {
-            tracing::warn!("xmpp: the OMEMO keys could not be written");
+        let Ok(text) = serde_json::to_vec(&self.state) else { return };
+        let text = zeroize::Zeroizing::new(text);
+        if let Err(e) = crate::vault::write(path, crate::vault::label::XMPP_OMEMO, &text) {
+            tracing::warn!("xmpp: the OMEMO keys could not be written: {e:#}");
         }
     }
 
@@ -353,14 +355,45 @@ mod tests {
 
     #[test]
     fn the_file_keeps_everything_and_is_private() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("moho-omemo-{}", std::process::id()));
         let path = dir.join("a.omemo");
         let s = Store::open(Some(path.clone()));
         let id = s.state.device_id;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let again = Store::open(Some(path));
         assert_eq!((again.state.device_id, again.identity().public), (id, s.identity().public));
+        let on_disk = std::fs::read(dir.join("a.omemo")).unwrap();
+        assert!(crate::vault::is_sealed(&on_disk), "sealed at rest");
+        assert!(!on_disk.windows(10).any(|w| w == b"\"identity\""), "no JSON in the clear");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_plaintext_store_from_before_is_sealed_on_first_load_and_a_damaged_one_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("moho-omemo-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("b.omemo");
+        let made = Store::open(None);
+        std::fs::write(&path, serde_json::to_vec(&made.state).unwrap()).unwrap();
+        let first = Store::open(Some(path.clone()));
+        assert_eq!((first.state.device_id, first.identity().public), (made.state.device_id, made.identity().public));
+        let sealed = std::fs::read(&path).unwrap();
+        assert!(crate::vault::is_sealed(&sealed), "sealed on first load");
+        let second = Store::open(Some(path.clone()));
+        assert_eq!(second.state.device_id, made.state.device_id);
+        assert_eq!(std::fs::read(&path).unwrap(), sealed, "not rewritten after");
+
+        let mut tampered = sealed;
+        tampered[40] ^= 1;
+        std::fs::write(&path, &tampered).unwrap();
+        let fresh = Store::open(Some(path.clone()));
+        assert_ne!(fresh.state.device_id, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), tampered, "the keys that would not open are not saved over");
         std::fs::remove_dir_all(dir).ok();
     }
 

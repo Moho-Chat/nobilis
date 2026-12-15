@@ -24,7 +24,6 @@ use super::link::{CallError, Link};
 use super::proto::*;
 use anyhow::{Context, Result};
 use base64::Engine;
-use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey};
 use std::time::Duration;
 
 /// What moho signs in as: a desktop Steam client, the way every other third-party client does.
@@ -184,11 +183,25 @@ pub struct Tokens {
 
 /// The password, encrypted with the public key Steam gave for the account.
 pub fn encrypt_password(modulus_hex: &str, exponent_hex: &str, password: &str) -> Result<String> {
-    let n = BigUint::parse_bytes(modulus_hex.trim().as_bytes(), 16).context("Steam's password key has no modulus")?;
-    let e = BigUint::parse_bytes(exponent_hex.trim().as_bytes(), 16).context("Steam's password key has no exponent")?;
-    let key = RsaPublicKey::new(n, e).context("Steam's password key is not a usable key")?;
-    let encrypted = key.encrypt(&mut rand::thread_rng(), Pkcs1v15Encrypt, password.as_bytes()).context("encrypting the password")?;
+    let n = big_endian_from_hex(modulus_hex).context("Steam's password key has no modulus")?;
+    let e = big_endian_from_hex(exponent_hex).context("Steam's password key has no exponent")?;
+    let key = crate::rsa_keys::public_from_components(&n, &e).context("Steam's password key is not a usable key")?;
+    let encrypted = crate::rsa_keys::pkcs1v15_encrypt(&key, password.as_bytes()).context("encrypting the password")?;
     Ok(base64::engine::general_purpose::STANDARD.encode(encrypted))
+}
+
+/// A hex number (any case, odd length allowed) as big-endian bytes.
+fn big_endian_from_hex(digits: &str) -> Option<Vec<u8>> {
+    let digits = digits.trim();
+    if digits.is_empty() {
+        return None;
+    }
+    // An odd count gets a leading zero nibble.
+    if digits.len() % 2 == 1 {
+        hex::decode(format!("0{digits}")).ok()
+    } else {
+        hex::decode(digits).ok()
+    }
 }
 
 /// What Steam shows next to this session in the account's list of signed-in
@@ -363,15 +376,23 @@ mod tests {
     }
     use crate::backend::steam::wire::Packet;
     use prost::Message;
-    use rsa::traits::PublicKeyParts;
-    use rsa::RsaPrivateKey;
+    use crate::rsa_keys::PrivateKey;
     use std::sync::{Arc, Mutex};
 
-    fn keypair() -> (RsaPrivateKey, String, String) {
-        let private = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
-        let public = private.to_public_key();
-        let (n, e) = (public.n().to_str_radix(16), public.e().to_str_radix(16));
-        (private, n, e)
+    fn keypair() -> (PrivateKey, String, String) {
+        let private = crate::rsa_keys::generate_2048().unwrap();
+        let (n, e) = crate::rsa_keys::public_components(&crate::rsa_keys::public_of(&private)).unwrap();
+        // Steam sends upper-case hex.
+        (private, hex::encode_upper(n), hex::encode_upper(e))
+    }
+
+    #[test]
+    fn hex_is_read_as_big_endian_bytes() {
+        assert_eq!(big_endian_from_hex("010001"), Some(vec![1, 0, 1]));
+        assert_eq!(big_endian_from_hex("10001"), Some(vec![1, 0, 1]));
+        assert_eq!(big_endian_from_hex(" aBcD\n"), Some(vec![0xab, 0xcd]));
+        assert_eq!(big_endian_from_hex(""), None);
+        assert_eq!(big_endian_from_hex("zz"), None);
     }
 
     #[test]
@@ -380,7 +401,9 @@ mod tests {
         let encrypted = encrypt_password(&n, &e, "hunter2").unwrap();
         assert!(!encrypted.contains("hunter2"));
         let bytes = base64::engine::general_purpose::STANDARD.decode(&encrypted).unwrap();
-        assert_eq!(private.decrypt(Pkcs1v15Encrypt, &bytes).unwrap(), b"hunter2");
+        let private = aws_lc_rs::rsa::Pkcs1PrivateDecryptingKey::new(private).unwrap();
+        let mut out = vec![0u8; private.min_output_size()];
+        assert_eq!(private.decrypt(&bytes, &mut out).unwrap(), b"hunter2");
         // Encrypted afresh each time, so two sign-ins do not look the same.
         assert_ne!(encrypted, encrypt_password(&n, &e, "hunter2").unwrap());
     }
@@ -406,7 +429,7 @@ mod tests {
     }
 
     /// A Steam that wants a code from the authenticator, then issues tokens.
-    fn steam_with_guard(private: &RsaPrivateKey, n: String, e: String, seen: Arc<Mutex<Vec<Packet>>>) -> Script {
+    fn steam_with_guard(private: &PrivateKey, n: String, e: String, seen: Arc<Mutex<Vec<Packet>>>) -> Script {
         let _ = private;
         let mut polls = 0;
         Box::new(move |req| {

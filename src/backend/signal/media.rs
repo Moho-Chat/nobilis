@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(list[2].filename.as_deref(), Some("a.pdf"));
         let paths: Vec<_> = list.iter().map(|a| a.path.clone().unwrap()).collect();
         assert!(paths[0].ends_with(".jpg") && paths[2].ends_with(".pdf"), "{paths:?}");
-        assert!(paths[0].contains("/signal-media/"), "{paths:?}");
+        assert!(paths[0].replace('\\', "/").contains("/signal-media/"), "{paths:?}");
         assert_eq!(paths.iter().collect::<std::collections::HashSet<_>>().len(), 3, "each has a name of its own");
         // The same attachment is the same file on the next run.
         assert_eq!(attachments_of("signal:x", &thread, &author, 5, &[pointer("image/jpeg", 0, None)])[0].path, list[0].path);
@@ -296,7 +296,7 @@ mod tests {
         let cards = previews_of("signal:x", &thread, &author, 9, &dm);
         assert_eq!(cards.len(), 2, "a preview with no address is not a card");
         assert_eq!((cards[0].title.as_deref(), cards[0].description.as_deref(), cards[0].url.as_deref()), (Some("A page"), Some("About it"), Some("https://example.org/a")));
-        assert!(cards[0].image_url.as_deref().is_some_and(|p| p.contains("/signal-media/") && p.ends_with(".jpg")));
+        assert!(cards[0].image_url.as_deref().is_some_and(|p| p.replace('\\', "/").contains("/signal-media/") && p.ends_with(".jpg")));
         assert_eq!((cards[1].title.as_deref(), cards[1].image_url.as_deref()), (None, None));
     }
 

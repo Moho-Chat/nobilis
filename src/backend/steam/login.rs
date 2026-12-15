@@ -327,8 +327,6 @@ mod tests {
     use crate::backend::steam::proto::*;
     use crate::backend::steam::wire::Packet;
     use prost::Message;
-    use rsa::traits::PublicKeyParts;
-    use rsa::RsaPrivateKey;
     use std::sync::Arc;
 
     fn begun(guards: &[(Guard, Option<&str>)]) -> Begun {
@@ -416,9 +414,9 @@ mod tests {
     }
 
     fn keys() -> (String, String) {
-        let private = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
-        let public = private.to_public_key();
-        (public.n().to_str_radix(16), public.e().to_str_radix(16))
+        let private = crate::rsa_keys::generate_2048().unwrap();
+        let (n, e) = crate::rsa_keys::public_components(&crate::rsa_keys::public_of(&private)).unwrap();
+        (hex::encode_upper(n), hex::encode_upper(e))
     }
 
     async fn next_event(rx: &mut tokio::sync::broadcast::Receiver<crate::events::Event>, name: &str) -> serde_json::Value {
@@ -471,7 +469,7 @@ mod tests {
         let saved = state.accounts.get_steam("steam:someone").expect("saved under the lower-case name Steam gave");
         assert_eq!((saved.refresh_token.as_str(), saved.guard_data.as_deref(), saved.steamid), ("refresh", Some("remember"), 76561197960287930));
         assert_eq!(saved.session, "chat");
-        let file = std::fs::read_to_string(state.accounts.path_for_tests()).unwrap();
+        let file = crate::vault::testing::read_text(state.accounts.path_for_tests(), crate::vault::label::ACCOUNTS);
         assert!(file.contains("refresh") && !file.contains("hunter2"), "the token is on disk and the password is not: {file}");
 
         // Everything Steam was sent about the password was encrypted.

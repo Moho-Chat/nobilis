@@ -401,9 +401,30 @@ pub(super) fn note_client(account_id: &str, http: &http::HttpClient, host: &str)
     clients().lock().unwrap().insert(account_id.to_string(), (http.clone(), host.to_string()));
 }
 
-/// Fetches a cached attachment or avatar again, after it expired or was
-/// cleared. An attachment's file is named by its id, which is all the site
-/// needs; an avatar's URL was recorded when it was first fetched.
+/// The names a picture in the avatar cache can keep, as the key it was fetched
+/// under: a member's numeric id, an emoticon's `emoticon-` plus the sixteen hex
+/// digits of fnv over its address, or a reaction's `reaction-` plus the code
+/// the page gave it (see catalogue.rs's take_emoticons and take_page). A name
+/// that is none of those is not a picture this daemon cached, and there is
+/// nothing recorded for it to be fetched again from.
+fn is_avatar_cache_key(stem: &str) -> bool {
+    if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = stem.strip_prefix("emoticon-") {
+        return hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(code) = stem.strip_prefix("reaction-") {
+        return !code.is_empty() && code.len() <= 64 && code.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+    }
+    false
+}
+
+/// Fetches a cached attachment, avatar or emoticon picture again, after it
+/// expired, was cleared or was swept. An attachment's file is named by its id,
+/// which is all the site needs; an avatar's, an emoticon's and a reaction's
+/// pictures were fetched from a URL recorded when they were first cached, so
+/// their names say the key they are kept under rather than an address.
 pub async fn restore_cached(path: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::Context;
     let (http, host) = clients()
@@ -415,18 +436,24 @@ pub async fn restore_cached(path: &std::path::Path) -> anyhow::Result<std::path:
         .context("no Sneedchat account is connected to fetch it with")?;
     let name = path.file_name().and_then(|n| n.to_str()).context("not a cached file")?;
     let (stem, _) = name.split_once('.').unwrap_or((name, ""));
-    if !stem.bytes().all(|b| b.is_ascii_digit()) || stem.is_empty() {
-        anyhow::bail!("not a cached Sneedchat file");
-    }
 
     if path.parent() == Some(avatar_cache_dir().as_path()) {
-        let source = crate::media_cache::source(&avatar_key(&avatar_cache_dir(), stem)).context("where that avatar came from was not kept")?;
-        let url = source["url"].as_str().context("where that avatar came from was not kept")?;
-        return fetch_avatar(&http, stem, url).await.context("the site did not send the avatar");
+        // A member's avatar and the chat's emoticon and reaction pictures all
+        // live here, keyed differently; a picture the cache sweep has taken
+        // (#364) only comes back if its name says which of the three it is.
+        if !is_avatar_cache_key(stem) {
+            anyhow::bail!("not a cached Sneedchat file");
+        }
+        let source = crate::media_cache::source(&avatar_key(&avatar_cache_dir(), stem)).context("where that picture came from was not kept")?;
+        let url = source["url"].as_str().context("where that picture came from was not kept")?;
+        return fetch_avatar(&http, stem, url).await.context("the site did not send the picture");
     }
 
     // XenForo serves an attachment by its id alone; the name in front of it
     // in a link is decoration.
+    if !stem.bytes().all(|b| b.is_ascii_digit()) || stem.is_empty() {
+        anyhow::bail!("not a cached Sneedchat file");
+    }
     let url = format!("https://{host}/attachments/{stem}/");
     let (status, bytes) = tokio::time::timeout(std::time::Duration::from_secs(30), http.get_bytes(&url))
         .await
@@ -1185,6 +1212,24 @@ mod tests {
         assert!(!recently_failed("u-other", "https://a.onion/data/avatars/1.jpg"));
         note_outcome("u-failing", "https://a.onion/data/avatars/1.jpg", true);
         assert!(!recently_failed("u-failing", "https://a.onion/data/avatars/1.jpg"));
+    }
+
+    #[test]
+    fn every_key_a_cached_picture_can_keep_is_one_restore_recognises() {
+        // The three shapes catalogue.rs caches pictures under: a member's id,
+        // an emoticon's fnv key and a reaction's code key. If any of the three
+        // stops being recognisable here, a picture the sweep has taken stays
+        // broken for good (#364).
+        assert!(is_avatar_cache_key("7421"));
+        assert!(is_avatar_cache_key(&format!("emoticon-{:016x}", super::super::catalogue::fnv("https://kiwifarms.st/styles/custom/emotes/svg/chris-smile.svg"))));
+        assert!(is_avatar_cache_key(&format!("reaction-{}", "reaction_1")));
+        // Names no picture was ever cached under.
+        assert!(!is_avatar_cache_key(""));
+        assert!(!is_avatar_cache_key("emoticon-"));
+        assert!(!is_avatar_cache_key("emoticon-deadbeef"));
+        assert!(!is_avatar_cache_key("reaction-"));
+        assert!(!is_avatar_cache_key("reaction-reaction_1.png"));
+        assert!(!is_avatar_cache_key("../7421"));
     }
 
     #[test]

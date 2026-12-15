@@ -74,16 +74,9 @@ pub(super) async fn run_qr_login(state: &AppState, login_id: &str, reauth_accoun
     }
     let _forwarder_guard = AbortOnDrop(forwarder);
 
-    // Scoped so the (non-Send) ThreadRng is dropped before the next
-    // `.await` - otherwise it poisons this whole async fn's Send-ness,
-    // since tokio::spawn requires the outer future to be Send.
-    let priv_key = {
-        let mut rng = rand::thread_rng();
-        RsaPrivateKey::new(&mut rng, 2048).context("generating RSA keypair")?
-    };
-    let pub_key = RsaPublicKey::from(&priv_key);
-    let pub_der = pub_key.to_public_key_der().context("encoding public key")?;
-    let encoded_public_key = STANDARD.encode(pub_der.as_bytes());
+    let priv_key = crate::rsa_keys::generate_2048()?;
+    let pub_der = crate::rsa_keys::public_spki_der(&crate::rsa_keys::public_of(&priv_key))?;
+    let encoded_public_key = STANDARD.encode(pub_der);
 
     // Rendered to a temp file rather than embedded as a base64 data URI in
     // the event itself - keeps every line on the wire small regardless of
@@ -128,7 +121,7 @@ pub(super) async fn run_qr_login(state: &AppState, login_id: &str, reauth_accoun
                 "nonce_proof" => {
                     let encrypted = msg["encrypted_nonce"].as_str().ok_or_else(|| anyhow!("nonce_proof missing encrypted_nonce"))?;
                     let ciphertext = STANDARD.decode(encrypted).context("decoding encrypted_nonce")?;
-                    let nonce = priv_key.decrypt(Oaep::new::<Sha256>(), &ciphertext).context("decrypting nonce")?;
+                    let nonce = crate::rsa_keys::oaep_sha256_decrypt(&priv_key, &ciphertext).context("decrypting nonce")?;
                     let mut hasher = Sha256::new();
                     hasher.update(&nonce);
                     let proof = URL_SAFE_NO_PAD.encode(hasher.finalize());
@@ -148,7 +141,7 @@ pub(super) async fn run_qr_login(state: &AppState, login_id: &str, reauth_accoun
                         .as_str()
                         .ok_or_else(|| anyhow!("pending_ticket missing encrypted_user_payload"))?;
                     let ciphertext = STANDARD.decode(encrypted).context("decoding encrypted_user_payload")?;
-                    let plaintext = priv_key.decrypt(Oaep::new::<Sha256>(), &ciphertext).context("decrypting user payload")?;
+                    let plaintext = crate::rsa_keys::oaep_sha256_decrypt(&priv_key, &ciphertext).context("decrypting user payload")?;
                     let text = String::from_utf8_lossy(&plaintext);
                     // "user_id:discriminator:avatar_hash:username"
                     let username = text.split(':').nth(3).unwrap_or("someone").to_string();
@@ -183,7 +176,7 @@ pub(super) async fn run_qr_login(state: &AppState, login_id: &str, reauth_accoun
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("token exchange response missing encrypted_token (captcha challenge?)"))?;
     let ciphertext = STANDARD.decode(encrypted_token).context("decoding encrypted_token")?;
-    let token_bytes = priv_key.decrypt(Oaep::new::<Sha256>(), &ciphertext).context("decrypting token")?;
+    let token_bytes = crate::rsa_keys::oaep_sha256_decrypt(&priv_key, &ciphertext).context("decrypting token")?;
     let token = String::from_utf8(token_bytes).context("token was not valid UTF-8")?;
 
     finish_login(state, login_id, token, reauth_account_id).await

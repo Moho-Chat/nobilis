@@ -311,8 +311,10 @@ pub(super) async fn take_emoticons(state: &AppState, session: &Session, host: &s
     state.events.emit("sneedchatSmilies", serde_json::json!({}));
 }
 
-/// A short stable name for a picture's address.
-fn fnv(s: &str) -> u64 {
+/// A short stable name for a picture's address. `pub(super)` so the test that
+/// the names restore_cached accepts are the names pictures are cached under
+/// can build one the way take_emoticons does.
+pub(super) fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 

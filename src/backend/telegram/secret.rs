@@ -757,21 +757,27 @@ pub fn path_for(user_id: i64) -> PathBuf {
     crate::default_data_dir().join("telegram").join(format!("{user_id}.secret"))
 }
 
+/// The secret chats a file holds, sealed at rest (#357); a plaintext file from before is sealed as it is read.
 pub fn load(path: &Path) -> Saved {
-    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    match crate::vault::read(path, crate::vault::label::TELEGRAM_SECRET) {
+        Ok(Some(bytes)) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                tracing::warn!("telegram: the secret chats in {} could not be read: {e}", path.display());
+                Saved::default()
+            })
+        }
+        Ok(None) => Saved::default(),
+        Err(e) => {
+            tracing::error!("telegram: the secret chats in {} could not be opened: {e:#}", path.display());
+            Saved::default()
+        }
+    }
 }
 
 pub fn save(path: &Path, saved: &Saved) -> Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("secret.tmp");
-    {
-        let mut file = crate::secure::create_private_file(&tmp)?;
-        file.write_all(&serde_json::to_vec(saved)?)?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+    let text = zeroize::Zeroizing::new(serde_json::to_vec(saved)?);
+    crate::vault::write(path, crate::vault::label::TELEGRAM_SECRET, &text).with_context(|| format!("writing {}", path.display()))
 }
 
 #[cfg(test)]
@@ -938,5 +944,31 @@ mod tests {
         }
         assert_eq!(load(&path).chats[&5].stage, Stage::Requested { g_a: "00".into() });
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_secret_chats_file_is_sealed_and_a_plaintext_one_is_sealed_on_first_load() {
+        let dir = std::env::temp_dir().join(format!("nobilis-tg-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("1.secret");
+        let mut saved = Saved { dh_version: 3, dh_g: 7, dh_p: "c7".into(), ..Default::default() };
+        saved.files.insert("f".into(), SavedFile { id: 1, access_hash: 2, dc_id: 4, size: 5, key: "hunter2key".into(), iv: "iv".into() });
+        save(&path, &saved).unwrap();
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(crate::vault::is_sealed(&on_disk));
+        assert!(!on_disk.windows(7).any(|w| w == b"hunter2"));
+        let back = load(&path);
+        assert_eq!((back.dh_version, back.dh_g, back.dh_p.as_str()), (3, 7, "c7"));
+        assert_eq!(back.files.get("f"), saved.files.get("f"));
+
+        // As an older version wrote it.
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let migrated = load(&path);
+        assert_eq!(migrated.files.get("f"), saved.files.get("f"));
+        let sealed = std::fs::read(&path).unwrap();
+        assert!(crate::vault::is_sealed(&sealed), "sealed on first load");
+        let _ = load(&path);
+        assert_eq!(std::fs::read(&path).unwrap(), sealed, "and not rewritten after");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

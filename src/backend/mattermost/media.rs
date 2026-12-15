@@ -160,7 +160,7 @@ mod tests {
         let a = cached("mattermost:h:u", MEDIA, "/api/v4/files/abc", Some("x.JPG"), None);
         assert_eq!(a, cached("mattermost:h:u", MEDIA, "/api/v4/files/abc", Some("x.JPG"), None));
         assert_ne!(a, cached("mattermost:h2:u", MEDIA, "/api/v4/files/abc", Some("x.JPG"), None), "another server's file of the same id is another file");
-        assert!(a.starts_with("file://") && a.ends_with(".jpg") && a.contains("/mattermost-media/"), "{a}");
+        assert!(a.starts_with("file://") && a.ends_with(".jpg") && a.replace('\\', "/").contains("/mattermost-media/"), "{a}");
     }
 
     #[test]

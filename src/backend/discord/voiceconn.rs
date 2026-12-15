@@ -1426,7 +1426,14 @@ impl Jitter {
         } else {
             &[]
         };
-        let per_channel = decoder.decode(opus, &mut pcm, fec).ok()?;
+        // PLC (empty slice) and in-band FEC decode a single lost 20 ms frame;
+        // passing the full 60 ms buffer makes libopus synthesize 60 ms of filler.
+        let target = if opus.is_empty() || fec {
+            &mut pcm[..FRAME_SAMPLES]
+        } else {
+            &mut pcm[..]
+        };
+        let per_channel = decoder.decode(opus, target, fec).ok()?;
         pcm.truncate(per_channel * 2);
         Some(pcm)
     }
