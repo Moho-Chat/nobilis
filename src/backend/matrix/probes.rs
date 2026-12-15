@@ -38,7 +38,7 @@ mod live {
             return;
         };
         let homeserver = std::env::var("MATRIX_HOMESERVER").unwrap_or_else(|_| "https://matrix.org".to_string());
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
 
         let login = auth::login(&homeserver, &username, &password, None).await.expect("login failed");
         println!("logged in as {}", login.user_id);
@@ -160,7 +160,7 @@ mod live {
             return;
         };
         let homeserver = std::env::var("MATRIX_HOMESERVER").unwrap_or_else(|_| "https://matrix.org".to_string());
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
 
         // --- Device A: nobilis's own real connect loop ---
         let login_a = auth::login(&homeserver, &username, &password, None).await.expect("device A login failed");
@@ -333,7 +333,7 @@ mod live {
             return;
         };
         let homeserver = std::env::var("MATRIX_HOMESERVER").unwrap_or_else(|_| "https://matrix.org".to_string());
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
 
         let login = auth::login(&homeserver, &username, &password, None).await.expect("login failed");
         println!("logged in as {}", login.user_id);
@@ -498,7 +498,7 @@ mod live {
             return;
         };
         let homeserver = std::env::var("MATRIX_HOMESERVER").unwrap_or_else(|_| "https://matrix.org".to_string());
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
 
         let login = auth::login(&homeserver, &username, &password, None).await.expect("login failed");
         println!("logged in as {}", login.user_id);
@@ -614,7 +614,7 @@ mod live {
             println!("MATRIX_HOMESERVER / MATRIX_USER_ID / MATRIX_TOKEN not set, skipping");
             return;
         };
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let base = homeserver.trim_end_matches('/').to_string();
         let escaped_user = url::form_urlencoded::byte_serialize(user_id.as_bytes()).collect::<String>();
 

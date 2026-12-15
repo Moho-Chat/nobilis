@@ -608,7 +608,7 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_the_session_reads_a_balance_and_twitch_refuses_what_does_not_exist() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let (token, user, channel) = (std::env::var("TWITCH_LIVE_WEB_TOKEN").unwrap(), std::env::var("TWITCH_LIVE_USER_ID").unwrap(), std::env::var("TWITCH_LIVE_CHANNEL").unwrap());
         let state = testkit::simulated_daemon("twitch-points-live");
         let http = crate::backend::twitch::client().unwrap();

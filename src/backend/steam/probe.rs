@@ -59,7 +59,7 @@ async fn within(seconds: u64, what: &str, mut check: impl FnMut() -> bool) {
 #[ignore = "needs two real Steam accounts that are friends; sends one real message"]
 async fn a_message_sent_by_one_account_is_heard_by_the_other() {
     // The daemon does this once at start; a test is its own process.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe");
     let (sender, receiver) = (account("SENDER"), account("RECEIVER"));
     let (sender_id, receiver_id) = (sender.account_id(), receiver.account_id());
@@ -142,7 +142,7 @@ async fn a_message_sent_by_one_account_is_heard_by_the_other() {
 #[tokio::test]
 #[ignore = "needs two real Steam accounts that are friends, with at least seven messages between them"]
 async fn history_pages_back_without_gaps_or_repeats() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-history");
     let (sender, receiver) = (account("SENDER"), account("RECEIVER"));
     let id = sender.account_id();
@@ -216,7 +216,7 @@ async fn history_pages_back_without_gaps_or_repeats() {
 #[tokio::test]
 #[ignore = "needs two real Steam accounts that are friends; sends one real message"]
 async fn missed_messages_typing_and_reading_work_between_two_real_accounts() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("nobilis::backend::steam=debug")
         .with_test_writer()
@@ -381,7 +381,7 @@ async fn missed_messages_typing_and_reading_work_between_two_real_accounts() {
 #[tokio::test]
 #[ignore = "needs two real Steam accounts that are friends; sends one real message"]
 async fn formatting_and_emoticons_arrive_as_what_was_written() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("nobilis::backend::steam=debug")
         .with_test_writer()
@@ -487,7 +487,7 @@ async fn formatting_and_emoticons_arrive_as_what_was_written() {
 #[tokio::test]
 #[ignore = "survey; needs two real Steam accounts that are friends; sends several real messages"]
 async fn which_tags_a_friend_message_keeps() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("nobilis::backend::steam::chat=debug")
         .with_test_writer()
@@ -533,7 +533,7 @@ async fn which_tags_a_friend_message_keeps() {
 #[tokio::test]
 #[ignore = "needs two real Steam accounts that are friends; sends one real message and reacts to it"]
 async fn a_reaction_is_heard_remembered_and_taken_back() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("nobilis::backend::steam=debug")
         .with_test_writer()
@@ -655,7 +655,7 @@ async fn a_reaction_is_heard_remembered_and_taken_back() {
 #[tokio::test]
 #[ignore = "needs two real Steam accounts that are friends; changes the sender's nickname for the receiver and back"]
 async fn nicknames_notifications_and_a_friends_card_work_against_steam() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("nobilis::backend::steam=info")
         .with_test_writer()
@@ -759,7 +759,7 @@ async fn nicknames_notifications_and_a_friends_card_work_against_steam() {
 #[tokio::test]
 #[ignore = "needs two real Steam accounts that are friends; sends one real sticker if the sender has any"]
 async fn the_accounts_emoticons_and_stickers_are_listed_and_a_sticker_is_sent() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt().with_env_filter("nobilis::backend::steam=info,nobilis::backend::steam::emoticons=debug,nobilis::backend::steam::connect=debug").with_test_writer().try_init();
     let state = simulated_daemon("steam-probe-stickers");
     let (sender, receiver) = (account("SENDER"), account("RECEIVER"));
@@ -863,7 +863,7 @@ async fn the_accounts_emoticons_and_stickers_are_listed_and_a_sticker_is_sent() 
 #[tokio::test]
 #[ignore = "needs two real Steam accounts that are friends; sends real files"]
 async fn pictures_and_videos_are_sent_and_heard() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             "nobilis::backend::steam::connect=debug,nobilis::backend::steam::web=debug",
@@ -982,7 +982,7 @@ async fn pictures_and_videos_are_sent_and_heard() {
 #[tokio::test]
 #[ignore = "needs a real Steam account; sends no message"]
 async fn steam_says_whether_an_account_may_upload() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("nobilis::backend::steam::web=debug")
         .with_test_writer()
@@ -1014,7 +1014,7 @@ async fn steam_says_whether_an_account_may_upload() {
 #[tokio::test]
 #[ignore = "needs a real Steam account and its friend; sends nothing"]
 async fn the_newest_messages_as_steam_writes_them() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("nobilis::backend::steam::history=debug")
         .with_test_writer()
@@ -1047,7 +1047,7 @@ async fn the_newest_messages_as_steam_writes_them() {
 #[tokio::test]
 #[ignore = "needs a real Steam account; sends nothing, and takes minutes"]
 async fn a_session_stays_connected() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("nobilis::backend::steam=info")
         .with_test_writer()
@@ -1085,7 +1085,7 @@ async fn a_session_stays_connected() {
 #[tokio::test]
 #[ignore = "needs a real Steam account and its friend; sends a few real messages"]
 async fn links_are_stored_by_steam_as_these() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("nobilis::backend::steam::chat=debug")
         .with_test_writer()
@@ -1131,7 +1131,7 @@ async fn links_are_stored_by_steam_as_these() {
 #[tokio::test]
 #[ignore = "needs a real Steam account; changes only its presence; takes a minute"]
 async fn our_presence_is_set_and_idle_detection_moves_it() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-presence");
     let sender = account("SENDER");
     let id = sender.account_id();
@@ -1208,7 +1208,7 @@ async fn our_presence_is_set_and_idle_detection_moves_it() {
 #[tokio::test]
 #[ignore = "needs a real Steam account and its friend; sends nothing"]
 async fn a_friends_name_history_is_read() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-aliases");
     let (sender, receiver) = (account("SENDER"), account("RECEIVER"));
     let id = sender.account_id();
@@ -1240,7 +1240,7 @@ async fn a_friends_name_history_is_read() {
 #[tokio::test]
 #[ignore = "needs a real Steam account and its friend; changes only that account's friend groups"]
 async fn friend_groups_are_read_and_changed() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("nobilis::backend::steam=info")
         .with_test_writer()
@@ -1365,7 +1365,7 @@ async fn friend_groups_are_read_and_changed() {
 #[tokio::test]
 #[ignore = "needs a real Steam account; changes nothing"]
 async fn the_websites_account_answers_look_like_this() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-web-shape");
     let sender = account("SENDER");
     let id = sender.account_id();
@@ -1498,7 +1498,7 @@ async fn the_websites_account_answers_look_like_this() {
 #[tokio::test]
 #[ignore = "needs a real Steam account; makes and revokes invite links on it"]
 async fn invite_links_are_listed_made_and_revoked() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-invites");
     let sender = account("SENDER");
     let id = sender.account_id();
@@ -1559,7 +1559,7 @@ async fn invite_links_are_listed_made_and_revoked() {
 #[tokio::test]
 #[ignore = "needs the network; signs nothing in"]
 async fn a_scan_to_sign_in_begins_and_waits_for_a_phone() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-qr");
     let key = crate::net::route::pending_key("steam");
     let servers = super::cm::discover(&key, 0)
@@ -1589,7 +1589,7 @@ async fn a_scan_to_sign_in_begins_and_waits_for_a_phone() {
 #[tokio::test]
 #[ignore = "needs a real Steam account; changes nothing"]
 async fn the_account_facts_and_sessions_are_read() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-facts");
     for role in ["SENDER"] {
         let config = account(role);
@@ -1644,7 +1644,7 @@ async fn the_account_facts_and_sessions_are_read() {
 #[ignore = "needs a real Steam account; makes and leaves a chat group on it"]
 async fn chat_groups_are_listed_and_one_is_made() {
     use super::proto::*;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-chatgroups");
     let sender = account("SENDER");
     let id = sender.account_id();
@@ -1744,7 +1744,7 @@ fn link_for_raw(state: &crate::state::AppState, id: &str) -> super::link::Link {
 async fn a_chat_group_is_made_used_and_left() {
     use super::chatgroups::{self as groups, Action};
     use super::proto::*;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-groups-e2e");
     let sender = account("SENDER");
     let id = sender.account_id();
@@ -2234,7 +2234,7 @@ async fn a_chat_group_is_made_used_and_left() {
 #[ignore = "needs a real Steam account and an offer in ~/.local/share/moho-dev/voice-offer.json"]
 async fn a_webrtc_offer_is_answered_by_steam() {
     use super::voicewire::*;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-voice");
     let sender = account("SENDER");
     let id = sender.account_id();
@@ -2275,7 +2275,7 @@ async fn a_webrtc_offer_is_answered_by_steam() {
 #[ignore = "needs a real Steam account that is not limited; makes and leaves a chat group on it"]
 async fn a_group_picture_is_changed() {
     use super::chatgroups::{self as groups, Action};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-avatar");
     let sender = account("SENDER");
     let id = sender.account_id();
@@ -2354,7 +2354,7 @@ async fn a_group_picture_is_changed() {
 async fn how_long_a_message_steam_takes() {
     use super::chatgroups::{self as groups, Action};
     use super::proto::*;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-length");
     let sender = account("SENDER");
     let id = sender.account_id();
@@ -2417,7 +2417,7 @@ async fn how_long_a_message_steam_takes() {
 #[ignore = "needs two real Steam accounts; makes, uses and leaves a chat group between them"]
 async fn two_accounts_share_a_group() {
     use super::chatgroups::{self as groups, Action};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     std::env::set_var("MOHO_STEAM_TRACE", "1");
     let state = simulated_daemon("steam-probe-two");
     let (member_cfg, owner_cfg) = (account("SENDER"), account("RECEIVER"));
@@ -3049,7 +3049,7 @@ async fn two_accounts_share_a_group() {
 #[ignore = "needs the throwaway account here and a person in the official client as the real one"]
 async fn a_group_watched_from_the_official_client() {
     use super::chatgroups::{self as groups, Action};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     std::env::set_var("MOHO_STEAM_TRACE", "1");
     let stop = format!(
         "{}/.local/share/moho-dev/stop",
@@ -3427,7 +3427,7 @@ async fn a_group_watched_from_the_official_client() {
 #[tokio::test]
 #[ignore = "needs a real Steam account; changes nothing"]
 async fn the_friend_groups_an_account_has_at_sign_in() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-groups-read");
     let sender = account("SENDER");
     let id = sender.account_id();
@@ -3452,7 +3452,7 @@ async fn the_friend_groups_an_account_has_at_sign_in() {
 #[tokio::test]
 #[ignore = "needs a real Steam account that is not limited and a group it is in; sends two real messages"]
 async fn a_picture_is_sent_into_a_group_plain_and_as_a_spoiler() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-group-picture");
     let sender = account("SENDER");
     let id = sender.account_id();
@@ -3497,7 +3497,7 @@ async fn a_picture_is_sent_into_a_group_plain_and_as_a_spoiler() {
 #[tokio::test]
 #[ignore = "needs a real Steam account that owns a sticker and a group it is in; sends one real message"]
 async fn a_sticker_is_sent_into_a_group() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-group-sticker");
     let sender = account("SENDER");
     let id = sender.account_id();

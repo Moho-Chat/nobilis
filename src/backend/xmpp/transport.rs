@@ -211,7 +211,7 @@ impl ServerCertVerifier for Trust {
 
 /// The TLS configuration for an account.
 pub fn tls_config(settings: &Settings, seen: &SeenSlot) -> Result<Arc<ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls::ring_provider_arc();
     let mut roots = base_roots();
     if !settings.ca_pem.trim().is_empty() {
         let mut added = 0;

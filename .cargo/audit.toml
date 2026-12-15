@@ -48,6 +48,34 @@ ignore = [
     # `libsignal` (`attest`). Tracked for future migration once upstream
     # dependencies drop it.
     "RUSTSEC-2026-0543",
+
+    # crypto-bigint 0.5.5 — constant-time operations may branch on secret data
+    # depending on compiler and CPU; only a local or co-resident observer of
+    # timing or microarchitectural state can use it. Pulled in by p256 0.13 /
+    # elliptic-curve 0.13 under `davey` (DAVE voice: openmls, hpke-rs-rust-crypto),
+    # whose RustCrypto line stays on crypto-bigint 0.5; the patched 0.7 line
+    # (0.7.12 is in the tree for the rest) is not reachable until those move to
+    # p256 0.14. Blocked upstream on hpke-rs / openmls_rust_crypto.
+    "RUSTSEC-2026-0387",
+
+    # libcrux-kem 0.0.9 — panics on a short encapsulation seed and on decoding a
+    # short hybrid key. Only in Cargo.lock: it is the optional `hpke-rs-libcrux`
+    # backend of hpke-rs, which no feature enabled here selects, so it is built
+    # into no target (`cargo tree --target all` shows neither). Remove these two
+    # when hpke-rs's lock entry goes with a later openmls.
+    "RUSTSEC-2026-0330",
+    "RUSTSEC-2026-0331",
+
+    # libsqlite3-sys 0.38.2 (bundled SQLite before 3.54.0) — a crafted database
+    # plus a sibling -wal file of a different page size can return stale memory.
+    # The attacker has to put both files where the victim opens them; nobilis
+    # opens only databases it created itself (its own history, matrix-sdk's
+    # stores, Tor's directory cache). The fix is libsqlite3-sys 0.39, which
+    # rusqlite 0.41 brings, and with it matrix-sdk-sqlite 0.20 and arti's
+    # tor-dirmgr: only one libsqlite3-sys can be linked, so all three move
+    # together. Blocked on the Matrix SDK 0.20 migration (also what ends
+    # vendor/ruma-identifiers-validation).
+    "RUSTSEC-2026-0459",
 ]
 
 # Notes on other crates tracked under #253 that have no active RustSec entry:
@@ -57,3 +85,13 @@ ignore = [
 # - `linked-hash-map 0.5.6` (via `lru-cache` -> `regex-cache` ->
 #   `phonenumber` -> `libsignal-service`): no unmaintained RustSec advisory
 #   (RUSTSEC-2020-0026 was fixed in 0.5.3).
+# - `ruma-identifiers-validation 0.12.1` (RUSTSEC-2026-0588, -0589): not listed
+#   above because cargo-audit skips a crate that has no registry source: it is
+#   `vendor/ruma-identifiers-validation`, patched to refuse the two inputs that
+#   panicked (see its PATCHED.md).
+# - `heapless 0.7.17` (RUSTSEC-2026-0574 .. -0582, "unsound" warnings, not
+#   failures): reached only through `postcard` for `phonenumber`, which uses
+#   `heapless::Vec<u8>` and `String` for serialisation. None of the nine
+#   advisories' APIs (`IndexMap`, `Deque`, `SortedLinkedList`, `Spsc`, the
+#   Treiber stack, `FindMutView`) is used, and `u8` has no `Drop`. Blocked
+#   upstream on postcard / phonenumber.
