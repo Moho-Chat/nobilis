@@ -925,7 +925,7 @@ mod live {
     #[tokio::test]
     #[ignore = "needs the network and a live Kick channel"]
     async fn a_signed_out_reader_hears_a_live_channel() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let _ = tracing_subscriber::fmt().with_env_filter("nobilis::backend::kick=info").with_test_writer().try_init();
         let channel = std::env::var("MOHO_KICK_CHANNEL").unwrap_or_else(|_| "xqc".to_string());
         let state = simulated_daemon("kick-live-probe");

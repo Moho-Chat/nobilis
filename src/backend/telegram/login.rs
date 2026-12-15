@@ -471,7 +471,7 @@ mod tests {
     async fn live_a_test_number_signs_in_and_out_on_telegrams_test_servers() {
         use grammers_session::types::DcOption;
         use grammers_session::Session;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let api_id: i32 = std::env::var("TELEGRAM_LIVE_API_ID").unwrap().parse().unwrap();
         let api_hash = std::env::var("TELEGRAM_LIVE_API_HASH").unwrap();
         let phone = normalize_phone(&std::env::var("TELEGRAM_LIVE_PHONE").unwrap()).unwrap();

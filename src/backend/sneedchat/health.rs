@@ -126,7 +126,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn health_probe() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let outage = ask(&Transport::Direct, "kiwifarms.st").await;
         println!("{outage:?}");
         let missing = ask(&Transport::Direct, "no-such-host.invalid").await;
@@ -140,7 +140,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn health_probe_tor() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let dir = std::env::temp_dir().join("nobilis-health-probe");
         let tor = crate::net::tor::TorManager::new(&dir);
         let client = tor.get_or_bootstrap(|_| {}).await.expect("bootstrapping Tor");

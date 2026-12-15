@@ -318,7 +318,7 @@ mod tests {
             return;
         };
         let homeserver = std::env::var("MATRIX_HOMESERVER").unwrap_or_else(|_| "https://matrix.org".to_string());
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
 
         let a = login_device(&homeserver, &username, &password, "a").await;
         let base = homeserver.trim_end_matches('/');

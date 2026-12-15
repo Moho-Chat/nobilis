@@ -676,7 +676,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_a_real_channels_prediction_is_read_from_the_graphql_and_the_socket() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let channel = std::env::var("TWITCH_LIVE_CHANNEL").expect("TWITCH_LIVE_CHANNEL=<login>");
         let state = testkit::simulated_daemon("twitch-realtime-live");
         let account = "twitch:~anonymous";

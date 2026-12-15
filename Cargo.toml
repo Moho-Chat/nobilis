@@ -1,6 +1,6 @@
 [package]
 name = "nobilis"
-version = "1.6.3"
+version = "1.6.4"
 edition = "2021"
 description = "Chat daemon: IRC, Discord, Sneedchat and Matrix behind one unified JSON model over a Unix socket"
 license = "GPL-3.0-or-later"
@@ -181,7 +181,7 @@ hickory-resolver = "0.26"
 idna = "1"
 thiserror = "2"
 x509-parser = { version = "0.17", default-features = false }
-rqrr = "0.10"
+rqrr = "0.11"
 protobuf = "3.7"
 
 # Two calls, both in main.rs: see keep_the_heap_honest() there for why a chat
@@ -212,6 +212,11 @@ saturating-time = { path = "vendor/saturating-time" }
 # is davey 0.1.5 moved to openmls 0.9 / openmls_rust_crypto 0.6 (hpke-rs 0.7), with the one source change that needs: see
 # vendor/davey/PATCHED.md.
 davey = { path = "vendor/davey" }
+# ruma-identifiers-validation 0.12.1 (under ruma 0.17, which matrix-sdk 0.19 pins) panics on a Matrix content URI whose
+# server name is 250+ bytes and on a key ID whose colon is past byte 255 (RUSTSEC-2026-0588, -0589; fixed upstream only in
+# 0.13 / 0.14, which ruma 0.18 and matrix-sdk 0.20 bring). Both inputs come from a homeserver; see
+# vendor/ruma-identifiers-validation/PATCHED.md.
+ruma-identifiers-validation = { path = "vendor/ruma-identifiers-validation" }
 # libsignal builds against Signal's own curve25519-dalek (extra functions it calls); a patch is global, so every other
 # crate here that uses dalek (Tor, Matrix) gets the fork too - same version number, checked by the build.
 curve25519-dalek = { git = "https://github.com/signalapp/curve25519-dalek", tag = "signal-curve25519-4.1.3" }

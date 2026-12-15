@@ -20,7 +20,7 @@ pub(super) mod live_probe {
     #[tokio::test]
     #[ignore]
     async fn sneedchat_http_probe() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let dir = std::env::temp_dir().join("nobilis-tor-spike");
         let manager = TorManager::new(&dir);
         let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");
@@ -61,7 +61,7 @@ pub(super) mod live_probe {
             println!("SNEEDCHAT_COOKIES not set, skipping");
             return;
         };
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let dir = std::env::temp_dir().join("nobilis-tor-spike");
         let manager = TorManager::new(&dir);
         let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");
@@ -98,7 +98,7 @@ pub(super) mod live_probe {
             println!("SNEEDCHAT_PATH not set, skipping");
             return;
         };
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let dir = std::env::temp_dir().join("nobilis-tor-spike");
         let manager = TorManager::new(&dir);
         let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");

@@ -28,6 +28,7 @@ mod runtime;
 mod secure;
 mod state;
 mod store;
+mod tls;
 mod unfurl;
 mod upload;
 mod vault;
@@ -320,7 +321,7 @@ async fn run() -> Result<()> {
     // paths that don't agree on a default crypto backend (ring vs
     // aws-lc-rs) - left unresolved, rustls refuses to guess and panics on
     // the first TLS handshake of the process. Pin one explicitly, once.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_default();
 
     let opts = parse_args();
     // There is deliberately no migration from the directories this daemon used

@@ -369,7 +369,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs the network"]
     async fn steams_own_lists_are_fetched_and_hide_what_they_say() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let d = dictionary("steam:filter-probe").await;
         println!("FILTER lists: {} banned, {} profanity, {} clean", d.banned.len(), d.profanity.len(), d.clean.len());
         let on = TextFilter::compile(1, &[], &[], &d);

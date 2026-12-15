@@ -280,7 +280,11 @@ fn tls_config() -> Result<Arc<ClientConfig>> {
         return Ok(Arc::clone(c));
     }
     let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    let cfg = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let cfg = ClientConfig::builder_with_provider(crate::tls::ring_provider_arc())
+        .with_safe_default_protocol_versions()
+        .context("TLS versions")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let cfg = Arc::new(cfg);
     let _ = CFG.set(Arc::clone(&cfg));
     Ok(cfg)
@@ -363,7 +367,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn tor_bootstrap_and_connect_to_kiwifarms_onion() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
         let dir = std::env::temp_dir().join("nobilis-tor-spike");
         let manager = TorManager::new(&dir);
 

@@ -129,7 +129,7 @@ mod tests {
         };
         let homeserver = std::env::var("MATRIX_HOMESERVER").unwrap_or_else(|_| "https://matrix.org".to_string());
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_default();
 
         println!("logging in to {homeserver} as {username}...");
         let result = login(&homeserver, &username, &password, None).await.expect("login failed");
