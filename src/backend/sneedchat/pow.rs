@@ -11,6 +11,13 @@
 //! request can be met with a fresh challenge. Callers loop until a request
 //! is no longer answered with 203 rather than trusting the advertised step
 //! count.
+//!
+//! A solved challenge is not always clearance: the gate can ask for a
+//! bandwidth check instead - a test file of some tens of megabytes to
+//! download and hash, proof of a connection worth admitting. The site serves
+//! that check to a client without JavaScript as a pair of plain forms
+//! (download the file, verify its digest), which is what [`clear`] follows;
+//! a browser answers the same check with its own script.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -18,6 +25,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
+use super::form;
 use super::http::HttpClient;
 
 /// Status code the proxy uses to signal "solve a challenge first".
@@ -224,9 +232,15 @@ fn attr(html: &str, name: &str) -> Option<String> {
 /// gates. Returns the number of challenges solved; zero means the URL
 /// wasn't gated.
 pub async fn clear(http: &HttpClient, url: &str, max_steps: usize) -> Result<usize> {
+    let submit_url = submit_endpoint(url)?;
+    let redirect = redirect_field(url)?;
     let mut solved = 0;
     for _ in 0..max_steps {
         let resp = http.get(url).await?;
+        if std::env::var_os("MOHO_GATE_DEBUG").is_some() {
+            eprintln!("MOHO_GATE_DEBUG: GET {url} -> HTTP {} ({} bytes)", resp.status, resp.body.len());
+            std::fs::write("/tmp/opencode/gate-203-page.html", resp.body.as_bytes()).ok();
+        }
         if resp.status != GATE_STATUS {
             return Ok(solved);
         }
@@ -240,8 +254,14 @@ pub async fn clear(http: &HttpClient, url: &str, max_steps: usize) -> Result<usi
             .context("solver task panicked")?
             .with_context(|| format!("no nonce in the 32-bit space satisfies a difficulty-{} challenge; the server may have raised difficulty under attack", challenge.difficulty))?;
 
-        submit(http, url, &solution).await?;
+        let resp = submit(http, &submit_url, &resp.body, &redirect, &challenge, &solution).await?;
         solved += 1;
+
+        // The bandwidth check, when the gate asks for it: the solution alone
+        // clears nothing, and re-fetching would only meet a fresh challenge.
+        if form::form_section(&resp.body, "manual-download").is_some() {
+            bandwidth_stage(http, &submit_url, &resp.body).await?;
+        }
 
         if challenge.steps <= 1 {
             let resp = http.get(url).await?;
@@ -253,18 +273,147 @@ pub async fn clear(http: &HttpClient, url: &str, max_steps: usize) -> Result<usi
     bail!("gate still challenging us after {max_steps} solutions")
 }
 
-/// POST a solution. The clearance cookie arrives via `Set-Cookie` and is
-/// absorbed into the caller's cookie jar.
-async fn submit(http: &HttpClient, url: &str, sol: &Solution) -> Result<()> {
-    let base = url::Url::parse(url)?;
-    let submit_url = format!("{}://{}{SUBMIT_PATH}", base.scheme(), base.host_str().context("URL has no host")?);
+/// Where solutions go: the gate's own endpoint on the URL's origin.
+fn submit_endpoint(url: &str) -> Result<String> {
+    let parsed = url::Url::parse(url)?;
+    let host = parsed.host_str().context("URL has no host")?;
+    Ok(format!("{}://{}{SUBMIT_PATH}", parsed.scheme(), host))
+}
 
+/// The `redirect` field's value: the path (query and all) of the page being
+/// fetched, which is where the gate sends the client once cleared.
+fn redirect_field(url: &str) -> Result<String> {
+    let parsed = url::Url::parse(url)?;
+    Ok(match parsed.query() {
+        Some(q) => format!("{}?{}", parsed.path(), q),
+        None => parsed.path().to_string(),
+    })
+}
+
+/// The fields of a solution POST: the challenge page's own form, field for
+/// field, with the solved nonce filled in.
+///
+/// The shape is the page's, not a fixed list: the clearnet's gate form carries
+/// `manual_action` (which opens the bandwidth check), the onion's does not -
+/// it is the "run the command in a terminal, enter the number it prints" form -
+/// and an endpoint refuses a field its form does not carry. The nonce is the one
+/// field the page leaves to be filled in; the rest echoes back verbatim.
+fn submit_fields(page: &str, redirect: &str, challenge: &Challenge, sol: &Solution) -> Vec<(String, String)> {
+    let mut fields = form::form_section(page, SUBMIT_PATH).map(form::inputs).unwrap_or_default();
+    if fields.is_empty() {
+        // No form to mirror - the shape this client has always sent.
+        form::set(&mut fields, "manual_action", "solve");
+        form::set(&mut fields, "salt", sol.salt.clone());
+        form::set(&mut fields, "difficulty", challenge.difficulty.to_string());
+        form::set(&mut fields, "redirect", redirect);
+    }
+    form::set(&mut fields, "nonce", sol.nonce.to_string());
+    fields
+}
+
+/// POST a solution, field for field as the challenge page's own form does
+/// ([`submit_fields`]). The clearance cookie arrives via `Set-Cookie` and is
+/// absorbed into the caller's cookie jar. The answer is either the page the
+/// gate follows the solution with - possibly the bandwidth check's - or, once
+/// redirects are followed, the page being fetched.
+async fn submit(http: &HttpClient, submit_url: &str, page: &str, redirect: &str, challenge: &Challenge, sol: &Solution) -> Result<super::http::Response> {
     tracing::debug!(nonce = sol.nonce, hash = %hex::encode(sol.hash), "submitting gate solution");
-    let resp = http.post_form(&submit_url, &[("salt", sol.salt.as_str()), ("nonce", &sol.nonce.to_string())]).await?;
+    let fields = submit_fields(page, redirect, challenge, sol);
+    let resp = http.post_form(submit_url, &as_refs(&fields)).await?;
+    if std::env::var_os("MOHO_GATE_DEBUG").is_some() {
+        let names: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+        eprintln!("MOHO_GATE_DEBUG: POST {submit_url} fields=[{}] -> HTTP {}", names.join(","), resp.status);
+        std::fs::write("/tmp/opencode/gate-submit-response.html", resp.body.as_bytes()).ok();
+    }
     if !(200..300).contains(&resp.status) {
-        bail!("gate solution rejected with HTTP {}", resp.status);
+        bail!("gate solution rejected with HTTP {}: {}", resp.status, problem_text(&resp.body));
+    }
+    Ok(resp)
+}
+
+/// The gate's bandwidth check, run through the page's own forms: download
+/// the test file, hash it, and report the hash back under the filename the
+/// page names. The file's SHA-256 is the proof - of the connection's worth,
+/// and of a client that can hold tens of megabytes long enough to checksum
+/// them.
+async fn bandwidth_stage(http: &HttpClient, submit_url: &str, page: &str) -> Result<()> {
+    let Some(section) = form::form_section(page, "manual-download") else {
+        bail!("the gate's page carries no download form");
+    };
+    // The download and verify forms carry the same bookkeeping (ticket, salt,
+    // nonce, redirect); reading one reads both.
+    let mut fields = form::inputs(section);
+
+    let (status, headers, file) = http.post_form_bytes(submit_url, &as_refs(&fields)).await?;
+    if status != 200 {
+        bail!("the gate's test file came back with HTTP {}: {}", status, problem_text(&String::from_utf8_lossy(&file)));
+    }
+    let digest = hex::encode(Sha256::digest(&file));
+    tracing::info!(bytes = file.len(), %digest, "downloaded the gate's test file");
+
+    // The filename the verify form expects is read off the page's own input,
+    // which sits outside the `<form>` tag - a scan of the form's inputs
+    // would miss it. The download's `Content-Disposition` names the same
+    // file, and stands in if the page ever drops the input.
+    let filename = expected_filename(page)
+        .or_else(|| content_disposition_filename(&headers))
+        .context("the gate's page names no expected filename")?;
+
+    form::set(&mut fields, "manual_action", "verify");
+    form::set(&mut fields, "digest", digest);
+    form::set(&mut fields, "filename", filename);
+    let resp = http.post_form(submit_url, &as_refs(&fields)).await?;
+    if resp.status >= 400 {
+        bail!("the gate rejected the test file's digest: {}", problem_text(&resp.body));
     }
     Ok(())
+}
+
+/// The form fields as the borrowed `&[(&str, &str)]` the HTTP client takes.
+fn as_refs(fields: &[(String, String)]) -> Vec<(&str, &str)> {
+    fields.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+}
+
+/// The filename the gate's verify form expects, read off the page's own
+/// input: an `<input name="filename">` associated with the form by its
+/// `form=` attribute rather than sitting inside it.
+fn expected_filename(page: &str) -> Option<String> {
+    let mut rest = page;
+    while let Some(i) = rest.find("<input") {
+        let after = &rest[i..];
+        let end = after.find('>')?;
+        let tag = &after[..end];
+        rest = &after[end..];
+        if form::attr(tag, "name").as_deref() == Some("filename") {
+            return form::attr(tag, "value");
+        }
+    }
+    None
+}
+
+/// The filename a download's `Content-Disposition` names, quoted or not.
+fn content_disposition_filename(headers: &hyper::HeaderMap) -> Option<String> {
+    let disposition = headers.get(hyper::header::CONTENT_DISPOSITION)?.to_str().ok()?;
+    disposition.split(';').map(str::trim).find_map(|part| part.strip_prefix("filename=")).map(|name| name.trim_matches('"').to_string()).filter(|n| !n.is_empty())
+}
+
+/// What the site says went wrong, read off a page it refused with: the
+/// problem the manual flow puts in place of its forms, or the page's title.
+fn problem_text(page: &str) -> String {
+    let problem = page
+        .split_once("id=\"manual-problem\"")
+        .and_then(|(_, rest)| rest.split_once('>').map(|(_, after)| after))
+        .and_then(|after| after.split_once("</p>").map(|(text, _)| text))
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if let Some(text) = problem {
+        return text.to_string();
+    }
+    page.split_once("<title>")
+        .and_then(|(_, rest)| rest.split_once("</title>").map(|(t, _)| t.trim()))
+        .filter(|t| !t.is_empty())
+        .unwrap_or("the gate gave no explanation")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -331,5 +480,146 @@ mod tests {
         let sol = c.solve().expect("difficulty 8 should always be solvable quickly");
         assert!(check_zeros(8, &sol.hash));
         assert_eq!(sol.salt, "test-salt");
+    }
+
+    /// The page's shape, trimmed: the expected filename is an input of its
+    /// own, associated with the verify form by its `form=` attribute rather
+    /// than sitting inside it - the shape that fooled a first attempt.
+    const MANUAL_PAGE: &str = r#"<!DOCTYPE html>
+<html><body>
+<p id="manual-size">About 21 MB (20,971,520 bytes)</p>
+<input id="manual-expected-filename" type="text" name="filename" form="manual-verify" value="8b6356d7a0e44e1b96abb51706522279.tmp" readonly>
+<form id="manual-download" action="/.ttrs/challenge" method="POST">
+    <input type="hidden" name="manual_action" value="download">
+    <input type="hidden" name="manual_ticket" value="ticket-1">
+    <input type="hidden" name="salt" value="abc_1_16">
+    <input type="hidden" name="nonce" value="35856">
+    <input type="hidden" name="redirect" value="/login/">
+    <p><button type="submit">Download test file</button></p>
+</form>
+<form id="manual-verify" action="/.ttrs/challenge" method="POST">
+    <input type="hidden" name="manual_action" value="verify">
+    <input type="hidden" name="manual_ticket" value="ticket-1">
+    <input type="hidden" name="salt" value="abc_1_16">
+    <input type="hidden" name="nonce" value="35856">
+    <input type="hidden" name="redirect" value="/login/">
+    <input id="manual-digest" type="text" name="digest">
+</form>
+</body></html>"#;
+
+    #[test]
+    fn the_expected_filename_is_read_off_the_page() {
+        assert_eq!(expected_filename(MANUAL_PAGE).as_deref(), Some("8b6356d7a0e44e1b96abb51706522279.tmp"));
+    }
+
+    #[test]
+    fn the_download_form_reads_the_bookkeeping_verbatim() {
+        let section = form::form_section(MANUAL_PAGE, "manual-download").expect("the download form");
+        let fields = form::inputs(section);
+        assert_eq!(
+            fields,
+            vec![
+                ("manual_action".into(), "download".into()),
+                ("manual_ticket".into(), "ticket-1".into()),
+                ("salt".into(), "abc_1_16".into()),
+                ("nonce".into(), "35856".into()),
+                ("redirect".into(), "/login/".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_content_disposition_filename_is_read_quoted_or_not() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(hyper::header::CONTENT_DISPOSITION, hyper::header::HeaderValue::from_static("attachment; filename=\"deadbeef.tmp\""));
+        assert_eq!(content_disposition_filename(&headers).as_deref(), Some("deadbeef.tmp"));
+        headers.insert(hyper::header::CONTENT_DISPOSITION, hyper::header::HeaderValue::from_static("attachment; filename=deadbeef.tmp"));
+        assert_eq!(content_disposition_filename(&headers).as_deref(), Some("deadbeef.tmp"));
+    }
+
+    #[test]
+    fn a_refusal_says_what_went_wrong() {
+        let page = r#"<html><head><title>Download the test file</title></head><body><p id="manual-problem" role="alert">The filename does not match this check.</p></body></html>"#;
+        assert_eq!(problem_text(page), "The filename does not match this check.");
+        // With no problem paragraph, the title stands in.
+        let titled = "<html><head><title>The check could not finish</title></head></html>";
+        assert_eq!(problem_text(titled), "The check could not finish");
+        // With neither, the error says so rather than quoting nothing.
+        assert_eq!(problem_text("<html></html>"), "the gate gave no explanation");
+    }
+
+    #[test]
+    fn the_redirect_field_is_the_path_being_fetched() {
+        assert_eq!(redirect_field("https://kiwifarms.st/login/").unwrap(), "/login/");
+        assert_eq!(redirect_field("https://kiwifarms.st/login/lightbox?d=1").unwrap(), "/login/lightbox?d=1");
+        assert_eq!(redirect_field("http://kiwifarmsaaf4t2h7gc3dfc5ojhmqruw2nit3uejrpiagrxeuxiyxcyd.onion/login/").unwrap(), "/login/");
+    }
+
+    /// The onion's gate form: the nonce is a field the visitor fills in, and
+    /// there is no `manual_action` - that endpoint refuses a submission in a
+    /// shape its own page does not offer.
+    const ONION_FORM_PAGE: &str = r#"<html><body>
+<form class="ttrs-form" action="/.ttrs/challenge" method="POST">
+    <input type="hidden" name="salt" value="abc_1_16">
+    <input type="hidden" name="redirect" id="form-redirect" value="/">
+    <input type="hidden" name="difficulty" value="16">
+    <input inputmode="numeric" type="text" id="nonce" name="nonce" placeholder="e.g. 12345" required autocomplete="off">
+    <p><button type="submit">Complete the check</button></p>
+</form>
+</body></html>"#;
+
+    /// The clearnet's gate form: the same fields plus `manual_action`, which
+    /// is what opens the bandwidth check.
+    const CLEARNET_FORM_PAGE: &str = r#"<html><body>
+<form class="ttrs-form" action="/.ttrs/challenge" method="POST">
+    <input type="hidden" name="manual_action" value="solve">
+    <input type="hidden" name="salt" value="abc_1_16">
+    <input type="hidden" name="difficulty" value="16">
+    <input inputmode="numeric" type="text" id="nonce" name="nonce" placeholder="e.g. 12345" required autocomplete="off">
+    <input type="hidden" name="redirect" value="/">
+    <p><button type="submit">Complete the check</button></p>
+</form>
+</body></html>"#;
+
+    fn a_solved_challenge() -> (Challenge, Solution) {
+        (
+            Challenge { salt: "abc_1_16".to_string(), difficulty: 16, steps: 1 },
+            Solution { salt: "abc_1_16".to_string(), nonce: 35856, hash: [0u8; 32] },
+        )
+    }
+
+    #[test]
+    fn the_onion_form_shape_carries_no_manual_action() {
+        let (challenge, sol) = a_solved_challenge();
+        let fields = submit_fields(ONION_FORM_PAGE, "/", &challenge, &sol);
+        assert!(!fields.iter().any(|(name, _)| name == "manual_action"), "the onion's endpoint refuses a field its form does not carry");
+        assert!(fields.contains(&("nonce".to_string(), "35856".to_string())));
+        assert!(fields.contains(&("salt".to_string(), "abc_1_16".to_string())));
+        assert!(fields.contains(&("difficulty".to_string(), "16".to_string())));
+        assert!(fields.contains(&("redirect".to_string(), "/".to_string())));
+    }
+
+    #[test]
+    fn the_clearnet_form_shape_keeps_manual_action() {
+        let (challenge, sol) = a_solved_challenge();
+        let fields = submit_fields(CLEARNET_FORM_PAGE, "/", &challenge, &sol);
+        assert!(fields.contains(&("manual_action".to_string(), "solve".to_string())));
+        assert!(fields.contains(&("nonce".to_string(), "35856".to_string())));
+    }
+
+    #[test]
+    fn a_page_with_no_form_falls_back_to_the_usual_shape() {
+        let (challenge, sol) = a_solved_challenge();
+        let fields = submit_fields("<html><body>no form here</body></html>", "/", &challenge, &sol);
+        assert_eq!(
+            fields,
+            vec![
+                ("manual_action".to_string(), "solve".to_string()),
+                ("salt".to_string(), "abc_1_16".to_string()),
+                ("difficulty".to_string(), "16".to_string()),
+                ("redirect".to_string(), "/".to_string()),
+                ("nonce".to_string(), "35856".to_string()),
+            ]
+        );
     }
 }

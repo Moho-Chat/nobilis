@@ -182,6 +182,13 @@ impl HttpClient {
         self.send(Method::POST, url, Some(body)).await
     }
 
+    /// Send exactly one request, without following redirects. Useful when
+    /// the redirect itself is the thing being read (e.g. a login POST's
+    /// 303, which encodes success/failure/2FA in its `Location`).
+    pub async fn send_no_redirect(&self, method: Method, url: &str, body: Option<String>) -> Result<Response> {
+        self.send_once(method, url, body).await
+    }
+
     /// Send a request, following up to 5 redirects.
     pub async fn send(&self, method: Method, url: &str, body: Option<String>) -> Result<Response> {
         let mut url = url.to_string();
@@ -227,6 +234,16 @@ impl HttpClient {
         bail!("too many redirects for {url}")
     }
 
+    /// POST a form, answering with the response as raw bytes rather than
+    /// text. The gate's bandwidth stage answers a solved challenge with a
+    /// ~20 MB binary file whose SHA-256 is the proof; `Response.body`'s
+    /// lossy UTF-8 conversion would corrupt it. Not redirected: the file
+    /// (or the rejection) is the answer.
+    pub async fn post_form_bytes(&self, url: &str, fields: &[(&str, &str)]) -> Result<(u16, hyper::HeaderMap, Bytes)> {
+        let body = encode_form(fields);
+        self.send_once_raw_bytes(Method::POST, url, Some(Bytes::from(body)), Some("application/x-www-form-urlencoded"), &[], None).await
+    }
+
     /// One request with a body of a stated type and any extra headers - the
     /// chat's own API, which takes JSON and is asked for JSON. Not redirected:
     /// an API that answers with a redirect has said no.
@@ -269,6 +286,7 @@ impl HttpClient {
         let host = parsed.host_str().context("URL has no host")?.to_string();
         let tls = parsed.scheme() == "https";
         let port = parsed.port().unwrap_or(if tls { 443 } else { 80 });
+        let trace = std::env::var_os("MOHO_TRACE").is_some();
 
         if let Some(route) = &self.browser {
             // The same request, made by the web helper: our headers, our jar,
@@ -350,6 +368,10 @@ impl HttpClient {
 
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
+        if trace {
+            let location = headers.get(hyper::header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+            eprintln!("MOHO_TRACE: {} {url} -> {status} location={location}", method.as_str());
+        }
         let collected = resp.into_body().collect().await.context("reading response body")?;
         conn_task.abort();
 
