@@ -2,9 +2,8 @@
 //!
 //! Ported from sneedchat-rs's `auth/mod.rs` + `chat/session.rs`
 //! (<https://gitgud.io/jcmoon/sneedchat-rs>), combined here since nobilis
-//! doesn't need the reference's separate on-disk session-cache file - the
-//! account's own username/password is always available to log back in with,
-//! so there's nothing to fall back to a cached cookie file for.
+//! keeps the session's cookies in the account itself rather than in the
+//! reference's separate on-disk session-cache file.
 //!
 //! Two ways in are served here: the login form itself - username, password,
 //! TOTP code, captcha and all - and the cookies a browser sign-in leaves
@@ -67,13 +66,24 @@ pub enum TwoFactor {
 }
 
 impl TwoFactor {
-    fn code(&self, provider: &str) -> Result<String> {
+    /// From an account's stored secret, as pasted. A blank one is no secret
+    /// at all rather than an invalid one.
+    pub fn from_secret(secret: Option<&str>) -> Result<Self> {
+        match secret.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(secret) => Ok(TwoFactor::Totp(totp::decode_secret(secret).context("the TOTP secret is not valid base32")?)),
+            None => Ok(TwoFactor::None),
+        }
+    }
+
+    async fn code(&self, provider: &str) -> Result<String> {
         match self {
             TwoFactor::Totp(secret) if provider == "totp" => {
+                // A code about to roll over can expire in flight; wait for the
+                // next window - on the runtime's clock, not by parking a worker.
                 let left = totp::seconds_remaining();
                 if left <= 2 {
                     tracing::info!("TOTP code expires in {left}s; waiting for the next window");
-                    std::thread::sleep(Duration::from_secs(left + 1));
+                    tokio::time::sleep(Duration::from_secs(left + 1)).await;
                 }
                 totp::generate_now(secret)
             }
@@ -111,7 +121,6 @@ impl Session {
     pub fn via_browser(route: super::http::BrowserRoute, base: String) -> Self {
         Self { http: HttpClient::via_browser(route, CookieJar::new(), String::new()), base }
     }
-
 
     /// Whether the current session is authenticated, costing one request.
     pub async fn is_authenticated(&self) -> Result<bool> {
@@ -236,10 +245,7 @@ impl Session {
         tokio::time::sleep(FORM_DWELL).await;
 
         let resp = self.post(&format!("{}/login/login", self.base), &fields).await?;
-        if std::env::var_os("MOHO_LOGIN_DEBUG").is_some() {
-            let location = redirect_target(&resp);
-            eprintln!("MOHO_LOGIN_DEBUG: POST {}/login/login -> HTTP {} location={:?} body[:300]={:?}", self.base, resp.status, location, resp.body.chars().take(300).collect::<String>());
-        }
+        tracing::debug!(status = resp.status, location = ?redirect_target(&resp), "login POST {}/login/login", self.base);
         match outcome(&resp)? {
             Outcome::TwoFactor(location) => {
                 let url = absolute(&self.base, &location)?;
@@ -255,7 +261,7 @@ impl Session {
         let provider = two_step_provider(&page.body)?;
         tracing::info!("two-factor challenge, provider {provider}");
 
-        let code = two_factor.code(&provider).context("obtaining the two-factor code")?;
+        let code = two_factor.code(&provider).await.context("obtaining the two-factor code")?;
         let mut fields = two_step_fields(&page.body, &code)?;
         self.answer_captcha(&page.body, &mut fields).await?;
 
@@ -498,14 +504,14 @@ mod tests {
         assert_eq!(absolute("https://h.onion", "/login/two-step?remember=1").unwrap(), "https://h.onion/login/two-step?remember=1");
     }
 
-    #[test]
-    fn a_stored_totp_secret_still_errors_for_other_providers() {
+    #[tokio::test]
+    async fn a_stored_totp_secret_still_errors_for_other_providers() {
         // An email or backup-code challenge cannot be answered from a TOTP
         // seed - the code path must error rather than produce a wrong code.
         let secret = totp::decode_secret("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap();
         let tfa = TwoFactor::Totp(secret);
-        assert!(tfa.code("email").is_err());
-        let code = tfa.code("totp").unwrap();
+        assert!(tfa.code("email").await.is_err());
+        let code = tfa.code("totp").await.unwrap();
         assert_eq!(code.len(), 6);
     }
 }

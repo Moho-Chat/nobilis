@@ -237,10 +237,7 @@ pub async fn clear(http: &HttpClient, url: &str, max_steps: usize) -> Result<usi
     let mut solved = 0;
     for _ in 0..max_steps {
         let resp = http.get(url).await?;
-        if std::env::var_os("MOHO_GATE_DEBUG").is_some() {
-            eprintln!("MOHO_GATE_DEBUG: GET {url} -> HTTP {} ({} bytes)", resp.status, resp.body.len());
-            std::fs::write("/tmp/opencode/gate-203-page.html", resp.body.as_bytes()).ok();
-        }
+        tracing::debug!(status = resp.status, bytes = resp.body.len(), "gate GET {url}");
         if resp.status != GATE_STATUS {
             return Ok(solved);
         }
@@ -320,11 +317,7 @@ async fn submit(http: &HttpClient, submit_url: &str, page: &str, redirect: &str,
     tracing::debug!(nonce = sol.nonce, hash = %hex::encode(sol.hash), "submitting gate solution");
     let fields = submit_fields(page, redirect, challenge, sol);
     let resp = http.post_form(submit_url, &as_refs(&fields)).await?;
-    if std::env::var_os("MOHO_GATE_DEBUG").is_some() {
-        let names: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
-        eprintln!("MOHO_GATE_DEBUG: POST {submit_url} fields=[{}] -> HTTP {}", names.join(","), resp.status);
-        std::fs::write("/tmp/opencode/gate-submit-response.html", resp.body.as_bytes()).ok();
-    }
+    tracing::debug!(status = resp.status, fields = ?fields.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), "gate solution POST {submit_url}");
     if !(200..300).contains(&resp.status) {
         bail!("gate solution rejected with HTTP {}: {}", resp.status, problem_text(&resp.body));
     }

@@ -23,6 +23,10 @@ use hyper_util::rt::TokioIo;
 
 use crate::net::tor::Transport;
 
+/// How long the web helper may take over a transfer measured in megabytes -
+/// an upload, or the gate's bandwidth test file.
+const LONG_TRANSFER: Duration = Duration::from_secs(15 * 60);
+
 /// Cookie store shared between HTTP requests and the websocket upgrade.
 ///
 /// Deliberately simple: the site scopes everything to one host, so
@@ -241,7 +245,7 @@ impl HttpClient {
     /// (or the rejection) is the answer.
     pub async fn post_form_bytes(&self, url: &str, fields: &[(&str, &str)]) -> Result<(u16, hyper::HeaderMap, Bytes)> {
         let body = encode_form(fields);
-        self.send_once_raw_bytes(Method::POST, url, Some(Bytes::from(body)), Some("application/x-www-form-urlencoded"), &[], None).await
+        self.send_once_raw_bytes_for(Method::POST, url, Some(Bytes::from(body)), Some("application/x-www-form-urlencoded"), &[], None, Some(LONG_TRANSFER)).await
     }
 
     /// One request with a body of a stated type and any extra headers - the
@@ -282,11 +286,20 @@ impl HttpClient {
     /// Sneedchat's own site never needs, so it isn't part of the fixed
     /// header set below.
     async fn send_once_raw_bytes(&self, method: Method, url: &str, body: Option<Bytes>, content_type: Option<&str>, extra_headers: &[(&str, &str)], progress: Option<crate::net::webhelper::UploadFn>) -> Result<(u16, hyper::HeaderMap, Bytes)> {
+        // A file takes as long as it takes: minutes, not the helper's usual one.
+        let timeout = progress.is_some().then_some(LONG_TRANSFER);
+        self.send_once_raw_bytes_for(method, url, body, content_type, extra_headers, progress, timeout).await
+    }
+
+    /// [`Self::send_once_raw_bytes`] with the web helper's timeout stated:
+    /// `None` is its usual one, which a download of tens of megabytes over
+    /// Tor can outlast.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_once_raw_bytes_for(&self, method: Method, url: &str, body: Option<Bytes>, content_type: Option<&str>, extra_headers: &[(&str, &str)], progress: Option<crate::net::webhelper::UploadFn>, timeout: Option<Duration>) -> Result<(u16, hyper::HeaderMap, Bytes)> {
         let parsed = url::Url::parse(url).with_context(|| format!("parsing URL {url}"))?;
         let host = parsed.host_str().context("URL has no host")?.to_string();
         let tls = parsed.scheme() == "https";
         let port = parsed.port().unwrap_or(if tls { 443 } else { 80 });
-        let trace = std::env::var_os("MOHO_TRACE").is_some();
 
         if let Some(route) = &self.browser {
             // The same request, made by the web helper: our headers, our jar,
@@ -305,8 +318,6 @@ impl HttpClient {
             for (k, v) in extra_headers {
                 headers.push(((*k).into(), (*v).into()));
             }
-            // A file takes as long as it takes: minutes, not the helper's usual one.
-            let timeout = progress.is_some().then(|| Duration::from_secs(15 * 60));
             let resp = crate::net::webhelper::request(method.as_str(), url, &headers, body.as_deref(), route.proxy.as_deref(), timeout, progress).await?;
             self.jar.absorb_headers(&resp.headers);
             return Ok((resp.status, resp.headers, resp.body));
@@ -368,10 +379,7 @@ impl HttpClient {
 
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        if trace {
-            let location = headers.get(hyper::header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or("");
-            eprintln!("MOHO_TRACE: {} {url} -> {status} location={location}", method.as_str());
-        }
+        tracing::trace!(status, location = ?headers.get(hyper::header::LOCATION), "{} {url}", method.as_str());
         let collected = resp.into_body().collect().await.context("reading response body")?;
         conn_task.abort();
 

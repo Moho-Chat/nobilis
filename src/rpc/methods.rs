@@ -5380,15 +5380,17 @@ pub async fn dispatch(
         // sneedChatLoginStatus/sneedChatLoginResult events (see backend/
         // sneedchat/connect.rs's start_login).
         "addSneedChatAccount" => {
-            let (username, password) = match (p_str_opt(params, "username"), p_str_opt(params, "password")) {
-                (Some(u), Some(p)) => (u.to_string(), p.to_string()),
+            // The username is trimmed because the account's id is made from
+            // it; the password is not, because spaces in one are its own.
+            let (username, password) = match (p_str_opt(params, "username").map(str::trim), p_str_opt(params, "password")) {
+                (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => (u.to_string(), p.to_string()),
                 _ => return (None, Some("addSneedChatAccount requires \"username\" and \"password\"".to_string())),
             };
             let username_for_cookies = username.clone();
             let config = crate::accounts::SneedChatAccountConfig {
                 username,
                 password,
-                totp_secret: p_str_opt(params, "totpSecret").map(String::from),
+                totp_secret: p_str_opt(params, "totpSecret").map(str::trim).filter(|s| !s.is_empty()).map(String::from),
                 host: p_str_opt(params, "host").map(String::from).unwrap_or_else(|| backend::sneedchat::DEFAULT_ONION.to_string()),
                 tor_mode: p_str_opt(params, "torMode").map(String::from).unwrap_or_else(|| "embedded".to_string()),
                 // The open internet unless asked otherwise.
@@ -5411,8 +5413,10 @@ pub async fn dispatch(
                     .unwrap_or_default(),
             };
             let login_id = format!("sneedchat-login-{}", crate::model::next_message_id());
-            backend::sneedchat::start_login(state.clone(), login_id.clone(), config);
-            (Some(serde_json::json!({ "loginId": login_id })), None)
+            match backend::sneedchat::start_login(state.clone(), login_id.clone(), config) {
+                Ok(()) => (Some(serde_json::json!({ "loginId": login_id })), None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            }
         }
 
         // A session obtained by signing in somewhere with a screen.

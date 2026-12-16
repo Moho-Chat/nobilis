@@ -65,18 +65,22 @@ pub enum Work {
 impl Work {
     /// Reads the algorithm out of a `/start` or `/verify` answer.
     ///
-    /// Absent means SHA-256, which is the widget's own default and the shape
-    /// the gate already speaks.
-    fn read(answer: &Value, previous: &Work) -> Work {
-        match answer["algorithm"].as_str() {
+    /// Absent means whatever the previous answer asked for - SHA-256 at the
+    /// start, which is the widget's own default and the shape the gate
+    /// already speaks. An algorithm this does not know is an error: hashing
+    /// with the wrong one only grinds out nonces the service will refuse.
+    fn read(answer: &Value, previous: &Work) -> Result<Work> {
+        let cost = |field: &str, default: u32| answer[field].as_u64().map_or(Ok(default), |v| u32::try_from(v).context("the captcha asked for an argon2 cost out of range"));
+        Ok(match answer["algorithm"].as_str() {
             None => previous.clone(),
             Some("sha256") => Work::Sha256,
-            Some(_) => Work::Argon2id {
-                m_cost: answer["argon2_m_cost"].as_u64().unwrap_or(256) as u32,
-                t_cost: answer["argon2_t_cost"].as_u64().unwrap_or(1) as u32,
-                p_cost: answer["argon2_p_cost"].as_u64().unwrap_or(1) as u32,
+            Some("argon2id") => Work::Argon2id {
+                m_cost: cost("argon2_m_cost", 256)?,
+                t_cost: cost("argon2_t_cost", 1)?,
+                p_cost: cost("argon2_p_cost", 1)?,
             },
-        }
+            Some(other) => bail!("the captcha asked for a {other} proof of work, which this client does not know"),
+        })
     }
 
     /// The hash of one candidate, of which only the first four bytes matter.
@@ -239,7 +243,7 @@ pub async fn solve(http: &HttpClient, base: &str, widget: &Widget) -> Result<Str
     }
 
     let rounds = answer["total_rounds"].as_u64().unwrap_or(1);
-    let mut work = Work::read(&answer, &Work::Sha256);
+    let mut work = Work::read(&answer, &Work::Sha256)?;
     let mut session = string(&answer, "session_token");
     let mut salt = string(&answer, "salt");
     let mut difficulty = answer["difficulty"].as_u64().unwrap_or(0) as u32;
@@ -249,7 +253,15 @@ pub async fn solve(http: &HttpClient, base: &str, widget: &Widget) -> Result<Str
     // rather than a promise - the loop ends on the answer that carries a
     // token, and this only stops it running forever if one never comes.
     for _ in 0..rounds + 1 {
-        let nonce = find_nonce(&salt, difficulty, &work, deadline)?;
+        // CPU-bound, and argon2 at the live costs is a few hundred
+        // milliseconds a round at best - off the async workers, as the gate's
+        // own solver is.
+        let nonce = {
+            let (salt, work) = (salt.clone(), work.clone());
+            tokio::task::spawn_blocking(move || find_nonce(&salt, difficulty, &work, deadline))
+                .await
+                .context("captcha solver task panicked")??
+        };
         let resp = http
             .post_form(
                 &format!("{base}{API_BASE}/verify"),
@@ -277,7 +289,7 @@ pub async fn solve(http: &HttpClient, base: &str, widget: &Widget) -> Result<Str
                 session = string(&answer, "session_token");
                 salt = string(&answer, "salt");
                 difficulty = answer["difficulty"].as_u64().unwrap_or(difficulty as u64) as u32;
-                work = Work::read(&answer, &work);
+                work = Work::read(&answer, &work)?;
             }
             // The branches nothing headless can take. Said plainly: this is
             // not a wrong password and not a broken client, it is the site
@@ -352,11 +364,14 @@ mod tests {
     #[test]
     fn the_algorithm_comes_off_the_wire_and_defaults_to_what_came_before() {
         let start = serde_json::json!({ "algorithm": "argon2id", "argon2_m_cost": 512, "argon2_t_cost": 2, "argon2_p_cost": 1 });
-        assert_eq!(Work::read(&start, &Work::Sha256), Work::Argon2id { m_cost: 512, t_cost: 2, p_cost: 1 });
+        assert_eq!(Work::read(&start, &Work::Sha256).unwrap(), Work::Argon2id { m_cost: 512, t_cost: 2, p_cost: 1 });
         // A round that says nothing keeps whatever the last one asked for.
         let quiet = serde_json::json!({ "status": "next_round" });
-        assert_eq!(Work::read(&quiet, &Work::Argon2id { m_cost: 256, t_cost: 1, p_cost: 1 }), Work::Argon2id { m_cost: 256, t_cost: 1, p_cost: 1 });
-        assert_eq!(Work::read(&serde_json::json!({ "algorithm": "sha256" }), &Work::Sha256), Work::Sha256);
+        assert_eq!(Work::read(&quiet, &Work::Argon2id { m_cost: 256, t_cost: 1, p_cost: 1 }).unwrap(), Work::Argon2id { m_cost: 256, t_cost: 1, p_cost: 1 });
+        assert_eq!(Work::read(&serde_json::json!({ "algorithm": "sha256" }), &Work::Sha256).unwrap(), Work::Sha256);
+        // One it does not know is said, not guessed at.
+        assert!(Work::read(&serde_json::json!({ "algorithm": "scrypt" }), &Work::Sha256).is_err());
+        assert!(Work::read(&serde_json::json!({ "algorithm": "argon2id", "argon2_m_cost": 1u64 << 40 }), &Work::Sha256).is_err());
     }
 
     /// The widget as the login page carries it: the settings spread over

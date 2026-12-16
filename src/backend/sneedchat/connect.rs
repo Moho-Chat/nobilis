@@ -207,10 +207,7 @@ pub(super) async fn run(state: &AppState, config: &SneedChatAccountConfig, accou
     let route = browser_route(state, config, account_id).await?;
     let host = config.site_host();
     let session = Session::via_browser(route, format!("https://{host}"));
-    let two_factor = match &config.totp_secret {
-        Some(secret) => TwoFactor::Totp(totp::decode_secret(secret).context("stored TOTP secret is not valid base32")?),
-        None => TwoFactor::None,
-    };
+    let two_factor = TwoFactor::from_secret(config.totp_secret.as_deref())?;
     let creds = Credentials { username: config.username.clone(), password: config.password.clone() };
 
     state.runtime.report_progress(state, account_id, "signing in...");
@@ -249,8 +246,30 @@ pub(super) async fn run(state: &AppState, config: &SneedChatAccountConfig, accou
 /// from instant to over a minute and must not block the RPC response.
 /// Progress/result arrive via sneedChatLoginStatus/sneedChatLoginResult
 /// events tagged with `login_id`, mirroring backend::discord::start_qr_login.
-pub fn start_login(state: AppState, login_id: String, config: SneedChatAccountConfig) {
+///
+/// One sign-in per account at a time: a second request while the first is
+/// still grinding through the gate and the captcha would race it for the same
+/// stored account and the same session, so it is refused instead.
+pub fn start_login(state: AppState, login_id: String, config: SneedChatAccountConfig) -> Result<()> {
+    static SIGNING_IN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    struct Done(String);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            SIGNING_IN.lock().unwrap().retain(|id| *id != self.0);
+        }
+    }
+
+    let account_id = config.account_id();
+    {
+        let mut running = SIGNING_IN.lock().unwrap();
+        if running.contains(&account_id) {
+            bail!("{} is already signing in", config.username);
+        }
+        running.push(account_id.clone());
+    }
+    let done = Done(account_id);
     tokio::spawn(async move {
+        let _done = done;
         let result = std::panic::AssertUnwindSafe(try_login(&state, &login_id, &config)).catch_unwind().await;
         let error = match result {
             Ok(Ok(())) => return,
@@ -260,6 +279,7 @@ pub fn start_login(state: AppState, login_id: String, config: SneedChatAccountCo
         tracing::warn!("sneedchat login[{login_id}]: {error}");
         state.events.emit("sneedChatLoginResult", serde_json::json!({ "loginId": login_id, "success": false, "error": error }));
     });
+    Ok(())
 }
 
 pub(super) async fn try_login(state: &AppState, login_id: &str, config: &SneedChatAccountConfig) -> Result<()> {
@@ -286,10 +306,7 @@ pub(super) async fn try_login(state: &AppState, login_id: &str, config: &SneedCh
     emit_progress("starting...");
     let route = browser_route(state, config, &config.account_id()).await?;
     let session = Session::via_browser(route, format!("https://{}", config.site_host()));
-    let two_factor = match &config.totp_secret {
-        Some(secret) => TwoFactor::Totp(totp::decode_secret(secret).context("TOTP secret is not valid base32")?),
-        None => TwoFactor::None,
-    };
+    let two_factor = TwoFactor::from_secret(config.totp_secret.as_deref())?;
     let creds = Credentials { username: config.username.clone(), password: config.password.clone() };
 
     emit_progress("logging in...");
