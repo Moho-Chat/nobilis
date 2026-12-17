@@ -851,6 +851,21 @@ pub(super) struct FileTile {
     /// picture converted): its row carries a placeholder with no address, and
     /// is re-rendered when the file is ready.
     pub pending: bool,
+    /// The box the site reserves for a file it is still processing: the
+    /// `width` and `height` of the tile's placeholder `<svg>`, which is the
+    /// size the finished file takes in the site's own page.
+    pub size: Option<(u32, u32)>,
+}
+
+/// The size a pending tile's placeholder box declares, if it declares a sane one.
+fn pending_box(html: &str, after: usize) -> Option<(u32, u32)> {
+    // Only this tile's own box: stop where the tile closes.
+    let tile = &html[after..];
+    let tile = &tile[..tile.find("</span></span>").map(|e| e + 7).unwrap_or(tile.len())];
+    let at = tile.find("<svg")?;
+    let tag = &tile[at..at + tile[at..].find('>')?];
+    let dim = |name: &str| protocol::attr(tag, name)?.trim().parse::<u32>().ok().filter(|v| (1..=8192).contains(v));
+    Some((dim("width")?, dim("height")?))
 }
 
 /// Every hosted-file tile in a rendered row, in order - the finished ones
@@ -882,6 +897,7 @@ pub(super) fn file_tiles(html: &str) -> Vec<FileTile> {
             kind: protocol::attr(tag, "data-file-kind").unwrap_or_else(|| "file".into()),
             href: protocol::unescape_html(&href),
             pending: is_pending,
+            size: if is_pending { pending_box(html, start + end) } else { None },
         });
     }
     out
@@ -933,8 +949,10 @@ pub(super) fn file_tags_with_progress(body: &str, tiles: &[FileTile]) -> String 
 }
 
 /// What stands in a message for a file the chat is still processing: the box
-/// the finished one will fill, at the size the site gives it (a video is a
-/// 16:9 player, a picture its 160 px tile), saying so.
+/// the finished one will fill, saying so. The size is the one the site's own
+/// placeholder declares - what it reserves in its page, so the row does not
+/// move when the file arrives - and, where it declares none, the size it
+/// usually gives (a video is a 16:9 player, a picture its 160 px tile).
 pub(super) fn processing_placeholder(tile: &FileTile) -> crate::model::Attachment {
     let (kind, width, height) = match tile.kind.as_str() {
         "video" => ("video", 560, 315),
@@ -942,6 +960,7 @@ pub(super) fn processing_placeholder(tile: &FileTile) -> crate::model::Attachmen
         "image" => ("image", 160, 160),
         _ => ("file", 560, 52),
     };
+    let (width, height) = tile.size.unwrap_or((width, height));
     crate::model::Attachment {
         kind: kind.to_string(),
         filename: Some(tile.label.clone()),
@@ -950,6 +969,14 @@ pub(super) fn processing_placeholder(tile: &FileTile) -> crate::model::Attachmen
         processing: true,
         ..Default::default()
     }
+}
+
+/// The pixel size of a picture on disk, read from its header.
+async fn image_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    let size = imagesize::blob_size(&bytes).ok()?;
+    let (w, h) = (u32::try_from(size.width).ok()?, u32::try_from(size.height).ok()?);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// The file extension a label ends in, lower-cased, if it looks like one.
@@ -1025,10 +1052,15 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
             }
             let Some(path) = local else { continue };
             kept.insert(tile.uuid.clone());
+            // A picture's own size, so the row can hold its place before the
+            // picture is decoded, as it held the placeholder's.
+            let dims = if kind == "image" { image_size(&path).await } else { None };
             attachments.push(crate::model::Attachment {
                 kind: kind.to_string(),
                 filename: Some(tile.label.clone()),
                 path: Some(format!("file://{}", path.display())),
+                width: dims.map(|d| d.0),
+                height: dims.map(|d| d.1),
                 ..Default::default()
             });
         }
@@ -1671,6 +1703,20 @@ mod tests {
         let held = processing_placeholder(&tiles[0]);
         assert!(held.processing);
         assert_eq!((held.kind.as_str(), held.width, held.height), ("video", Some(560), Some(315)));
+    }
+
+    #[test]
+    fn a_processing_picture_holds_the_size_the_site_reserves_for_it() {
+        let row = r#"<div class="chat-body"><span class="bbcode-file bbcode-file-pending" title="big.png" data-attachment-uuid="01a1f9e0-9c3e-72c6-ac3c-ce844e50f937" data-file-kind="image"><svg class="bbcode-file-box" width="1280" height="720" viewBox="0 0 1280 720" aria-hidden="true"></svg><span class="bbcode-file-name">Processing: big.png</span></span> <span class="bbcode-file bbcode-file-pending" title="plain.png" data-attachment-uuid="01a1f9e0-9c3e-72c6-ac3c-ce844e50f938" data-file-kind="image"><span class="bbcode-file-name">Processing: plain.png</span></span></div>"#;
+        let tiles = file_tiles(row);
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles[0].size, Some((1280, 720)));
+        let held = processing_placeholder(&tiles[0]);
+        assert_eq!((held.width, held.height), (Some(1280), Some(720)));
+        // No box declared (or one belonging to the next tile): the usual size.
+        assert_eq!(tiles[1].size, None);
+        let held = processing_placeholder(&tiles[1]);
+        assert_eq!((held.width, held.height), (Some(160), Some(160)));
     }
 
     #[test]
