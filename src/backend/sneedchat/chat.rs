@@ -1332,9 +1332,10 @@ impl Ctx<'_> {
                     // was last seen (the app was closed, or the chat's one `rendered` frame
                     // was missed) and are ready now: fetch them, so it does not say
                     // "Processing" for good.
-                    let waiting = state.store.get_message(&buffer_id, &message).ok().flatten().is_some_and(|m| m.attachments.iter().any(|a| a.processing));
+                    // ... or whose files could not be fetched when it first came: they show as names.
+                    let waiting = state.store.get_message(&buffer_id, &message).ok().flatten().is_some_and(|m| m.attachments.is_empty() || m.attachments.iter().any(|a| a.processing));
                     if waiting {
-                        tracing::info!("sneedchat: {message} had files processing, now ready");
+                        tracing::info!("sneedchat: {message} has files to fetch");
                         spawn_file_resolve(state.clone(), self.http.clone(), self.host, buffer_id, message, rest_with_tags, tiles);
                     }
                 }

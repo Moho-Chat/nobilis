@@ -1029,7 +1029,22 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
             }
             if local.is_none() {
                 let url = format!("https://{host}{}", tile.href);
-                match tokio::time::timeout(std::time::Duration::from_secs(90), http.get_bytes(&url)).await {
+                // The uploads host now and then drops a request (as it does an avatar's):
+                // a file is asked for again a couple of times before it is given up on.
+                let mut fetched = tokio::time::timeout(std::time::Duration::from_secs(90), http.get_bytes(&url)).await;
+                for pause in [3u64, 10] {
+                    let worth_asking_again = match &fetched {
+                        Ok(Ok((status, _))) => *status == 429 || (500..600).contains(status),
+                        Ok(Err(_)) => true,
+                        Err(_) => false,
+                    };
+                    if !worth_asking_again {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+                    fetched = tokio::time::timeout(std::time::Duration::from_secs(90), http.get_bytes(&url)).await;
+                }
+                match fetched {
                     Ok(Ok((status, bytes))) if is_content(status) && !bytes.is_empty() => {
                         // What the bytes are, not what the label says: the chat's
                         // own file is checked the way any attachment is, for
