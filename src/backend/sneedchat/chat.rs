@@ -1327,6 +1327,16 @@ impl Ctx<'_> {
                         }
                         spawn_file_resolve(state.clone(), self.http.clone(), self.host, buffer_id, message, rest_with_tags, tiles);
                     }
+                } else if !tiles.is_empty() && tiles.iter().all(|t| !t.pending) {
+                    // A message held from before, whose files were still processing when it
+                    // was last seen (the app was closed, or the chat's one `rendered` frame
+                    // was missed) and are ready now: fetch them, so it does not say
+                    // "Processing" for good.
+                    let waiting = state.store.get_message(&buffer_id, &message).ok().flatten().is_some_and(|m| m.attachments.iter().any(|a| a.processing));
+                    if waiting {
+                        tracing::info!("sneedchat: {message} had files processing, now ready");
+                        spawn_file_resolve(state.clone(), self.http.clone(), self.host, buffer_id, message, rest_with_tags, tiles);
+                    }
                 }
             }
             "chat_message_revised" => {
@@ -1440,10 +1450,18 @@ fn side_room_name(members: &[Principal], me: &str, uuid: &str, title: Option<&st
 /// still processing: once none is, fetch them and attach them.
 fn pending_file_ready(state: &AppState, chat: &Arc<Chat>, http: &http::HttpClient, host: &str, buffer_id: &str, message: &str, html: &str) {
     let tiles = media::file_tiles(html);
-    if tiles.is_empty() || tiles.iter().any(|t| t.pending) {
+    if tiles.iter().any(|t| t.pending) {
+        return;
+    }
+    if tiles.is_empty() {
+        // The row no longer shows a file as processing, yet no tile can be read in it.
+        if chat.pending_files.lock().unwrap().contains_key(message) {
+            tracing::info!("sneedchat: {message} is no longer processing, but its row has no file tile: {}", html.chars().take(600).collect::<String>());
+        }
         return;
     }
     let Some(body) = chat.pending_files.lock().unwrap().remove(message) else { return };
+    tracing::info!("sneedchat: files of {message} are ready");
     spawn_file_resolve(state.clone(), http.clone(), host, buffer_id.to_string(), message.to_string(), body, tiles);
 }
 

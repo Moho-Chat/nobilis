@@ -869,35 +869,38 @@ fn pending_box(html: &str, after: usize) -> Option<(u32, u32)> {
 }
 
 /// Every hosted-file tile in a rendered row, in order - the finished ones
-/// (`<a class="bbcode-file" href=...>`) and the ones still processing
-/// (`<span class="bbcode-file bbcode-file-pending">`, which has no address).
+/// (an element with the `bbcode-file` class and an `href`) and the ones still
+/// processing (the same with `bbcode-file-pending`, which has no address).
+///
+/// A tile is found by its `data-attachment-uuid`, and read by its class list as
+/// a list: a finished row may carry more classes than the one it was first
+/// drawn with, and be any element, so neither is matched by the exact text of
+/// a tag.
 pub(super) fn file_tiles(html: &str) -> Vec<FileTile> {
-    const DONE: &str = "<a class=\"bbcode-file\"";
-    const PENDING: &str = "<span class=\"bbcode-file bbcode-file-pending\"";
+    const KEY: &str = "data-attachment-uuid=\"";
     let mut out = Vec::new();
     let mut from = 0;
-    loop {
-        let done = html[from..].find(DONE).map(|a| (from + a, false));
-        let pending = html[from..].find(PENDING).map(|a| (from + a, true));
-        let (start, is_pending) = match (done, pending) {
-            (Some(d), Some(p)) => if d.0 <= p.0 { d } else { p },
-            (Some(d), None) => d,
-            (None, Some(p)) => p,
-            (None, None) => break,
-        };
-        let Some(end) = html[start..].find('>') else { break };
-        let tag = &html[start..start + end];
-        from = start + end;
+    while let Some(at) = html[from..].find(KEY) {
+        let at = from + at;
+        from = at + KEY.len();
+        let Some(start) = html[..at].rfind('<') else { continue };
+        let Some(end) = html[at..].find('>').map(|e| at + e) else { break };
+        let tag = &html[start..end];
+        let classes = protocol::attr(tag, "class").unwrap_or_default();
+        if !classes.split_ascii_whitespace().any(|c| c == "bbcode-file") {
+            continue;
+        }
+        let pending = classes.split_ascii_whitespace().any(|c| c == "bbcode-file-pending");
         let Some(uuid) = protocol::attr(tag, "data-attachment-uuid") else { continue };
-        let href = if is_pending { Some(String::new()) } else { protocol::attr(tag, "href") };
+        let href = if pending { Some(String::new()) } else { protocol::attr(tag, "href") };
         let Some(href) = href else { continue };
         out.push(FileTile {
             uuid: uuid.to_ascii_lowercase(),
             label: protocol::attr(tag, "title").map(|t| protocol::unescape_html(&t)).unwrap_or_default(),
             kind: protocol::attr(tag, "data-file-kind").unwrap_or_else(|| "file".into()),
             href: protocol::unescape_html(&href),
-            pending: is_pending,
-            size: if is_pending { pending_box(html, start + end) } else { None },
+            pending,
+            size: if pending { pending_box(html, end) } else { None },
         });
     }
     out
@@ -1065,7 +1068,12 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
             });
         }
         if attachments.is_empty() {
-            return;
+            // Nothing could be fetched. If the message still holds a placeholder for
+            // these files, it goes: it would say "Processing" for good.
+            let held = state.store.get_message(&buffer_id, &msg_id).ok().flatten().is_some_and(|m| m.attachments.iter().any(|a| a.processing));
+            if !held {
+                return;
+            }
         }
         // The names of what is now attached leave the text; any that could not
         // be fetched stay in it.
@@ -1220,7 +1228,12 @@ pub(crate) fn hosted_links_later(state: &AppState, account_id: &str, buffer_id: 
             }
         }
         if attachments.is_empty() {
-            return;
+            // Nothing could be fetched. If the message still holds a placeholder for
+            // these files, it goes: it would say "Processing" for good.
+            let held = state.store.get_message(&buffer_id, &msg_id).ok().flatten().is_some_and(|m| m.attachments.iter().any(|a| a.processing));
+            if !held {
+                return;
+            }
         }
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         state.runtime.update_message_body_only(&state, &buffer_id, &msg_id, &text);
@@ -1688,6 +1701,22 @@ mod tests {
         assert_eq!(tiles[1].kind, "video");
         assert_eq!(tiles[1].uuid, "01a1f9c7-4210-73c2-8faf-3c03d900f209");
         assert!(file_tiles("<div>nothing</div>").is_empty());
+    }
+
+    #[test]
+    fn a_finished_tile_is_read_whatever_else_its_classes_and_element_say() {
+        let row = r#"<div class="chat-body"><div data-file-kind="video" class="bbcode-file bbcode-file-ready" data-attachment-uuid="01A286E3-525F-76C5-834B-C3E86CC41C9E" title="a &amp; b.mp4" href="/chat/files/x.sig/video"><img width="560" height="315" src="/chat/files/x/poster"></div> <span class="bbcode-file-name">not a tile</span></div>"#;
+        let tiles = file_tiles(row);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].uuid, "01a286e3-525f-76c5-834b-c3e86cc41c9e");
+        assert_eq!((tiles[0].kind.as_str(), tiles[0].label.as_str(), tiles[0].pending), ("video", "a & b.mp4", false));
+        assert_eq!(tiles[0].href, "/chat/files/x.sig/video");
+        // The same tile with extra classes while it is still processing.
+        let held = r#"<span class="bbcode-file bbcode-file-pending extra" data-attachment-uuid="01a286e3-525f-76c5-834b-c3e86cc41c9e" data-file-kind="video"><svg class="bbcode-file-box" width="560" height="315"></svg></span>"#;
+        let tiles = file_tiles(held);
+        assert_eq!(tiles.len(), 1);
+        assert!(tiles[0].pending);
+        assert_eq!(tiles[0].size, Some((560, 315)));
     }
 
     #[test]
