@@ -1049,7 +1049,7 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
                         }
                     }
                     Ok(Ok((status, _))) => tracing::info!("sneedchat: file {} answered HTTP {status}", tile.uuid),
-                    Ok(Err(e)) => tracing::info!("sneedchat: fetching file {}: {e}", tile.uuid),
+                    Ok(Err(e)) => tracing::info!("sneedchat: fetching file {}: {e:#}", tile.uuid),
                     Err(_) => tracing::info!("sneedchat: file {} fetch timed out", tile.uuid),
                 }
             }
