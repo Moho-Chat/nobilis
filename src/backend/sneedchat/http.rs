@@ -223,9 +223,19 @@ impl HttpClient {
     /// corrupt binary data via lossy UTF-8 conversion, so this bypasses it
     /// entirely. Follows redirects the same way `send()` does.
     pub async fn get_bytes(&self, url: &str) -> Result<(u16, Bytes)> {
+        self.get_bytes_within(url, None).await
+    }
+
+    /// As [`Self::get_bytes`], for a file that may be large - a video over Tor takes
+    /// minutes, not the web helper's usual minute.
+    pub async fn get_file_bytes(&self, url: &str) -> Result<(u16, Bytes)> {
+        self.get_bytes_within(url, Some(LONG_TRANSFER)).await
+    }
+
+    async fn get_bytes_within(&self, url: &str, timeout: Option<Duration>) -> Result<(u16, Bytes)> {
         let mut url = url.to_string();
         for _ in 0..5 {
-            let (status, headers, bytes) = self.send_once_raw(Method::GET, &url, None).await?;
+            let (status, headers, bytes) = self.send_once_raw_bytes_for(Method::GET, &url, None, None, &[], None, timeout).await?;
             let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
             if !status_code.is_redirection() {
                 return Ok((status, bytes));

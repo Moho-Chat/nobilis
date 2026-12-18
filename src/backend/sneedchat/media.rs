@@ -993,6 +993,10 @@ fn label_extension(label: &str) -> Option<String> {
 /// Like `spawn_attachment_resolve`, its own task: the message is shown at once
 /// with the files' names, and gets its attachments a moment later. A file that
 /// cannot be fetched stays as its name, which is the honest thing to show.
+/// How long one fetch of a hosted file may take: a video of tens of megabytes over Tor
+/// runs to minutes.
+const FILE_FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: &str, buffer_id: String, msg_id: String, body: String, tiles: Vec<FileTile>) {
     if tiles.is_empty() {
         return;
@@ -1031,18 +1035,19 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
                 let url = format!("https://{host}{}", tile.href);
                 // The uploads host now and then drops a request (as it does an avatar's):
                 // a file is asked for again a couple of times before it is given up on.
-                let mut fetched = tokio::time::timeout(std::time::Duration::from_secs(90), http.get_bytes(&url)).await;
+                let mut fetched = tokio::time::timeout(FILE_FETCH_LIMIT, http.get_file_bytes(&url)).await;
                 for pause in [3u64, 10] {
                     let worth_asking_again = match &fetched {
                         Ok(Ok((status, _))) => *status == 429 || (500..600).contains(status),
-                        Ok(Err(_)) => true,
+                        // A dropped request, but not one that ran out of time.
+                        Ok(Err(e)) => !format!("{e:#}").contains("timed out"),
                         Err(_) => false,
                     };
                     if !worth_asking_again {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
-                    fetched = tokio::time::timeout(std::time::Duration::from_secs(90), http.get_bytes(&url)).await;
+                    fetched = tokio::time::timeout(FILE_FETCH_LIMIT, http.get_file_bytes(&url)).await;
                 }
                 match fetched {
                     Ok(Ok((status, bytes))) if is_content(status) && !bytes.is_empty() => {
@@ -1214,7 +1219,7 @@ pub(crate) fn hosted_links_later(state: &AppState, account_id: &str, buffer_id: 
                 // A picture is at /view and a video at /video; whichever answers with media is what it is.
                 for view in ["view", "video"] {
                     let url = format!("https://{host}/chat/files/{}/{view}", link.token);
-                    let Ok(Ok((status, bytes))) = tokio::time::timeout(std::time::Duration::from_secs(90), http.get_bytes(&url)).await else {
+                    let Ok(Ok((status, bytes))) = tokio::time::timeout(FILE_FETCH_LIMIT, http.get_file_bytes(&url)).await else {
                         continue;
                     };
                     if !is_content(status) || !is_attachment_media(&bytes) {
