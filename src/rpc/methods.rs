@@ -589,6 +589,8 @@ pub async fn dispatch(
                 // sound goes through (#251) - bundled in a release, the
                 // system's own where one was installed when this was built.
                 "opus": opus2::version(),
+                // Where its log is kept (see logfile.rs), if a frontend has named a file.
+                "logFile": crate::logfile::path().map(|p| p.display().to_string()),
             })),
             None,
         ),
@@ -5571,6 +5573,21 @@ pub async fn dispatch(
                 (Some(ok_node()), None)
             }
         }
+
+        // Where to keep the log as well as printing it - the frontend's cache
+        // directory, named on every connect, so a daemon some earlier window
+        // started (whose pipes went with it) still leaves its lines somewhere.
+        "setLogFile" => match params.get("path").and_then(|p| p.as_str()).filter(|p| !p.is_empty()) {
+            None => (None, Some("path must be a non-empty string".to_string())),
+            Some(path) if !std::path::Path::new(path).is_absolute() => (None, Some("path must be absolute".to_string())),
+            Some(path) => match crate::logfile::set(std::path::Path::new(path)) {
+                Ok(()) => {
+                    tracing::info!("logging to {path}");
+                    (Some(ok_node()), None)
+                }
+                Err(e) => (None, Some(format!("cannot write the log to {path}: {e}"))),
+            },
+        },
 
         // The daemon-wide network settings: what routed means (moho's own Tor
         // or a SOCKS5 proxy of one's own), and whether everything is routed.
