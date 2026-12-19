@@ -23,7 +23,7 @@
 //! - `media` - avatars and attachments, fetched through Tor and cached
 //! - `hosting` - the chat's own file hosting, where attachments go by default
 //! - `postimg` - an upload host for pictures, when chosen instead
-//! - `auth`, `pow` - getting past the door and staying in
+//! - `auth`, `captcha`, `pow`, `totp` - getting past the door and staying in
 //! - `form`, `http`, `protocol`, `smilies` - the site's own shapes
 //! - `probes` - live checks against the real site, run by hand
 //!
@@ -48,6 +48,7 @@ pub use postimg::*;
 pub use rooms::*;
 pub use live::{leave_room, set_rooms};
 pub use send::*;
+pub mod captcha;
 pub mod form;
 pub mod health;
 pub mod http;
@@ -55,13 +56,14 @@ pub mod pow;
 pub mod protocol;
 pub mod smilies;
 pub mod stream;
+pub mod totp;
 
 use crate::accounts::{SneedChatAccountConfig, SneedChatRoom};
 use crate::net::tor::Transport;
 use crate::runtime::ConnState;
 use crate::state::AppState;
 use anyhow::{anyhow, bail, Context, Result};
-use auth::Session;
+use auth::{Credentials, Session, TwoFactor};
 use bytes::Bytes;
 use futures::FutureExt;
 use std::time::Duration;

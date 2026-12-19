@@ -8,7 +8,7 @@
 
 #[cfg(test)]
 pub(super) mod live_probe {
-    use crate::backend::sneedchat::auth::Session;
+    use crate::backend::sneedchat::auth::{Credentials, Session, TwoFactor};
     use crate::backend::sneedchat::http::{CookieJar, HttpClient};
     use crate::backend::sneedchat::pow;
     use crate::net::tor::{Transport, TorManager};
@@ -79,8 +79,49 @@ pub(super) mod live_probe {
 
         match session.is_authenticated().await {
             Ok(true) => println!("SESSION IS STILL GOOD - the site says we are logged in, user id {:?}", session.user_id()),
-            Ok(false) => println!("SESSION IS DEAD - the site does not know us; the account needs a browser sign-in"),
+            Ok(false) => println!("SESSION IS DEAD - the site does not know us, which is why a login is attempted"),
             Err(e) => println!("could not tell: {e:#}"),
+        }
+    }
+
+    /// What the login page's captcha demands, and whether it can be answered
+    /// without a browser.
+    ///
+    /// The login form carries a Tartarus (`.ttrs`) captcha whose widget is a
+    /// SHA-256 proof of work in several rounds - the same shape as the gate in
+    /// `pow.rs`, and answerable the same way, *unless* the server asks for a
+    /// Monocle browser assessment instead, which nothing headless can produce.
+    /// This asks it and prints the answer. Not run by default:
+    ///   cargo test --release -- --ignored --nocapture sneedchat_captcha_probe
+    #[tokio::test]
+    #[ignore]
+    async fn sneedchat_captcha_probe() {
+        crate::tls::install_ring_default();
+        let dir = std::env::temp_dir().join("nobilis-tor-spike");
+        let manager = TorManager::new(&dir);
+        let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");
+        let http = HttpClient::new(Transport::Tor(client), CookieJar::new(), crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
+        let base = format!("https://{}", crate::backend::sneedchat::DEFAULT_ONION);
+
+        // The login page first, both for the site key and for the clearance
+        // cookie the gate hands out - the captcha lives behind the same gate.
+        let login = format!("{base}/login/");
+        let mut page = http.get(&login).await.expect("GET /login/ failed");
+        if page.status == pow::GATE_STATUS {
+            pow::clear(&http, &login, 8).await.expect("failed to clear the gate");
+            page = http.get(&login).await.expect("GET after clearing gate failed");
+        }
+        let widget = crate::backend::sneedchat::captcha::widget(&page.body)
+            .expect("captcha finds no widget on the login page - the markup has changed");
+        println!("sitekey: {}", widget.site_key);
+        println!("hints: {:?}", widget.hints);
+
+        // The widget opens with a GET of `<apiBase>/start?...`; every
+        // later step is a POST to /verify with the nonce it found.
+        let url = format!("{base}/.ttrs/captcha/start?{}", widget.start_query());
+        match http.get(&url).await {
+            Ok(resp) => println!("GET /.ttrs/captcha/start -> HTTP {}\n{}", resp.status, resp.body.chars().take(1500).collect::<String>()),
+            Err(e) => println!("GET /.ttrs/captcha/start -> {e:#}"),
         }
     }
 
@@ -112,5 +153,113 @@ pub(super) mod live_probe {
         }
         println!("HTTP {} body {} bytes", resp.status, resp.body.len());
         println!("{}", resp.body);
+    }
+
+    /// What the login form actually asks for.
+    ///
+    /// The login is posted by echoing the form's own fields back with the
+    /// username and password filled in, so a field the site adds is a field
+    /// this client sends empty. When a login starts being refused for a
+    /// reason that is not the password, this is the thing to look at first -
+    /// it prints every input on the form and every captcha provider named
+    /// anywhere on the page. Not run by default:
+    ///   cargo test --release -- --ignored --nocapture sneedchat_login_form_probe
+    #[tokio::test]
+    #[ignore]
+    async fn sneedchat_login_form_probe() {
+        crate::tls::install_ring_default();
+        let dir = std::env::temp_dir().join("nobilis-tor-spike");
+        let manager = TorManager::new(&dir);
+        let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");
+
+        let http = HttpClient::new(Transport::Tor(client), CookieJar::new(), crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
+        let url = format!("https://{}/login/", crate::backend::sneedchat::DEFAULT_ONION);
+        let mut resp = http.get(&url).await.expect("GET /login/ failed");
+        if resp.status == pow::GATE_STATUS {
+            pow::clear(&http, &url, 8).await.expect("failed to clear the gate");
+            resp = http.get(&url).await.expect("GET after clearing gate failed");
+        }
+        println!("HTTP {} body {} bytes", resp.status, resp.body.len());
+
+        match crate::backend::sneedchat::form::form_section(&resp.body, "/login/login") {
+            Some(section) => {
+                println!("--- fields the form carries ---");
+                for (name, value) in crate::backend::sneedchat::form::inputs(section) {
+                    let shown = if value.len() > 24 { format!("{}… ({} chars)", &value[..24], value.len()) } else { value };
+                    println!("  {name} = {shown:?}");
+                }
+            }
+            None => panic!("no /login/login form section found - the layout has changed"),
+        }
+
+        println!("--- captcha markers anywhere on the page ---");
+        for marker in [
+            "recaptcha", "hcaptcha", "turnstile", "captcha_question", "captcha",
+            "data-sitekey", "cf-challenge", "friendly-challenge",
+        ] {
+            let hits = resp.body.to_lowercase().matches(marker).count();
+            if hits > 0 {
+                println!("  {marker}: {hits}");
+            }
+        }
+        for line in resp.body.lines() {
+            let lower = line.to_lowercase();
+            if lower.contains("captcha") || lower.contains("sitekey") || lower.contains("turnstile") {
+                println!("  > {}", line.trim().chars().take(300).collect::<String>());
+            }
+        }
+    }
+
+    /// Phase-3 live check: a real login. Reads credentials from the
+    /// environment rather than taking them as literals anywhere in this
+    /// repo or conversation - set them in your own shell before running:
+    ///
+    ///   SNEEDCHAT_USERNAME=... SNEEDCHAT_PASSWORD=... \
+    ///     cargo test --release -- --ignored --nocapture sneedchat_login_probe
+    ///
+    /// Add SNEEDCHAT_TOTP_SECRET=... too if the account has 2FA enabled.
+    /// Skips (rather than failing) if SNEEDCHAT_USERNAME/PASSWORD aren't set,
+    /// so this is safe to leave in the suite without real credentials
+    /// present in CI or anyone else's environment.
+    #[tokio::test]
+    #[ignore]
+    async fn sneedchat_login_probe() {
+        let Ok(username) = std::env::var("SNEEDCHAT_USERNAME") else {
+            println!("SNEEDCHAT_USERNAME not set, skipping");
+            return;
+        };
+        let Ok(password) = std::env::var("SNEEDCHAT_PASSWORD") else {
+            println!("SNEEDCHAT_PASSWORD not set, skipping");
+            return;
+        };
+        let two_factor = match std::env::var("SNEEDCHAT_TOTP_SECRET") {
+            Ok(secret) => TwoFactor::Totp(crate::backend::sneedchat::totp::decode_secret(&secret).expect("SNEEDCHAT_TOTP_SECRET is not valid base32")),
+            Err(_) => TwoFactor::None,
+        };
+
+        crate::tls::install_ring_default();
+        // Which way in: by default Tor to the onion, and with
+        // MOHO_PROBE_DIRECT=1 the open internet - the two routes an account
+        // can be set to. MOHO_PROBE_TOR_CLEARNET=1 is the diagnosis in
+        // between: Tor but the clearnet host, which isolates whether a gate
+        // refusal follows the route or the client's request shape.
+        let direct = std::env::var_os("MOHO_PROBE_DIRECT").is_some();
+        let tor_clearnet = std::env::var_os("MOHO_PROBE_TOR_CLEARNET").is_some();
+        let (transport, base) = if direct {
+            (Transport::Direct, "https://kiwifarms.st".to_string())
+        } else {
+            let dir = std::env::temp_dir().join("nobilis-tor-spike");
+            let manager = TorManager::new(&dir);
+            let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");
+            let base = if tor_clearnet { "https://kiwifarms.st".to_string() } else { format!("https://{}", crate::backend::sneedchat::DEFAULT_ONION) };
+            (Transport::Tor(client), base)
+        };
+        let session = Session::new(transport, base, crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
+        let creds = Credentials { username, password };
+
+        println!("logging in...");
+        session.ensure_authenticated(&creds, &two_factor).await.expect("login failed");
+        println!("authenticated. user id: {:?}", session.user_id());
+        assert!(session.is_authenticated().await.expect("post-login check failed"), "session reports not authenticated right after logging in");
     }
 }
