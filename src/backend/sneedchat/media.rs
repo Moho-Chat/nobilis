@@ -1003,10 +1003,42 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
     }
     let host = host.to_string();
     tokio::spawn(async move {
+        for (attempt, pause) in std::iter::once(None).chain(FILE_ASK_AGAIN.iter().copied().map(Some)).enumerate() {
+            if let Some(pause) = pause {
+                tokio::time::sleep(pause).await;
+                // Gone, or given its files by something else in the meantime (a replay of it).
+                match state.store.get_message(&buffer_id, &msg_id) {
+                    Ok(Some(m)) if m.attachments.iter().filter(|a| !a.processing).count() < tiles.len() => {}
+                    _ => return,
+                }
+                tracing::info!("sneedchat: asking again for the files of {msg_id} (attempt {})", attempt + 1);
+            }
+            if !resolve_files(&state, &http, &host, &buffer_id, &msg_id, &body, &tiles).await {
+                return;
+            }
+        }
+    });
+}
+
+/// When a file that could not be fetched is asked for again: a file the site has just
+/// finished converting is not always on the uploads host yet, and a fetch can be dropped
+/// on its way.
+const FILE_ASK_AGAIN: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(5 * 60),
+    std::time::Duration::from_secs(15 * 60),
+];
+
+/// One go at a message's files (see `spawn_file_resolve`): whether some file that
+/// could be fetched later was not.
+async fn resolve_files(state: &AppState, http: &http::HttpClient, host: &str, buffer_id: &str, msg_id: &str, body: &str, tiles: &[FileTile]) -> bool {
+    {
         let dir = attachment_cache_dir();
         let mut attachments = Vec::new();
         let mut kept = std::collections::HashSet::new();
-        for tile in &tiles {
+        // Fetched, but not what it said it was: asking again would bring the same.
+        let mut refused = std::collections::HashSet::new();
+        for tile in tiles {
             // Not there yet: its place is held, and its row is re-rendered when
             // it is, which runs this again.
             if tile.pending || tile.href.is_empty() {
@@ -1058,6 +1090,7 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
                         let ext = match kind {
                             "image" | "video" if !is_attachment_media(&bytes) => {
                                 tracing::info!("sneedchat: file {} was not the media it claimed", tile.uuid);
+                                refused.insert(tile.uuid.clone());
                                 continue;
                             }
                             "image" | "video" => sniff_image_ext(&bytes).map(str::to_string).or(ext).unwrap_or_else(|| "bin".into()),
@@ -1087,17 +1120,18 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
                 ..Default::default()
             });
         }
+        let missed = tiles.iter().any(|t| !t.pending && !t.href.is_empty() && !kept.contains(&t.uuid) && !refused.contains(&t.uuid));
         if attachments.is_empty() {
             // Nothing could be fetched. If the message still holds a placeholder for
             // these files, it goes: it would say "Processing" for good.
-            let held = state.store.get_message(&buffer_id, &msg_id).ok().flatten().is_some_and(|m| m.attachments.iter().any(|a| a.processing));
+            let held = state.store.get_message(buffer_id, msg_id).ok().flatten().is_some_and(|m| m.attachments.iter().any(|a| a.processing));
             if !held {
-                return;
+                return missed;
             }
         }
         // The names of what is now attached leave the text; any that could not
         // be fetched stay in it.
-        let text = replace_file_tags(&body, |id, label| {
+        let text = replace_file_tags(body, |id, label| {
             let id = id.to_ascii_lowercase();
             // Fetched, or still coming (its placeholder says so): no text.
             if kept.contains(&id) || tiles.iter().any(|t| t.pending && t.uuid == id) {
@@ -1107,13 +1141,14 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
             }
         });
         let text = text.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-        state.runtime.update_message_body_only(&state, &buffer_id, &msg_id, text.trim());
-        if let Err(e) = state.store.update_message_attachments(&buffer_id, &msg_id, &attachments) {
+        state.runtime.update_message_body_only(state, buffer_id, msg_id, text.trim());
+        if let Err(e) = state.store.update_message_attachments(buffer_id, msg_id, &attachments) {
             tracing::debug!("sneedchat: recording files for {msg_id}: {e}");
-            return;
+            return false;
         }
         state.events.emit("messageUpdated", serde_json::json!({ "bufferId": buffer_id, "id": msg_id, "edited": false, "attachments": attachments }));
-    });
+        missed
+    }
 }
 
 /// A link to a file the chat hosts, found in a message from somewhere else.
