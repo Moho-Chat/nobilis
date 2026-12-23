@@ -28,6 +28,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// Ends the account's session at Telegram, so removing it here does not leave a session in the account's list of
 /// devices, and takes the saved session away. Best effort: the saved one is gone either way.
 pub async fn sign_out(state: &AppState, config: &TelegramAccountConfig) {
+    super::secret_flow::forget(&config.account_id(), config.user_id).await;
     let path = session::path_for(config.user_id);
     if let Ok(session) = FileSession::open(path.clone()) {
         let session = Arc::new(session);
@@ -87,6 +88,7 @@ pub fn spawn(state: AppState, config: TelegramAccountConfig) {
         let account_id = account_id.clone();
         let state = state.clone();
         async move {
+            super::secret_flow::resume(&state, &account_id, config.user_id).await;
             run_with_retry(&state, &account_id).await;
             state.runtime.remove_task_handle(&account_id);
         }
@@ -168,6 +170,7 @@ async fn stay(state: &AppState, config: &TelegramAccountConfig, account_id: &str
             if let Err(e) = super::folders::sync(&state, &account_id, &handle).await {
                 tracing::warn!("telegram[{account_id}]: reading the folders: {e:#}");
             }
+            super::secret_flow::connected(&state, &account_id, &handle).await;
         }
     });
 

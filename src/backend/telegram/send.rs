@@ -349,9 +349,8 @@ pub async fn send_files(state: &AppState, buffer: &Buffer, caption: &str, files:
 
 /// Sends a recording as a voice message (an Ogg file of Opus, which is what the recorder writes).
 pub async fn send_voice(state: &AppState, buffer: &Buffer, path: &std::path::Path, duration_secs: f64) -> Result<(), String> {
-    // In a secret chat a recording goes as an encrypted file.
     if super::secret_flow::is_secret(buffer) {
-        return super::secret_flow::send_files(state, buffer, "", &[(path.to_string_lossy().to_string(), false)], None).await;
+        return super::secret_flow::send_voice(state, buffer, path, duration_secs).await;
     }
     let (handle, peer) = peer_for(state, buffer).await?;
     let none = |_: u64, _: u64| {};
