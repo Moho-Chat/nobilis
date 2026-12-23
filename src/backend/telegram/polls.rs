@@ -128,9 +128,32 @@ pub fn update(state: &AppState, update: &tl::types::UpdateMessagePoll) {
 
 /// Redraws a poll that may have closed: the card says so rather than vanishing.
 fn announce_any(state: &AppState, buffer_id: &str, msg_id: i32, poll: &tl::types::Poll, results: &tl::types::PollResults) {
-    let card = card(buffer_id, msg_id, poll, results);
+    let before = state.runtime.live_card(buffer_id, "poll").filter(|c| c["id"].as_str() == Some(&msg_id.to_string()));
+    let card = with_vote(card(buffer_id, msg_id, poll, results), results.min, before.as_ref());
     state.runtime.set_live_card(buffer_id, "poll", card.clone());
     state.events.emit("pollCard", json!({ "bufferId": buffer_id, "kind": "poll", "poll": card }));
+}
+
+/// A tally made once for everybody (`min`) does not say what the account chose: that is as it was.
+fn with_vote(mut card: Value, min: bool, before: Option<&Value>) -> Value {
+    if let Some(before) = before.filter(|_| min) {
+        card["hasVoted"] = before["hasVoted"].clone();
+        card["votedOptionId"] = before["votedOptionId"].clone();
+    }
+    card
+}
+
+/// The poll tallies in what Telegram answered.
+fn tallies(updates: &tl::enums::Updates) -> impl Iterator<Item = &tl::types::UpdateMessagePoll> {
+    let list: &[tl::enums::Update] = match updates {
+        tl::enums::Updates::Updates(u) => &u.updates,
+        tl::enums::Updates::Combined(u) => &u.updates,
+        _ => &[],
+    };
+    list.iter().filter_map(|u| match u {
+        tl::enums::Update::MessagePoll(p) => Some(p),
+        _ => None,
+    })
 }
 
 /// Votes for an answer in the poll the conversation's card shows.
@@ -139,8 +162,17 @@ pub async fn vote(state: &AppState, buffer: &Buffer, answer: &str) -> Result<(),
     let msg_id: i32 = card["id"].as_str().and_then(|i| i.parse().ok()).ok_or_else(|| "that poll cannot be voted in".to_string())?;
     let option = hex::decode(answer).map_err(|_| "that is not one of the poll's answers".to_string())?;
     let (handle, peer) = peer_for(state, buffer).await?;
-    handle.client.invoke(&tl::functions::messages::SendVote { peer: peer.into(), msg_id, options: vec![option] }).await.map_err(|e| explain(&e))?;
-    // Said at once; Telegram's own update with the new tally follows.
+    let answered = handle.client.invoke(&tl::functions::messages::SendVote { peer: peer.into(), msg_id, options: vec![option] }).await.map_err(|e| explain(&e))?;
+    // The answer carries the tally, which somebody who had not voted was not shown before.
+    let mut told = false;
+    for u in tallies(&answered) {
+        update(state, u);
+        told = true;
+    }
+    if told {
+        return Ok(());
+    }
+    // An answer without one: the vote is counted here until Telegram's own update comes.
     let mut live = card;
     live["hasVoted"] = json!(true);
     live["votedOptionId"] = json!(answer);
@@ -292,6 +324,15 @@ mod tests {
 
     fn voters(option: &[u8], n: i32, chosen: bool) -> tl::enums::PollAnswerVoters {
         tl::enums::PollAnswerVoters::Voters(tl::types::PollAnswerVoters { chosen, correct: false, option: option.to_vec(), voters: Some(n), recent_voters: None })
+    }
+
+    #[test]
+    fn a_tally_made_for_everybody_keeps_the_accounts_vote() {
+        let before = json!({ "id": "5", "hasVoted": true, "votedOptionId": "01" });
+        let fresh = json!({ "id": "5", "hasVoted": false, "votedOptionId": null });
+        assert_eq!(with_vote(fresh.clone(), true, Some(&before)), before);
+        assert_eq!(with_vote(fresh.clone(), false, Some(&before)), fresh);
+        assert_eq!(with_vote(fresh.clone(), true, None), fresh);
     }
 
     #[test]

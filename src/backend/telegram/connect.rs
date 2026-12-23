@@ -228,7 +228,12 @@ async fn handle_update(state: &AppState, account_id: &str, handle: &Handle, upda
                 let buffer = super::topics::buffer_of_message(state, account_id, &peer, &inner.raw);
                 let body = messages::body_of(&message);
                 let attachments = buffer.remote_id.as_deref().map(|remote| super::media::attachments_of(handle.own.user_id, remote, &message)).unwrap_or_default();
-                state.runtime.update_message(state, &buffer.id, &message.id().to_string(), &body, &[], &attachments);
+                let id = message.id().to_string();
+                let cards = buffer.remote_id.as_deref().map(|remote| super::media::embeds_of(handle.own.user_id, remote, &message)).unwrap_or_default();
+                // The card goes with the link: one that was edited out takes it along.
+                if messages::revise(state, &buffer.id, &id, &body, messages::html_of(inner), Some(&attachments), inner.edit_hide()) || !cards.is_empty() {
+                    messages::show_cards(state, &buffer.id, &id, &cards);
+                }
                 // A bot changes or removes its buttons by editing the message they are under.
                 super::keyboards::note(state, &buffer.id, &message.id().to_string(), &inner.raw, true);
             }

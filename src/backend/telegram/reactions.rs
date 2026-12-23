@@ -44,6 +44,34 @@ pub fn apply(state: &AppState, buffer_id: &str, msg_id: &str, reactions: &[React
     }
 }
 
+/// Whether the account chose a reaction is left out of some of what Telegram sends (a `min` list, made once for
+/// everybody): then it is as it was.
+fn keeping_own(mut list: Vec<Reaction>, reactions: &tl::enums::MessageReactions, stored: &[Reaction]) -> Vec<Reaction> {
+    let tl::enums::MessageReactions::Reactions(r) = reactions;
+    if r.min {
+        for one in &mut list {
+            one.me = stored.iter().any(|s| s.me && s.emoji == one.emoji);
+        }
+    }
+    list
+}
+
+/// A message's reactions as Telegram now gives them, recorded if they are different.
+pub fn read(state: &AppState, buffer_id: &str, msg_id: &str, reactions: &tl::enums::MessageReactions) {
+    let Ok(Some(stored)) = state.store.get_message(buffer_id, msg_id) else { return };
+    let list = keeping_own(from_tl(reactions), reactions, &stored.reactions);
+    if list != stored.reactions {
+        apply(state, buffer_id, msg_id, &list);
+    }
+}
+
+/// A message read again that has none.
+pub fn read_none(state: &AppState, buffer_id: &str, msg_id: &str) {
+    if state.store.get_message(buffer_id, msg_id).ok().flatten().is_some_and(|m| !m.reactions.is_empty()) {
+        apply(state, buffer_id, msg_id, &[]);
+    }
+}
+
 /// The reactions the account itself has put on a message, as Telegram's own type.
 fn chosen(reactions: &[Reaction]) -> Vec<tl::enums::Reaction> {
     reactions.iter().filter(|r| r.me && r.emoji != STAND_IN).map(|r| tl::enums::Reaction::Emoji(tl::types::ReactionEmoji { emoticon: r.emoji.clone() })).collect()
@@ -97,7 +125,7 @@ pub fn after_change(stored: &[Reaction], emoji: &str, add: bool) -> Vec<Reaction
 /// A reactions update from Telegram.
 pub fn update(state: &AppState, account_id: &str, remote: &str, msg_id: i32, reactions: &tl::enums::MessageReactions) {
     let Some(buffer) = super::topics::holding(state, account_id, remote, msg_id) else { return };
-    apply(state, &buffer.id, &msg_id.to_string(), &from_tl(reactions));
+    read(state, &buffer.id, &msg_id.to_string(), reactions);
 }
 
 #[cfg(test)]
@@ -118,6 +146,15 @@ mod tests {
         let reactions = tl::enums::MessageReactions::Reactions(tl::types::MessageReactions { min: false, can_see_list: false, reactions_as_tags: false, results, recent_reactions: None, top_reactors: None });
         let got = from_tl(&reactions);
         assert_eq!(got.iter().map(|r| (r.emoji.as_str(), r.count, r.me)).collect::<Vec<_>>(), vec![("👍", 5, true), ("🔥", 2, false), ("⭐", 7, false)], "two kinds drawn the same are one pill");
+    }
+
+    #[test]
+    fn a_list_made_for_everybody_does_not_take_the_accounts_own_away() {
+        let stored = vec![Reaction { emoji: "👍".into(), count: 5, me: true, animated: false }];
+        let list = |min| tl::enums::MessageReactions::Reactions(tl::types::MessageReactions { min, can_see_list: false, reactions_as_tags: false, results: vec![count(emoji("👍"), 6, None)], recent_reactions: None, top_reactors: None });
+        let kept = keeping_own(from_tl(&list(true)), &list(true), &stored);
+        assert_eq!((kept[0].count, kept[0].me), (6, true));
+        assert!(!keeping_own(from_tl(&list(false)), &list(false), &stored)[0].me, "a full list is taken at its word");
     }
 
     #[test]

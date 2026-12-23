@@ -168,8 +168,9 @@ pub async fn edit(state: &AppState, buffer: &Buffer, msg_id: &str, body: &str) -
     let input = input_for(body)?;
     let (handle, peer) = peer_for(state, buffer).await?;
     handle.client.edit_message(peer, id, input).await.map_err(|e| explain(&e))?;
-    let (text, _) = markup::parse(body);
-    state.runtime.update_message(state, &buffer.id, msg_id, &text, &[], &[]);
+    let (text, entities) = markup::parse(body);
+    let html = messages::entities_html(&text, &entities).filter(|h| !h.is_empty());
+    messages::revise(state, &buffer.id, msg_id, &text, html, None, false);
     Ok(())
 }
 

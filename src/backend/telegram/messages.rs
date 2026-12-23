@@ -31,6 +31,17 @@ struct Span {
     close: &'static str,
 }
 
+/// Whether an address in a message may be a link: what a browser or Telegram's own links open, never a script.
+fn linkable(url: &str) -> bool {
+    match url.split_once(':') {
+        Some((scheme, _)) if scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) => {
+            // "example.com:8080" is an address with a port, not a scheme.
+            scheme.contains('.') || matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "tg" | "ton" | "mailto" | "tel" | "localhost")
+        }
+        _ => true,
+    }
+}
+
 fn span_of(entity: &tl::enums::MessageEntity, text16: &[u16]) -> Option<Span> {
     use tl::enums::MessageEntity as E;
     let (offset, length, open, close): (i32, i32, String, &'static str) = match entity {
@@ -42,10 +53,11 @@ fn span_of(entity: &tl::enums::MessageEntity, text16: &[u16]) -> Option<Span> {
         E::Pre(e) => (e.offset, e.length, "<pre>".into(), "</pre>"),
         E::Blockquote(e) => (e.offset, e.length, "<blockquote>".into(), "</blockquote>"),
         E::Spoiler(e) => (e.offset, e.length, "<span class=\"spoiler\">".into(), "</span>"),
+        E::TextUrl(e) if !linkable(&e.url) => return None,
         E::TextUrl(e) => (e.offset, e.length, format!("<a href=\"{}\">", escape(&e.url)), "</a>"),
         E::Url(e) => {
             // The link is its own text.
-            let (from, to) = (e.offset.max(0) as usize, ((e.offset + e.length).max(0) as usize).min(text16.len()));
+            let (from, to) = (e.offset.max(0) as usize, (e.offset.saturating_add(e.length).max(0) as usize).min(text16.len()));
             let target = String::from_utf16_lossy(text16.get(from..to)?);
             let target = if target.contains("://") { target } else { format!("https://{target}") };
             (e.offset, e.length, format!("<a href=\"{}\">", escape(&target)), "</a>")
@@ -53,7 +65,7 @@ fn span_of(entity: &tl::enums::MessageEntity, text16: &[u16]) -> Option<Span> {
         _ => return None,
     };
     let from = offset.max(0) as usize;
-    let to = ((offset + length).max(0) as usize).min(text16.len());
+    let to = (offset.saturating_add(length).max(0) as usize).min(text16.len());
     (from < to).then_some(Span { from, to, open, close })
 }
 
@@ -79,14 +91,17 @@ pub fn entities_html(text: &str, entities: &[tl::enums::MessageEntity]) -> Optio
     };
     let mut units = text16.iter().copied().peekable();
     while position <= text16.len() {
-        // What ends here closes first, innermost first.
-        while let Some(last) = open.last() {
-            if last.to <= position {
-                flush(&mut run, &mut out);
-                out.push_str(last.close);
-                open.pop();
-            } else {
-                break;
+        // What ends here closes first, innermost first. Telegram lets two overlap without one holding the other: what
+        // was opened inside one that ends is closed with it, and opened again after.
+        if let Some(at) = open.iter().position(|s| s.to <= position) {
+            flush(&mut run, &mut out);
+            let inside = open.split_off(at);
+            for span in inside.iter().rev() {
+                out.push_str(span.close);
+            }
+            for span in inside.into_iter().filter(|s| s.to > position) {
+                out.push_str(&span.open);
+                open.push(span);
             }
         }
         while next < spans.len() && spans[next].from <= position {
@@ -243,6 +258,124 @@ pub fn body_of(message: &Message) -> String {
     parts.join("\n")
 }
 
+/// Puts a message's link cards in place of those it has.
+pub fn show_cards(state: &AppState, buffer_id: &str, id: &str, cards: &[crate::model::Embed]) {
+    let Ok(Some(stored)) = state.store.get_message(buffer_id, id) else { return };
+    if stored.embeds != cards && state.store.set_message_embeds(buffer_id, id, cards).unwrap_or(false) {
+        state.events.emit("messageUpdated", serde_json::json!({ "bufferId": buffer_id, "id": id, "body": stored.body, "edited": false, "embeds": cards, "attachments": stored.attachments }));
+    }
+}
+
+/// The page a message links to, when Telegram has not finished reading it: the message comes first, without a card.
+fn pending_page(message: &tl::enums::Message) -> Option<i64> {
+    let tl::enums::Message::Message(m) = message else { return None };
+    match m.media.as_ref()? {
+        tl::enums::MessageMedia::WebPage(w) => match &w.webpage {
+            tl::enums::WebPage::Pending(p) => Some(p.id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Which messages wait for a page, by account and Telegram's number for the page: the conversation and the message.
+type Waiting = std::collections::HashMap<(String, i64), Vec<(String, i32)>>;
+
+fn waiting() -> &'static std::sync::Mutex<Waiting> {
+    static WAITING: std::sync::OnceLock<std::sync::Mutex<Waiting>> = std::sync::OnceLock::new();
+    WAITING.get_or_init(Default::default)
+}
+
+/// Pages waited for at once; one Telegram never says more of should not be remembered for good.
+const PAGES: usize = 200;
+
+fn wait_for_page(account_id: &str, page: i64, remote: &str, id: i32) {
+    let mut waiting = waiting().lock().unwrap_or_else(|e| e.into_inner());
+    if waiting.len() >= PAGES {
+        waiting.clear();
+    }
+    let list = waiting.entry((account_id.to_string(), page)).or_default();
+    let one = (remote.to_string(), id);
+    if !list.contains(&one) {
+        list.push(one);
+    }
+}
+
+/// The messages that waited for a page Telegram now has (or has given up on: those go without a card).
+fn page_came(account_id: &str, page: &tl::enums::WebPage) -> Vec<(String, i32)> {
+    let (id, ready) = match page {
+        tl::enums::WebPage::Page(p) => (p.id, true),
+        tl::enums::WebPage::Empty(p) => (p.id, false),
+        _ => return Vec::new(),
+    };
+    let found = waiting().lock().unwrap_or_else(|e| e.into_inner()).remove(&(account_id.to_string(), id)).unwrap_or_default();
+    if ready { found } else { Vec::new() }
+}
+
+/// Telegram has read a page (`updateWebPage`): the messages that link to it are asked for again, with their card.
+pub fn page_ready(state: &AppState, account_id: &str, handle: &super::Handle, page: &tl::enums::WebPage) {
+    for (remote, id) in page_came(account_id, page) {
+        let Some(peer) = peers::peer_id_of(&remote) else { continue };
+        let (state, account_id, handle) = (state.clone(), account_id.to_string(), handle.clone());
+        tokio::spawn(async move {
+            use grammers_session::Session;
+            let Some(peer) = handle.session.peer_ref(peer).await.ok().flatten() else { return };
+            let Ok(found) = handle.client.get_messages_by_id(peer, &[id]).await else { return };
+            for message in found.into_iter().flatten() {
+                record_named(&state, &account_id, &handle.own, &message, Some(&handle.names));
+            }
+        });
+    }
+}
+
+/// The message's words with their formatting, when they have any.
+pub fn html_of(message: &Message) -> Option<String> {
+    message.fmt_entities().and_then(|e| entities_html(message.text(), e)).filter(|h| !h.is_empty())
+}
+
+/// How the first line of an answer that was also forwarded begins.
+const FORWARDED: &str = "↪ Forwarded from ";
+
+/// Puts a message as it now is in place of what was kept of it. Its formatting is replaced with its words, or the
+/// next reading of the conversation would show what it said before. `attachments` is what it now carries, or `None`
+/// where that did not change. `quiet` is a change Telegram asks not to be shown as an edit: a tally or a reaction
+/// moved, or a bot changed its buttons. Answers whether anything was different.
+pub fn revise(state: &AppState, buffer_id: &str, id: &str, body: &str, html: Option<String>, attachments: Option<&[crate::model::Attachment]>, quiet: bool) -> bool {
+    let Ok(Some(stored)) = state.store.get_message(buffer_id, id) else { return false };
+    // An answer that was forwarded says so in a first line of ours, which Telegram's words do not have.
+    let line = stored.body.split_once('\n').map(|(first, _)| first).filter(|l| l.starts_with(FORWARDED) && !body.starts_with(FORWARDED));
+    let (body, html) = match line {
+        Some(line) => (format!("{line}\n{body}"), None),
+        None => (body.to_string(), html),
+    };
+    let body = body.as_str();
+    let paths = |list: &[crate::model::Attachment]| list.iter().map(|a| a.path.clone()).collect::<Vec<_>>();
+    let attachments = attachments.filter(|a| paths(a) != paths(&stored.attachments));
+    let same_words = stored.body == body && stored.html == html;
+    if same_words && attachments.is_none() {
+        return false;
+    }
+    if let Err(e) = state.store.set_message_html(buffer_id, id, html.as_deref()) {
+        tracing::warn!("telegram: keeping an edit's formatting: {e:#}");
+    }
+    if quiet {
+        if let Some(now) = attachments {
+            let _ = state.store.update_message_attachments(buffer_id, id, now);
+        }
+        if stored.body != body {
+            let _ = state.store.update_message_body_silent(buffer_id, id, body);
+        }
+    } else {
+        state.runtime.update_message(state, buffer_id, id, body, &[], attachments.unwrap_or(&stored.attachments));
+    }
+    let mut change = serde_json::json!({ "bufferId": buffer_id, "id": id, "body": body, "html": html, "edited": !quiet });
+    if let Some(now) = attachments {
+        change["attachments"] = serde_json::json!(now);
+    }
+    state.events.emit("messageUpdated", change);
+    true
+}
+
 /// Records a message in its conversation, as it arrived live or as history. `false` when it was already there.
 pub fn record(state: &AppState, account_id: &str, own: &Own, message: &Message) -> bool {
     record_named(state, account_id, own, message, None)
@@ -292,7 +425,7 @@ pub fn record_in(state: &AppState, account_id: &str, own: &Own, message: &Messag
     let forward = message.forward_header().map(|h| forward_preview(state, account_id, &h));
     // One slot above a message: an answer wins, and says it was forwarded in its text.
     let (reply, forward_line) = match (answered, forward) {
-        (Some(answer), Some(forwarded)) => (Some(answer), Some(format!("↪ Forwarded from {}", forwarded.from))),
+        (Some(answer), Some(forwarded)) => (Some(answer), Some(format!("{FORWARDED}{}", forwarded.from))),
         (Some(answer), None) => (Some(answer), None),
         (None, forwarded) => (forwarded, None),
     };
@@ -302,7 +435,7 @@ pub fn record_in(state: &AppState, account_id: &str, own: &Own, message: &Messag
         Some(line) => format!("{line}\n{}", body_of(message)),
         None => body_of(message),
     };
-    let html = message.fmt_entities().and_then(|e| entities_html(message.text(), e)).filter(|h| !h.is_empty());
+    let html = html_of(message);
     // The first line of a forward is words of our own, so the html (made from the text alone) would lose it: a
     // forwarded message is shown as plain text.
     let html = if has_forward_line { None } else { html };
@@ -313,6 +446,7 @@ pub fn record_in(state: &AppState, account_id: &str, own: &Own, message: &Messag
         media::prefetch_preview(state, account_id, own.user_id, remote, message);
     }
     let again = attachments.clone();
+    let html_again = html.clone();
     let reply_target = ask_for_reply.map(|(reply_id, chat)| {
         // Where the answered message is: the other conversation if it is one, else this.
         let remote = chat.and_then(|c| state.runtime.get_buffer(&c)).and_then(|b| b.remote_id).or_else(|| buffer.remote_id.clone());
@@ -322,11 +456,10 @@ pub fn record_in(state: &AppState, account_id: &str, own: &Own, message: &Messag
     let cards_again = cards.clone();
     let recorded = state.runtime.record_message_at(state, account_id, &buffer.name, &buffer.kind, &from, &body, false, "chat", reply, Some(id.clone()), message.mentioned(), avatar, cards, attachments, sender_id, Some(ts), html, None);
     if !recorded && !cards_again.is_empty() {
-        if let Ok(Some(stored)) = state.store.get_message(&buffer.id, &id) {
-            if stored.embeds != cards_again && state.store.set_message_embeds(&buffer.id, &id, &cards_again).unwrap_or(false) {
-                state.events.emit("messageUpdated", serde_json::json!({ "bufferId": buffer.id, "id": id, "body": stored.body, "edited": false, "embeds": cards_again, "attachments": stored.attachments }));
-            }
-        }
+        show_cards(state, &buffer.id, &id, &cards_again);
+    }
+    if let (Some(page), Some(remote)) = (pending_page(&message.raw), buffer.remote_id.as_deref()) {
+        wait_for_page(account_id, page, remote, message.id());
     }
     // Read again, a message kept with a label for its picture in its text (earlier builds wrote "[Photo]") loses it.
     if !recorded {
@@ -336,6 +469,10 @@ pub fn record_in(state: &AppState, account_id: &str, own: &Own, message: &Messag
                 state.runtime.update_message_body_only(state, &buffer.id, &id, &body);
             }
         }
+    }
+    // Read again, a message edited while moho was not looking is shown as it is now.
+    if !recorded && matches!(&message.raw, tl::enums::Message::Message(m) if m.edit_date.is_some() && !m.edit_hide) {
+        revise(state, &buffer.id, &id, &body, html_again, None, false);
     }
     // Read again, a message already kept without its picture or file gets it: earlier builds kept the text alone.
     if !recorded && !again.is_empty() {
@@ -366,11 +503,11 @@ pub fn record_in(state: &AppState, account_id: &str, own: &Own, message: &Messag
                 state.events.emit("threadCount", serde_json::json!({ "bufferId": buffer.id, "id": id, "count": r.replies }));
             }
         }
-        if let Some(reactions) = &m.reactions {
-            let list = super::reactions::from_tl(reactions);
-            if !list.is_empty() {
-                super::reactions::apply(state, &buffer.id, &id, &list);
-            }
+        match &m.reactions {
+            Some(reactions) => super::reactions::read(state, &buffer.id, &id, reactions),
+            // Read again with none: they were taken off while moho was not looking.
+            None if !recorded => super::reactions::read_none(state, &buffer.id, &id),
+            None => {}
         }
     }
     recorded
@@ -467,6 +604,48 @@ mod tests {
     }
     fn italic(offset: i32, length: i32) -> tl::enums::MessageEntity {
         tl::enums::MessageEntity::Italic(t::MessageEntityItalic { offset, length })
+    }
+
+    #[test]
+    fn formatting_that_overlaps_is_closed_and_opened_again() {
+        // *abc* over 0..3 and _bcd_ over 1..4.
+        assert_eq!(entities_html("abcde", &[bold(0, 3), italic(1, 3)]).unwrap(), "<b>a<i>bc</i></b><i>d</i>e");
+        // Numbers out of all reason are cut to the text.
+        assert_eq!(entities_html("ab", &[bold(1, i32::MAX)]).unwrap(), "a<b>b</b>");
+    }
+
+    #[test]
+    fn a_message_whose_page_was_still_being_read_is_asked_for_when_it_is_there() {
+        let done = |id| tl::enums::WebPage::Empty(t::WebPageEmpty { id, url: None });
+        wait_for_page("telegram:pages", 7, "-1001", 5);
+        wait_for_page("telegram:pages", 7, "-1001", 5);
+        assert!(page_came("telegram:other", &done(7)).is_empty());
+        assert_eq!(waiting().lock().unwrap()[&("telegram:pages".to_string(), 7)], vec![("-1001".to_string(), 5)], "once, and not another account's");
+        assert!(page_came("telegram:pages", &done(7)).is_empty(), "there is no such page: no card to fetch");
+        assert!(!waiting().lock().unwrap().contains_key(&("telegram:pages".to_string(), 7)));
+    }
+
+    #[test]
+    fn a_link_that_would_run_something_is_only_words() {
+        let link = |url: &str| entities_html("here", &[t::MessageEntityTextUrl { offset: 0, length: 4, url: url.into() }.into()]);
+        assert_eq!(link("https://example.org/"), Some("<a href=\"https://example.org/\">here</a>".into()));
+        assert!(link("tg://resolve?domain=x").is_some() && link("example.org:8080/a").is_some());
+        assert_eq!(link("JavaScript:alert(1)"), None);
+        assert_eq!(link("file:///etc/passwd"), None);
+    }
+
+    #[test]
+    fn an_edit_replaces_the_formatting_and_keeps_the_picture() {
+        let state = crate::backend::kick::testkit::simulated_daemon("telegram-revise");
+        let buffer = state.runtime.ensure_buffer(&state, "telegram:1", "Ada", "dm");
+        let picture = crate::model::Attachment { kind: "image".into(), path: Some("a.jpg".into()), ..Default::default() };
+        state.runtime.record_message_at(&state, "telegram:1", "Ada", "dm", "Ada", "old words", false, "chat", None, Some("5".into()), false, None, Vec::new(), vec![picture], None, Some(100), Some("<b>old</b> words".into()), None);
+        let now = || state.store.get_message(&buffer.id, "5").unwrap().unwrap();
+        // A reaction moved: nothing about the message did.
+        assert!(!revise(&state, &buffer.id, "5", "old words", Some("<b>old</b> words".into()), None, true));
+        assert!(!now().edited);
+        assert!(revise(&state, &buffer.id, "5", "new words", None, None, false));
+        assert_eq!((now().body.as_str(), now().html, now().attachments.len(), now().edited), ("new words", None, 1, true));
     }
 
     fn header(forum_topic: bool, msg: i32, top: Option<i32>) -> tl::enums::MessageReplyHeader {

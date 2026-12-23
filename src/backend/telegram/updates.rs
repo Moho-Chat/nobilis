@@ -71,6 +71,8 @@ pub fn raw(state: &AppState, account_id: &str, handle: &Handle, update: &tl::enu
     // Voice chats': passed up to the window, which holds the call.
     super::voicechat::update(state, account_id, update);
     match update {
+        U::WebPage(u) => super::messages::page_ready(state, account_id, handle, &u.webpage),
+        U::ChannelWebPage(u) => super::messages::page_ready(state, account_id, handle, &u.webpage),
         U::UserTyping(u) if is_typing(&u.action) => {
             if let (Some(buffer), Some(name)) = (buffer_of(state, account_id, &u.user_id.to_string()), who(handle, u.user_id)) {
                 say_typing(state, account_id, &buffer, name);
