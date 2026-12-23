@@ -1,7 +1,7 @@
 //! Interactive verification (SAS - "compare emoji"), between two of *our own*
 //! logged-in sessions and, since `start_user_verification`, with somebody
-//! else's identity as well. What is still absent is QR-code verification:
-//! this compares emoji or it does nothing. Doesn't change the existing
+//! else's identity as well - or by showing a QR code for the other device to
+//! scan (`qr_code`). Doesn't change the existing
 //! decrypt/share trust model
 //! (`TrustRequirement::Untrusted`/`CollectStrategy::AllDevices` in
 //! crypto.rs stay as-is) - verification here is purely informational/
@@ -32,14 +32,19 @@ use std::sync::Arc;
 /// (see runtime.rs's matrix_verifications doc comment). `request`/`sas`
 /// are cheap Arc-backed clones (matrix-sdk-crypto's own design) - cloning
 /// out of Runtime's map and calling methods on the clone still mutates the
-/// one shared underlying flow, so most calls below don't need to write the
-/// entry back; storing a *new* `Sas` once `start_sas()` produces one is the
-/// one case that does.
+/// one shared underlying flow, so most calls below don't need to touch the
+/// entry; what this file adds itself is changed in place, one field at a time
+/// (see `modify_matrix_verification`).
+///
+/// A flow is emoji or a scan, never both: taking up a `sas` clears `qr`, and
+/// the answer to "do they match?" goes to the one that was asked about.
 #[derive(Clone)]
 pub struct ActiveVerification {
     pub account_id: String,
     pub flow_id: String,
     pub request: VerificationRequest,
+    /// The emoji comparison. Once its emoji have been shown this is the one
+    /// the answer is for, whatever the other end sends afterwards.
     pub sas: Option<Sas>,
     /// The scan, once the other side has read the code this one showed.
     ///
@@ -65,7 +70,27 @@ pub struct ActiveVerification {
     /// a prompt that cannot be answered.
     qr_state: Option<String>,
     emoji_emitted: bool,
-    done: bool,
+}
+
+impl ActiveVerification {
+    fn new(account_id: &str, request: VerificationRequest) -> Self {
+        Self {
+            account_id: account_id.to_string(),
+            flow_id: request.flow_id().as_str().to_string(),
+            request,
+            sas: None,
+            qr: None,
+            qr_svg: None,
+            qr_state: None,
+            emoji_emitted: false,
+        }
+    }
+
+    /// Whether somebody here is in the middle of this one, as against being
+    /// asked for it: ours from the start, theirs once it has been accepted.
+    fn under_way(&self) -> bool {
+        self.request.we_started() || !matches!(self.request.state(), VerificationRequestState::Requested { .. })
+    }
 }
 
 async fn account_session(state: &AppState, account_id: &str) -> Result<(MatrixAccountConfig, Arc<CryptoSession>)> {
@@ -212,11 +237,10 @@ pub async fn start_verification(
         .await
         .context("sending verification request")?;
 
-    let verification_id = flow_id.clone();
-    let v = ActiveVerification { account_id: account_id.to_string(), flow_id, request, sas: None, qr: None, qr_svg: None, qr_state: None, emoji_emitted: false, done: false };
+    let v = ActiveVerification::new(account_id, request);
     state.events.emit("matrixVerificationStatus", status_event(&v, "requested"));
-    state.runtime.insert_matrix_verification(&verification_id, v);
-    Ok(verification_id)
+    state.runtime.insert_matrix_verification(account_id, &flow_id, v);
+    Ok(flow_id)
 }
 
 /// Starts verifying another person.
@@ -267,19 +291,9 @@ pub async fn start_user_verification(state: &AppState, account_id: &str, user_id
 
     let request = identity.request_verification(&room, &event, None);
     let flow_id = request.flow_id().as_str().to_string();
-    let v = ActiveVerification {
-        account_id: account_id.to_string(),
-        flow_id: flow_id.clone(),
-        request,
-        sas: None,
-        qr: None,
-        qr_svg: None,
-        qr_state: None,
-        emoji_emitted: false,
-        done: false,
-    };
+    let v = ActiveVerification::new(account_id, request);
     state.events.emit("matrixVerificationStatus", status_event(&v, "requested"));
-    state.runtime.insert_matrix_verification(&flow_id, v);
+    state.runtime.insert_matrix_verification(account_id, &flow_id, v);
     state.runtime.note_matrix_verification_peer(account_id, user_id);
     Ok(flow_id)
 }
@@ -309,7 +323,7 @@ async fn confirm_scan(
             "matrixVerificationResult",
             serde_json::json!({ "accountId": account_id, "verificationId": verification_id, "success": false, "error": "the scan was not confirmed" }),
         );
-        state.runtime.remove_matrix_verification(verification_id);
+        state.runtime.remove_matrix_verification(account_id, verification_id);
         return Ok(());
     }
 
@@ -332,7 +346,7 @@ async fn confirm_scan(
                     "matrixVerificationResult",
                     serde_json::json!({ "accountId": account_id, "verificationId": verification_id, "success": true }),
                 );
-                state.runtime.remove_matrix_verification(verification_id);
+                state.runtime.remove_matrix_verification(account_id, verification_id);
                 return Ok(());
             }
             matrix_sdk_crypto::QrVerificationState::Started => {
@@ -359,7 +373,7 @@ async fn confirm_scan(
             "matrixVerificationResult",
             serde_json::json!({ "accountId": account_id, "verificationId": verification_id, "success": true }),
         );
-        state.runtime.remove_matrix_verification(verification_id);
+        state.runtime.remove_matrix_verification(account_id, verification_id);
     }
     Ok(())
 }
@@ -380,15 +394,16 @@ async fn confirm_scan(
 /// other side can already check, so it needs cross-signing set up. Without it
 /// there is nothing to encode, and emoji remain the way through.
 pub async fn qr_code(state: &AppState, account_id: &str, verification_id: &str) -> Result<Option<String>> {
-    let Some(mut v) = state.runtime.get_matrix_verification(verification_id) else {
+    let Some(v) = state.runtime.get_matrix_verification(account_id, verification_id) else {
         bail!("no such verification");
     };
-    if v.account_id != account_id {
-        bail!("that verification belongs to another account");
-    }
     // Drawn once. See the field's own comment: asking again is destructive.
     if let Some(svg) = &v.qr_svg {
         return Ok(Some(svg.clone()));
+    }
+    // Emoji were chosen: making a code now would take the flow away from them.
+    if v.sas.is_some() {
+        return Ok(None);
     }
     let Some(qr) = v.request.generate_qr_code().await.context("making the QR code")? else {
         // Why there is none, which is otherwise unanswerable from outside.
@@ -439,18 +454,17 @@ pub async fn qr_code(state: &AppState, account_id: &str, verification_id: &str) 
         .dark_color(qrcode::render::svg::Color("#000000"))
         .light_color(qrcode::render::svg::Color("#ffffff"))
         .build();
-    v.qr = Some(qr);
-    v.qr_svg = Some(svg.clone());
-    state.runtime.update_matrix_verification(verification_id, v);
+    let drawn = svg.clone();
+    state.runtime.modify_matrix_verification(account_id, verification_id, |v| {
+        v.qr = Some(qr);
+        v.qr_svg = Some(drawn);
+    });
     Ok(Some(svg))
 }
 
 pub async fn respond_to_request(state: &AppState, account_id: &str, verification_id: &str, accept: bool) -> Result<()> {
     let (config, session) = account_session(state, account_id).await?;
-    let v = state.runtime.get_matrix_verification(verification_id).context("no such verification")?;
-    if v.account_id != account_id {
-        bail!("verification does not belong to this account");
-    }
+    let v = state.runtime.get_matrix_verification(account_id, verification_id).context("no such verification")?;
 
     let outgoing = if accept { v.request.accept() } else { v.request.cancel() };
     if let Some(outgoing) = outgoing {
@@ -464,7 +478,7 @@ pub async fn respond_to_request(state: &AppState, account_id: &str, verification
             "matrixVerificationResult",
             serde_json::json!({ "accountId": account_id, "verificationId": verification_id, "success": false, "error": "declined" }),
         );
-        state.runtime.remove_matrix_verification(verification_id);
+        state.runtime.remove_matrix_verification(account_id, verification_id);
     }
     Ok(())
 }
@@ -472,17 +486,20 @@ pub async fn respond_to_request(state: &AppState, account_id: &str, verification
 /// Confirms ("they match") or rejects ("they don't") the emoji comparison.
 pub async fn confirm_sas(state: &AppState, account_id: &str, verification_id: &str, matches: bool) -> Result<()> {
     let (config, session) = account_session(state, account_id).await?;
-    let v = state.runtime.get_matrix_verification(verification_id).context("no such verification")?;
-    if v.account_id != account_id {
-        bail!("verification does not belong to this account");
-    }
+    let v = state.runtime.get_matrix_verification(account_id, verification_id).context("no such verification")?;
     // A scan gets here too. The two flows ask the same question - "did the
     // other device agree?" - and the same button answers it, so they share a
-    // method rather than making a window decide which one it is in.
-    if let Some(qr) = v.qr.clone() {
+    // method rather than making a window decide which one it is in. Emoji
+    // first: a code may have been drawn before the other end chose emoji, and
+    // an answer about emoji is not an answer about that code.
+    let Some(sas) = v.sas.clone() else {
+        let qr = v.qr.clone().context("verification has not reached the emoji stage yet")?;
         return confirm_scan(state, &config, &session, account_id, verification_id, &qr, matches).await;
+    };
+    // "They match" is about emoji somebody has seen.
+    if matches && !v.emoji_emitted {
+        bail!("verification has not reached the emoji stage yet");
     }
-    let sas = v.sas.clone().context("verification has not reached the emoji stage yet")?;
 
     if matches {
         let (requests, signature_upload) = sas.confirm().await.context("confirm")?;
@@ -511,7 +528,7 @@ pub async fn confirm_sas(state: &AppState, account_id: &str, verification_id: &s
                 "matrixVerificationResult",
                 serde_json::json!({ "accountId": account_id, "verificationId": verification_id, "success": true }),
             );
-            state.runtime.remove_matrix_verification(verification_id);
+            state.runtime.remove_matrix_verification(account_id, verification_id);
         }
     } else {
         cancel(state, account_id, verification_id).await?;
@@ -522,10 +539,7 @@ pub async fn confirm_sas(state: &AppState, account_id: &str, verification_id: &s
 /// Cancels an in-progress verification (any stage) from our side.
 pub async fn cancel(state: &AppState, account_id: &str, verification_id: &str) -> Result<()> {
     let (config, session) = account_session(state, account_id).await?;
-    let v = state.runtime.get_matrix_verification(verification_id).context("no such verification")?;
-    if v.account_id != account_id {
-        bail!("verification does not belong to this account");
-    }
+    let v = state.runtime.get_matrix_verification(account_id, verification_id).context("no such verification")?;
 
     let outgoing = match &v.sas {
         Some(sas) => sas.cancel(),
@@ -539,8 +553,38 @@ pub async fn cancel(state: &AppState, account_id: &str, verification_id: &str) -
         "matrixVerificationResult",
         serde_json::json!({ "accountId": account_id, "verificationId": verification_id, "success": false, "error": "cancelled" }),
     );
-    state.runtime.remove_matrix_verification(verification_id);
+    state.runtime.remove_matrix_verification(account_id, verification_id);
     Ok(())
+}
+
+/// Makes `sas` what this flow is about, and says so. A code that was drawn for
+/// the same flow is put away: the other end has chosen emoji over it.
+fn take_up_sas(state: &AppState, account_id: &str, v: &mut ActiveVerification, sas: Sas) {
+    v.sas = Some(sas.clone());
+    v.qr = None;
+    v.qr_state = None;
+    state.runtime.modify_matrix_verification(account_id, &v.flow_id, |v| {
+        v.sas = Some(sas);
+        v.qr = None;
+        v.qr_state = None;
+    });
+    state.events.emit("matrixVerificationStatus", status_event(v, "started"));
+}
+
+/// The other end's emoji comparison, where it is the one the library kept and
+/// ours is still an unanswered proposal.
+///
+/// Only then. A comparison that has gone any further - above all one whose
+/// emoji are on screen - is never exchanged for another (RUSTSEC-2026-0700 is
+/// that mistake in the library).
+fn theirs_instead(v: &ActiveVerification) -> Option<Sas> {
+    let ours = v.sas.as_ref()?;
+    if v.emoji_emitted || !matches!(ours.state(), SasState::Created { .. }) {
+        return None;
+    }
+    let VerificationRequestState::Transitioned { verification, .. } = v.request.state() else { return None };
+    let kept = *verification.sas_v1()?;
+    matches!(kept.state(), SasState::Started { .. }).then_some(kept)
 }
 
 /// Called once per sync iteration (see mod.rs's run_sync, right after
@@ -550,7 +594,18 @@ pub async fn cancel(state: &AppState, account_id: &str, verification_id: &str) -
 /// who started it), the SAS keys being exchanged (time to show emoji), or
 /// the flow finishing/being cancelled from the other end.
 pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, own_user_id: &UserId, homeserver_url: &str, access_token: &str) {
-    let known = state.runtime.matrix_known_flow_ids(account_id);
+    let tracked: Vec<ActiveVerification> = state
+        .runtime
+        .matrix_verification_ids_for_account(account_id)
+        .iter()
+        .filter_map(|id| state.runtime.get_matrix_verification(account_id, id))
+        .collect();
+    let known: std::collections::HashSet<&str> = tracked.iter().map(|v| v.flow_id.as_str()).collect();
+    // One at a time. A request that arrives while a check is on screen waits:
+    // surfacing it would put somebody else's verification in front of the one
+    // being compared. It stays with the machine, and is found here again as
+    // soon as this one is over.
+    let busy = tracked.iter().any(ActiveVerification::under_way);
     // Our own other sessions, and anybody who has sent verification traffic
     // into a room we share. The machine is asked one user at a time, so
     // asking only about ourselves - which is what this did - meant a request
@@ -562,25 +617,17 @@ pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, o
         }
     }
     for request in whose.iter().flat_map(|user| session.machine.get_verification_requests(user)) {
-        if request.we_started() {
+        // Only one that is still being asked: not ours, not one that is over,
+        // and not one another of our sessions has taken.
+        if busy || request.we_started() || request.is_done() || request.is_cancelled() || request.is_passive() {
             continue;
         }
-        let flow_id = request.flow_id().as_str().to_string();
-        if known.contains(&flow_id) {
+        if known.contains(request.flow_id().as_str()) {
             continue;
         }
         let other_device = request.other_device_id().map(|d| d.to_string()).unwrap_or_default();
-        let v = ActiveVerification {
-            account_id: account_id.to_string(),
-            flow_id: flow_id.clone(),
-            request,
-            sas: None,
-            qr: None,
-            qr_svg: None,
-            qr_state: None,
-            emoji_emitted: false,
-            done: false,
-        };
+        let v = ActiveVerification::new(account_id, request);
+        let flow_id = v.flow_id.clone();
         state.events.emit(
             "matrixVerificationIncoming",
             serde_json::json!({
@@ -591,14 +638,11 @@ pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, o
                 "isSelf": v.request.other_user() == v.request.own_user_id(),
             }),
         );
-        state.runtime.insert_matrix_verification(&flow_id, v);
+        state.runtime.insert_matrix_verification(account_id, &flow_id, v);
     }
 
     for id in state.runtime.matrix_verification_ids_for_account(account_id) {
-        let Some(mut v) = state.runtime.get_matrix_verification(&id) else { continue };
-        if v.done {
-            continue;
-        }
+        let Some(mut v) = state.runtime.get_matrix_verification(account_id, &id) else { continue };
 
         if v.sas.is_none() && v.request.we_started() && v.request.is_ready() {
             // We're the side that requested verification, and the other
@@ -609,15 +653,29 @@ pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, o
                     if let Err(e) = session.send_verification_request(homeserver_url, access_token, outgoing).await {
                         tracing::warn!("matrix verification[{id}]: sending SAS start failed: {e:#}");
                     }
-                    v.sas = Some(sas);
-                    state.events.emit("matrixVerificationStatus", status_event(&v, "started"));
-                    state.runtime.update_matrix_verification(&id, v.clone());
+                    take_up_sas(state, account_id, &mut v, sas);
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!("matrix verification[{id}]: start_sas failed: {e:#}"),
+                // The library refuses when what this session holds and the
+                // identity the server publishes do not go together. It will
+                // refuse again on every sync, so this one is over.
+                Err(e) => {
+                    tracing::warn!("matrix verification[{id}]: start_sas failed: {e:#}");
+                    if let Some(outgoing) = v.request.cancel() {
+                        let _ = session.send_verification_request(homeserver_url, access_token, outgoing).await;
+                    }
+                    state.events.emit(
+                        "matrixVerificationResult",
+                        serde_json::json!({ "accountId": account_id, "verificationId": id, "success": false, "error": "this session's signing keys do not match the ones your account publishes" }),
+                    );
+                    state.runtime.remove_matrix_verification(account_id, &id);
+                    continue;
+                }
             }
-        } else if v.sas.is_none() && !v.request.we_started() {
-            // We're the side that received the request. The other device's
+        } else if v.sas.is_none() {
+            // Usually we're the side that received the request - or ours was
+            // answered with "ready" and a `start` in one go, before this
+            // could send its own. The other device's
             // `start` event (sent by the branch above) is processed
             // automatically by receive_sync_changes - the request's own
             // state has already transitioned - but the SAS proposal itself
@@ -651,6 +709,11 @@ pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, o
                     let changed = v.qr_state.as_deref() != Some(named);
                     v.qr = Some(qr.clone());
                     v.qr_state = Some(named.to_string());
+                    let (qr_now, state_now) = (v.qr.clone(), v.qr_state.clone());
+                    state.runtime.modify_matrix_verification(account_id, &id, |v| {
+                        v.qr = qr_now;
+                        v.qr_state = state_now;
+                    });
                     if changed {
                         tracing::info!("matrix verification[{id}]: QR flow is {named}");
                         // Answered here rather than asked about. The spec has
@@ -684,7 +747,7 @@ pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, o
                                     "matrixVerificationResult",
                                     serde_json::json!({ "accountId": account_id, "verificationId": id, "success": true }),
                                 );
-                                state.runtime.remove_matrix_verification(&id);
+                                state.runtime.remove_matrix_verification(account_id, &id);
                                 continue;
                             }
                             "cancelled" => {
@@ -692,12 +755,11 @@ pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, o
                                     "matrixVerificationResult",
                                     serde_json::json!({ "accountId": account_id, "verificationId": id, "success": false, "error": "the other device cancelled" }),
                                 );
-                                state.runtime.remove_matrix_verification(&id);
+                                state.runtime.remove_matrix_verification(account_id, &id);
                                 continue;
                             }
                             _ => state.events.emit("matrixVerificationStatus", status_event(&v, named)),
                         }
-                        state.runtime.update_matrix_verification(&id, v.clone());
                     }
                     continue;
                 }
@@ -708,11 +770,33 @@ pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, o
                             tracing::warn!("matrix verification[{id}]: sending SAS accept failed: {e:#}");
                         }
                     }
-                    v.sas = Some(sas);
-                    state.events.emit("matrixVerificationStatus", status_event(&v, "started"));
-                    state.runtime.update_matrix_verification(&id, v.clone());
+                    take_up_sas(state, account_id, &mut v, sas);
                 }
             }
+        } else if let Some(sas) = theirs_instead(&v) {
+            // Both ends said "emoji" at once, and the library settled on
+            // theirs. Ours will never be answered.
+            if let Some(outgoing) = sas.accept() {
+                if let Err(e) = session.send_verification_request(homeserver_url, access_token, outgoing).await {
+                    tracing::warn!("matrix verification[{id}]: sending SAS accept failed: {e:#}");
+                }
+            }
+            take_up_sas(state, account_id, &mut v, sas);
+        }
+
+        // A scan that is finished. The request itself says so once the other
+        // side's "done" is in - it is no longer "transitioned" then, so the
+        // branch above does not see the last step.
+        if v.request.is_done() && v.sas.is_none() {
+            if let Err(e) = session.machine.query_missing_secrets_from_other_sessions().await {
+                tracing::warn!("matrix: could not ask for the cross-signing keys: {e}");
+            }
+            state.events.emit(
+                "matrixVerificationResult",
+                serde_json::json!({ "accountId": account_id, "verificationId": id, "success": true }),
+            );
+            state.runtime.remove_matrix_verification(account_id, &id);
+            continue;
         }
 
         if v.request.is_cancelled() && v.sas.is_none() {
@@ -721,7 +805,7 @@ pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, o
                 "matrixVerificationResult",
                 serde_json::json!({ "accountId": account_id, "verificationId": id, "success": false, "error": reason }),
             );
-            state.runtime.remove_matrix_verification(&id);
+            state.runtime.remove_matrix_verification(account_id, &id);
             continue;
         }
 
@@ -731,27 +815,29 @@ pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, o
                     if let Some(emoji) = sas.emoji() {
                         let emoji_json: Vec<serde_json::Value> =
                             emoji.iter().map(|e| serde_json::json!({ "symbol": e.symbol, "description": e.description })).collect();
-                        state.events.emit(
-                            "matrixVerificationEmoji",
-                            serde_json::json!({ "accountId": account_id, "verificationId": id, "emoji": emoji_json }),
-                        );
+                        // Marked before they are shown, so an answer cannot
+                        // get here first.
+                        state.runtime.modify_matrix_verification(account_id, &id, |v| v.emoji_emitted = true);
+                        // Whose they are goes with them: a window should not
+                        // have to remember that from an earlier event.
+                        let mut event = status_event(&v, "emoji");
+                        event["emoji"] = emoji_json.into();
+                        state.events.emit("matrixVerificationEmoji", event);
                     }
-                    v.emoji_emitted = true;
-                    state.runtime.update_matrix_verification(&id, v);
                 }
                 SasState::Done { .. } => {
                     state.events.emit(
                         "matrixVerificationResult",
                         serde_json::json!({ "accountId": account_id, "verificationId": id, "success": true }),
                     );
-                    state.runtime.remove_matrix_verification(&id);
+                    state.runtime.remove_matrix_verification(account_id, &id);
                 }
                 SasState::Cancelled(info) => {
                     state.events.emit(
                         "matrixVerificationResult",
                         serde_json::json!({ "accountId": account_id, "verificationId": id, "success": false, "error": info.reason() }),
                     );
-                    state.runtime.remove_matrix_verification(&id);
+                    state.runtime.remove_matrix_verification(account_id, &id);
                 }
                 _ => {}
             }
@@ -790,6 +876,11 @@ mod tests {
     /// devices, each with their own Olm identity) - so each test device
     /// gets its own store under its own temp dir instead.
     async fn spawn_test_device(homeserver: &str, username: &str, password: &str, tag: &str) -> TestDevice {
+        spawn_device(homeserver, username, password, tag, true).await
+    }
+
+    /// `drives` false leaves verifications to the test: a phone with a camera, which moho is not.
+    async fn spawn_device(homeserver: &str, username: &str, password: &str, tag: &str, drives: bool) -> TestDevice {
         let login = super::super::auth::login(homeserver, username, password, None).await.expect("login failed");
         let data_dir = std::env::temp_dir().join(format!("nobilis-matrix-verify-probe-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -857,7 +948,9 @@ mod tests {
                 };
                 super::super::crypto::receive_sync_changes(&session, &resp).await;
                 session.process_outgoing_requests(&sync_homeserver, &sync_token).await;
-                tick(&sync_state, &sync_account_id, &session, &sync_user_id, &sync_homeserver, &sync_token).await;
+                if drives {
+                    tick(&sync_state, &sync_account_id, &session, &sync_user_id, &sync_homeserver, &sync_token).await;
+                }
                 if let Some(nb) = resp["next_batch"].as_str() {
                     since = Some(nb.to_string());
                 }
@@ -887,9 +980,9 @@ mod tests {
         panic!("device {target_device_id} never became visible within 30s");
     }
 
-    async fn wait_for_emoji(state: &AppState, verification_id: &str) -> Option<Sas> {
+    async fn wait_for_emoji(state: &AppState, account_id: &str, verification_id: &str) -> Option<Sas> {
         for _ in 0..60 {
-            if let Some(v) = state.runtime.get_matrix_verification(verification_id) {
+            if let Some(v) = state.runtime.get_matrix_verification(account_id, verification_id) {
                 if let Some(sas) = v.sas {
                     if sas.emoji().is_some() {
                         return Some(sas);
@@ -950,7 +1043,7 @@ mod tests {
         let mut b_saw_request = false;
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            if b.state.runtime.get_matrix_verification(&verification_id).is_some() {
+            if b.state.runtime.get_matrix_verification(&b.account_id, &verification_id).is_some() {
                 b_saw_request = true;
                 break;
             }
@@ -960,8 +1053,8 @@ mod tests {
         respond_to_request(&b.state, &b.account_id, &verification_id, true).await.expect("respond_to_request");
         println!("B accepted");
 
-        let sas_a = wait_for_emoji(&a.state, &verification_id).await.expect("A never reached the emoji stage within 30s");
-        let sas_b = wait_for_emoji(&b.state, &verification_id).await.expect("B never reached the emoji stage within 30s");
+        let sas_a = wait_for_emoji(&a.state, &a.account_id, &verification_id).await.expect("A never reached the emoji stage within 30s");
+        let sas_b = wait_for_emoji(&b.state, &b.account_id, &verification_id).await.expect("B never reached the emoji stage within 30s");
 
         let emoji_a: Vec<&str> = sas_a.emoji().unwrap().iter().map(|e| e.symbol).collect();
         let emoji_b: Vec<&str> = sas_b.emoji().unwrap().iter().map(|e| e.symbol).collect();
@@ -975,8 +1068,8 @@ mod tests {
         let mut b_done = false;
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            a_done = a_done || a.state.runtime.get_matrix_verification(&verification_id).is_none();
-            b_done = b_done || b.state.runtime.get_matrix_verification(&verification_id).is_none();
+            a_done = a_done || a.state.runtime.get_matrix_verification(&a.account_id, &verification_id).is_none();
+            b_done = b_done || b.state.runtime.get_matrix_verification(&b.account_id, &verification_id).is_none();
             if a_done && b_done {
                 break;
             }
@@ -1002,6 +1095,124 @@ mod tests {
         // on the real account this test happened to be run against.
         logout(&a.state, &a.account_id).await;
         logout(&b.state, &b.account_id).await;
+    }
+
+    async fn until<F: std::future::Future<Output = bool>>(what: &str, mut is_so: impl FnMut() -> F) {
+        for _ in 0..120 {
+            if is_so().await {
+                println!("  {what}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("not within 30s: {what}");
+    }
+
+    /// The whole of what a person does with one account on several sessions, against a real homeserver: signing keys
+    /// made on the first, the second verified by emoji and given the keys, the third by showing its code to the first,
+    /// and the first by showing its code to the third.
+    ///
+    /// For an account made for the purpose, on a server of one's own - it publishes signing keys for it.
+    ///
+    ///   MATRIX_HOMESERVER=http://127.0.0.1:8008 MATRIX_USERNAME=... MATRIX_PASSWORD=... \
+    ///     cargo test --release -- --ignored --nocapture matrix_sessions_probe
+    #[tokio::test]
+    #[ignore]
+    async fn matrix_sessions_probe() {
+        let (Ok(homeserver), Ok(username), Ok(password)) = (std::env::var("MATRIX_HOMESERVER"), std::env::var("MATRIX_USERNAME"), std::env::var("MATRIX_PASSWORD")) else {
+            println!("MATRIX_HOMESERVER, MATRIX_USERNAME and MATRIX_PASSWORD not set, skipping");
+            return;
+        };
+        crate::tls::install_ring_default();
+        let machine = |d: &TestDevice| d.state.runtime.get_matrix_machine(&d.account_id).unwrap();
+        let a = spawn_test_device(&homeserver, &username, &password, "sessions-a").await;
+        let me = UserId::parse(&a.state.accounts.get_matrix(&a.account_id).unwrap().user_id).unwrap();
+        let track = |d: &TestDevice| {
+            let (session, me) = (machine(d), me.clone());
+            async move { session.machine.update_tracked_users([&*me]).await.unwrap() }
+        };
+        let trusts_itself = |d: &TestDevice| {
+            let (session, me) = (machine(d), me.clone());
+            async move { session.machine.get_identity(&me, None).await.unwrap().is_some_and(|i| i.is_verified()) }
+        };
+        let trusts = |d: &TestDevice, other: &TestDevice| {
+            let (session, me, other) = (machine(d), me.clone(), other.device_id.clone());
+            async move { session.machine.get_device(&me, other.as_str().into(), None).await.unwrap().is_some_and(|d| d.is_cross_signing_trusted()) }
+        };
+        let holds_keys = |d: &TestDevice| {
+            let session = machine(d);
+            async move { session.cross_signing_status().await.is_complete() }
+        };
+
+        track(&a).await;
+        bootstrap_cross_signing(&a.state, &a.account_id, &password).await.expect("publishing signing keys");
+        until("A trusts its own identity", || trusts_itself(&a)).await;
+
+        println!("B, by emoji");
+        let b = spawn_test_device(&homeserver, &username, &password, "sessions-b").await;
+        track(&b).await;
+        wait_for_device(&a.state, &a.account_id, &b.device_id).await;
+        wait_for_device(&b.state, &b.account_id, &a.device_id).await;
+        assert!(!trusts_itself(&b).await, "B trusts the identity before anything vouched for it");
+        let id = start_verification(&b.state, &b.account_id, None, &a.device_id).await.unwrap();
+        until("A was asked", || async { a.state.runtime.get_matrix_verification(&a.account_id, &id).is_some() }).await;
+        respond_to_request(&a.state, &a.account_id, &id, true).await.unwrap();
+        let sas_a = wait_for_emoji(&a.state, &a.account_id, &id).await.expect("emoji on A");
+        let sas_b = wait_for_emoji(&b.state, &b.account_id, &id).await.expect("emoji on B");
+        assert_eq!(sas_a.emoji().unwrap().map(|e| e.symbol), sas_b.emoji().unwrap().map(|e| e.symbol));
+        until("both were shown them", || async {
+            [&a, &b].iter().all(|d| d.state.runtime.get_matrix_verification(&d.account_id, &id).is_some_and(|v| v.emoji_emitted))
+        })
+        .await;
+        confirm_sas(&a.state, &a.account_id, &id, true).await.unwrap();
+        confirm_sas(&b.state, &b.account_id, &id, true).await.unwrap();
+        until("both are finished", || async {
+            [&a, &b].iter().all(|d| d.state.runtime.get_matrix_verification(&d.account_id, &id).is_none())
+        })
+        .await;
+        until("B trusts the identity", || trusts_itself(&b)).await;
+        until("A trusts B", || trusts(&a, &b)).await;
+        until("B was given the signing keys", || holds_keys(&b)).await;
+
+        println!("C, by code: it shows, and then it scans");
+        let c = spawn_test_device(&homeserver, &username, &password, "sessions-c").await;
+        let phone = spawn_device(&homeserver, &username, &password, "sessions-phone", false).await;
+        for d in [&c, &phone] {
+            track(d).await;
+        }
+        for (d, other) in [(&a, &phone), (&phone, &a), (&c, &phone), (&phone, &c)] {
+            wait_for_device(&d.state, &d.account_id, &other.device_id).await;
+        }
+        // A shows and the phone, which holds nothing yet, scans; then C, which holds nothing, shows, and the phone vouches.
+        for (shows, mode) in [(&a, 1u8), (&c, 2u8)] {
+            use ruma_events::key::verification::VerificationMethod::{QrCodeScanV1, ReciprocateV1};
+            let session = machine(&phone);
+            let token = phone.state.accounts.get_matrix(&phone.account_id).unwrap().access_token;
+            let device = session.machine.get_device(&me, shows.device_id.as_str().into(), None).await.unwrap().unwrap();
+            let (request, outgoing) = device.request_verification_with_methods(vec![QrCodeScanV1, ReciprocateV1]);
+            session.send_verification_request(&homeserver, &token, outgoing).await.unwrap();
+            let id = request.flow_id().as_str().to_string();
+            until("it was asked", || async { shows.state.runtime.get_matrix_verification(&shows.account_id, &id).is_some() }).await;
+            respond_to_request(&shows.state, &shows.account_id, &id, true).await.unwrap();
+            until("the phone may scan", || async { request.is_ready() }).await;
+            qr_code(&shows.state, &shows.account_id, &id).await.unwrap().expect("a code");
+            let payload = shows.state.runtime.get_matrix_verification(&shows.account_id, &id).unwrap().qr.unwrap().to_bytes().unwrap();
+            assert_eq!(payload[7], mode);
+            let scan = matrix_sdk_crypto::matrix_sdk_qrcode::QrVerificationData::from_bytes(payload).unwrap();
+            let qr = request.scan_qr_code(scan).await.unwrap().unwrap();
+            session.send_verification_request(&homeserver, &token, qr.reciprocate().unwrap()).await.unwrap();
+            until("the scan is done on the phone", || async { qr.is_done() }).await;
+            until("and where the code was", || async { shows.state.runtime.get_matrix_verification(&shows.account_id, &id).is_none() }).await;
+            until("they trust the identity", || async { trusts_itself(&phone).await && trusts_itself(shows).await }).await;
+            until("and each other", || async { trusts(&phone, shows).await && trusts(shows, &phone).await }).await;
+            until("the phone holds the keys", || holds_keys(&phone)).await;
+        }
+        until("C was given the signing keys", || holds_keys(&c)).await;
+
+        for d in [&a, &b, &c, &phone] {
+            d.sync_task.abort();
+            logout(&d.state, &d.account_id).await;
+        }
     }
 
     async fn logout(state: &AppState, account_id: &str) {
