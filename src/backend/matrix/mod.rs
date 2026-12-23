@@ -97,6 +97,8 @@ pub mod tags;
 pub mod rooms;
 pub mod verification;
 pub mod qrlogin;
+#[cfg(test)]
+mod hostile_ids;
 
 use crate::accounts::MatrixAccountConfig;
 use crate::model;
