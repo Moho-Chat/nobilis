@@ -9358,8 +9358,45 @@ pub async fn dispatch(
             }
         }
 
+        // A call with one person on Telegram: placing it, picking up, hanging up, what the two apps say to connect the
+        // media, and a rating. What each `op` takes, and the event of the same name, are in
+        // backend/telegram/calls_flow.rs.
+        "telegramCall" => {
+            use backend::telegram::calls_flow as call;
+            let op = p_str(params, "op", "");
+            let done = if matches!(op, "info" | "start") {
+                let Some(buffer) = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)).filter(|b| b.account_id.starts_with("telegram:")) else {
+                    return (None, Some(format!("telegramCall \"{op}\" requires a Telegram \"bufferId\"")));
+                };
+                match op {
+                    "info" => call::info(state, &buffer).await,
+                    _ => call::start(state, &buffer, params.get("video").and_then(|v| v.as_bool()).unwrap_or(false)).await,
+                }
+            } else {
+                let account_id = p_str(params, "accountId", "");
+                if !account_id.starts_with("telegram:") {
+                    return (None, Some(format!("telegramCall \"{op}\" requires a Telegram \"accountId\"")));
+                }
+                let id = p_str(params, "callId", "");
+                match op {
+                    "current" => Ok(call::current(account_id).await),
+                    "answer" => call::answer(state, account_id, id).await,
+                    "hangup" => call::hang_up(state, account_id, id, p_str(params, "reason", "") == "disconnect").await.map(|()| ok_node()),
+                    "signal" => call::signal(account_id, id, params.get("message").unwrap_or(&Value::Null)).await.map(|()| ok_node()),
+                    "connected" => call::connected(state, account_id, id).await.map(|()| ok_node()),
+                    "rate" => call::rate(state, account_id, id, params.get("rating").and_then(|v| v.as_i64()).unwrap_or(0), p_str(params, "comment", "")).await.map(|()| ok_node()),
+                    other => Err(format!("telegramCall has no \"{other}\"")),
+                }
+            };
+            match done {
+                Ok(answer) => (Some(answer), None),
+                Err(e) => (None, Some(e)),
+            }
+        }
+
         // A group's or channel's voice chat: what it is like, starting it, joining with the window's offer, leaving,
-        // muting, ending, and who is in it. See backend/telegram/voicechat.rs.
+        // muting, ending, who is in it, saying whether the camera is on (`video`: "stopped", "paused",
+        // "screenPaused"), and sharing a screen (`present`, `stopPresenting`). See backend/telegram/voicechat.rs.
         "telegramVoice" => {
             let Some(buffer) = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)).filter(|b| b.account_id.starts_with("telegram:")) else {
                 return (None, Some("telegramVoice requires a Telegram \"bufferId\"".to_string()));

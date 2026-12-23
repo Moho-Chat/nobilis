@@ -79,6 +79,8 @@ grammers-session = { version = "=0.11.0", default-features = false, features = [
 # Secret chats: the DH check and AES-IGE grammers itself uses, the big numbers for the key, MD5 for a file key's fingerprint.
 grammers-crypto = "=0.11.0"
 num-bigint = "0.5"
+# AES-256-CTR, which encrypts a call's signaling (backend/telegram/calls.rs): the version aes-gcm already brings.
+ctr = "0.9"
 md5 = "0.8"
 
 # Signal backend (linked secondary device): presage is Whisperfish's client library over libsignal-service-rs and Signal's
