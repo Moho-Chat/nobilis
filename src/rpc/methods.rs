@@ -9375,6 +9375,12 @@ pub async fn dispatch(
                 "mute" => voice::mute(state, &buffer, call, flag("muted"), p_str_opt(params, "userId")).await.map(|()| ok_node()),
                 "end" => voice::end(state, &buffer, call).await.map(|()| ok_node()),
                 "participants" => voice::participants(state, &buffer, call).await,
+                "video" => {
+                    let said = |k: &str| params.get(k).and_then(|v| v.as_bool());
+                    voice::show(state, &buffer, call, said("stopped"), said("paused"), said("screenPaused")).await.map(|()| ok_node())
+                }
+                "present" => voice::present(state, &buffer, call, p_str(params, "params", "")).await,
+                "stopPresenting" => voice::stop_presenting(state, &buffer, call).await.map(|()| ok_node()),
                 other => Err(format!("telegramVoice has no \"{other}\"")),
             };
             match done {

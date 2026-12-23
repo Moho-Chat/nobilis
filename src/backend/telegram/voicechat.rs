@@ -9,6 +9,12 @@
 //! The JSON shapes follow Telegram Web A (Ajaxy/telegram-tt, GPL-3.0, `src/lib/vibecalls`), which talks to the same
 //! server from a browser.
 //!
+//! Video goes both ways. The offer a window joins with has a video section, whose source groups are this account's
+//! camera; the camera is then only said to be on or off (`video`). A shared screen is a second WebRTC connection of its
+//! own (`present`, `stop_presenting`). What others show is on each person as `video` and `presentation`: an endpoint
+//! and source groups for the window's next offer, whose pictures the server sends once the window asks for that
+//! endpoint on the call's data channel.
+//!
 //! What goes up to the window is one event, `telegramVoice`, with a `kind`: `call` (the call's state), `connection`
 //! (the server's transport), `participants` (who is in it).
 
@@ -82,6 +88,20 @@ fn peer_number(peer: &tl::enums::Peer) -> i64 {
     }
 }
 
+/// What somebody shows (their camera, or their screen): the name the server knows the stream by, and its sources.
+fn shown(video: &tl::enums::GroupCallParticipantVideo) -> Value {
+    let tl::enums::GroupCallParticipantVideo::Video(v) = video;
+    let groups: Vec<Value> = v
+        .source_groups
+        .iter()
+        .map(|g| {
+            let tl::enums::GroupCallParticipantVideoSourceGroup::Group(g) = g;
+            json!({ "semantics": g.semantics, "sources": g.sources })
+        })
+        .collect();
+    json!({ "endpoint": v.endpoint, "paused": v.paused, "audioSource": v.audio_source, "sourceGroups": groups })
+}
+
 /// One person in a call, as the window reads them. `source` is the audio source Telegram knows them by (signed, as
 /// Telegram sends it; the window turns it into the unsigned SSRC WebRTC uses).
 pub fn participant(p: &tl::enums::GroupCallParticipant, names: &HashMap<i64, String>) -> Value {
@@ -100,6 +120,10 @@ pub fn participant(p: &tl::enums::GroupCallParticipant, names: &HashMap<i64, Str
         "activeDate": p.active_date,
         "raisedHand": p.raise_hand_rating.is_some(),
         "hasVideo": p.video.is_some(),
+        "video": p.video.as_ref().map(shown),
+        "presentation": p.presentation.as_ref().map(shown),
+        // Whether they may show anything at all: a call has a limit on how many do.
+        "videoJoined": p.video_joined,
     })
 }
 
@@ -110,8 +134,8 @@ pub async fn info(state: &AppState, buffer: &Buffer) -> Result<Value, String> {
     let got = handle.client.invoke(&tl::functions::phone::GetGroupCall { call: call.clone(), limit: 100 }).await.map_err(|e| explain(&e))?;
     let tl::enums::phone::GroupCall::Call(got) = got;
     let names = names_of(&got.users, &got.chats);
-    let (title, count) = match &got.call {
-        tl::enums::GroupCall::Call(c) => (c.title.clone().unwrap_or_default(), c.participants_count),
+    let (title, count, may_show, limit) = match &got.call {
+        tl::enums::GroupCall::Call(c) => (c.title.clone().unwrap_or_default(), c.participants_count, c.can_start_video, c.unmuted_video_limit),
         tl::enums::GroupCall::Discarded(_) => return Ok(json!({ "active": false })),
     };
     Ok(json!({
@@ -119,6 +143,8 @@ pub async fn info(state: &AppState, buffer: &Buffer) -> Result<Value, String> {
         "call": call_key(&call),
         "title": title,
         "count": count,
+        "canStartVideo": may_show,
+        "videoLimit": limit,
         "participants": got.participants.iter().map(|p| participant(p, &names)).collect::<Vec<_>>(),
     }))
 }
@@ -140,6 +166,10 @@ pub async fn start(state: &AppState, buffer: &Buffer) -> Result<(), String> {
 /// Joins with what the window's offer says (its ICE credentials, fingerprint and sources, as Telegram's JSON).
 /// Telegram's answer, the server's transport, comes back here when it is in the reply, and as an event otherwise.
 pub async fn join(state: &AppState, buffer: &Buffer, call: &str, params: &str, muted: bool) -> Result<Value, String> {
+    // The media would go around Tor or the proxy, as any call's would.
+    if let Some(why) = crate::net::route::router().call_refusal(&buffer.account_id) {
+        return Err(why);
+    }
     let (handle, _) = peer_for(state, buffer).await?;
     // Only well-formed JSON goes to Telegram.
     serde_json::from_str::<Value>(params).map_err(|_| "the window's description of the call is not JSON".to_string())?;
@@ -161,20 +191,67 @@ pub async fn join(state: &AppState, buffer: &Buffer, call: &str, params: &str, m
             grammers_client::InvocationError::Rpc(r) if r.name == "GROUPCALL_JOIN_MISSING" => "Telegram asks for this voice chat to be joined again".to_string(),
             _ => explain(&e),
         })?;
+    Ok(json!({ "connection": connection_in(updates, false) }))
+}
+
+/// The server's transport, when it is in the reply itself: for the call, or for the shared screen.
+fn connection_in(updates: tl::enums::Updates, presentation: bool) -> Option<String> {
     let list: Vec<tl::enums::Update> = match updates {
         tl::enums::Updates::Updates(u) => u.updates,
         tl::enums::Updates::Combined(u) => u.updates,
         tl::enums::Updates::UpdateShort(u) => vec![u.update],
         _ => Vec::new(),
     };
-    let connection = list.iter().find_map(|u| match u {
-        tl::enums::Update::GroupCallConnection(c) if !c.presentation => {
+    list.iter().find_map(|u| match u {
+        tl::enums::Update::GroupCallConnection(c) if c.presentation == presentation => {
             let tl::enums::DataJson::Json(d) = &c.params;
             Some(d.data.clone())
         }
         _ => None,
-    });
-    Ok(json!({ "connection": connection }))
+    })
+}
+
+/// Telegram's refusal about showing something in a call.
+fn explain_video(error: &grammers_client::InvocationError) -> String {
+    match error {
+        grammers_client::InvocationError::Rpc(r) if r.name == "VIDEO_STOP_FORBIDDEN" || r.name == "PARTICIPANT_JOIN_MISSING" => "Join the voice chat before showing anything in it".to_string(),
+        grammers_client::InvocationError::Rpc(r) if r.name == "GROUPCALL_VIDEO_TOO_MUCH" => "As many people as this voice chat allows are showing video already".to_string(),
+        _ => explain(error),
+    }
+}
+
+/// Starts sharing a screen, with what the window's second offer says. Its transport comes back as `join`'s does.
+pub async fn present(state: &AppState, buffer: &Buffer, call: &str, params: &str) -> Result<Value, String> {
+    if let Some(why) = crate::net::route::router().call_refusal(&buffer.account_id) {
+        return Err(why);
+    }
+    let (handle, _) = peer_for(state, buffer).await?;
+    serde_json::from_str::<Value>(params).map_err(|_| "the window's description of the screen is not JSON".to_string())?;
+    let asked = tl::functions::phone::JoinGroupCallPresentation { call: input_call(call)?, params: tl::types::DataJson { data: params.to_string() }.into() };
+    let updates = handle.client.invoke(&asked).await.map_err(|e| explain_video(&e))?;
+    Ok(json!({ "connection": connection_in(updates, true) }))
+}
+
+/// Stops sharing the screen.
+pub async fn stop_presenting(state: &AppState, buffer: &Buffer, call: &str) -> Result<(), String> {
+    let (handle, _) = peer_for(state, buffer).await?;
+    handle.client.invoke(&tl::functions::phone::LeaveGroupCallPresentation { call: input_call(call)? }).await.map(drop).map_err(|e| explain(&e))
+}
+
+/// Says whether this account's camera and shared screen are on. What is `None` stays as it was.
+pub async fn show(state: &AppState, buffer: &Buffer, call: &str, camera_off: Option<bool>, camera_paused: Option<bool>, screen_paused: Option<bool>) -> Result<(), String> {
+    let (handle, _) = peer_for(state, buffer).await?;
+    let asked = tl::functions::phone::EditGroupCallParticipant {
+        call: input_call(call)?,
+        participant: tl::enums::InputPeer::PeerSelf,
+        muted: None,
+        volume: None,
+        raise_hand: None,
+        video_stopped: camera_off,
+        video_paused: camera_paused,
+        presentation_paused: screen_paused,
+    };
+    handle.client.invoke(&asked).await.map(drop).map_err(|e| explain_video(&e))
 }
 
 /// Leaves, naming the audio source this side joined with.
@@ -276,5 +353,46 @@ mod tests {
         assert_eq!(key, "12:-34");
         assert_eq!(call_key(&input_call(&key).unwrap()), Some(key));
         assert!(input_call("nonsense").is_err());
+    }
+
+    #[test]
+    fn what_somebody_shows_reaches_the_window_with_its_sources() {
+        let group = tl::types::GroupCallParticipantVideoSourceGroup { semantics: "SIM".into(), sources: vec![1, -2, 3] };
+        let video = |endpoint: &str, audio_source| tl::types::GroupCallParticipantVideo { paused: false, endpoint: endpoint.into(), source_groups: vec![group.clone().into()], audio_source }.into();
+        let person = tl::types::GroupCallParticipant {
+            muted: false,
+            left: false,
+            can_self_unmute: true,
+            just_joined: false,
+            versioned: true,
+            min: false,
+            muted_by_you: false,
+            volume_by_admin: false,
+            is_self: false,
+            video_joined: true,
+            peer: tl::types::PeerUser { user_id: 11 }.into(),
+            date: 0,
+            active_date: None,
+            source: -5,
+            volume: None,
+            about: None,
+            raise_hand_rating: None,
+            video: Some(video("cam", None)),
+            presentation: Some(video("screen", Some(-9))),
+            paid_stars_total: None,
+        };
+        let told = participant(&person.into(), &HashMap::from([(11, "Ada".to_string())]));
+        assert_eq!((told["name"].as_str(), told["source"].as_i64(), told["videoJoined"].as_bool()), (Some("Ada"), Some(-5), Some(true)));
+        assert_eq!(told["video"], json!({ "endpoint": "cam", "paused": false, "audioSource": null, "sourceGroups": [{ "semantics": "SIM", "sources": [1, -2, 3] }] }));
+        assert_eq!(told["presentation"]["audioSource"], json!(-9));
+    }
+
+    #[test]
+    fn the_transport_in_a_reply_is_the_one_asked_about() {
+        let one = |presentation, data: &str| tl::enums::Update::GroupCallConnection(tl::types::UpdateGroupCallConnection { presentation, params: tl::types::DataJson { data: data.into() }.into() });
+        let reply = || tl::types::Updates { updates: vec![one(true, "screen"), one(false, "call")], users: vec![], chats: vec![], date: 0, seq: 0 }.into();
+        assert_eq!(connection_in(reply(), false).as_deref(), Some("call"));
+        assert_eq!(connection_in(reply(), true).as_deref(), Some("screen"));
+        assert_eq!(connection_in(tl::enums::Updates::TooLong, true), None);
     }
 }
