@@ -76,7 +76,7 @@ pub struct CryptoSession {
 /// Turns an account id (`matrix:@alice:example.org`) into a filesystem-safe
 /// directory name - `@`/`:` aren't valid on every filesystem this could
 /// run on.
-fn sanitize_account_id(account_id: &str) -> String {
+pub(super) fn sanitize_account_id(account_id: &str) -> String {
     account_id.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect()
 }
 
@@ -116,6 +116,55 @@ fn is_wrong_device(e: &impl std::fmt::Display) -> bool {
         || said.contains("does not match the account in the constructor")
 }
 
+/// Takes out of a store the identities the library no longer reads: those with
+/// a cross-signing key that is not exactly one key. Answers with whose.
+///
+/// matrix-sdk-crypto before 0.20.1 accepted a master key with a second key
+/// beside the real one - put there by a homeserver, to be trusted in its place
+/// (RUSTSEC-2026-0699) - and stored it. 0.20.1 refuses it wherever it is read,
+/// the store included, and does so by failing the whole operation: the user's
+/// devices cannot be listed, and every `/keys/query` that asks about them
+/// fails for everybody else in it, for ever. So the row goes, and with it
+/// whatever trust was put in it; the identity is fetched afresh and starts
+/// unverified.
+///
+/// Only that. A row this cannot make sense of is the library's to judge.
+fn drop_malformed_identities(store_dir: &Path) -> Result<Vec<String>> {
+    let path = store_dir.join("matrix-sdk-crypto.sqlite3");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let db = rusqlite::Connection::open(&path).context("opening the store to look at its identities")?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    // Not there in a store that was never finished, or older than the table.
+    let there: bool = db.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'identity'", [], |row| row.get(0))?;
+    if !there {
+        return Ok(Vec::new());
+    }
+    let mut dropped = Vec::new();
+    let mut rows = db.prepare("SELECT user_id, data FROM identity")?;
+    let rows = rows.query_map([], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    for (user_id, data) in rows {
+        if identity_is_malformed(&data) {
+            db.execute("DELETE FROM identity WHERE user_id = ?1", [&user_id])?;
+            dropped.push(String::from_utf8_lossy(&user_id).into_owned());
+        }
+    }
+    Ok(dropped)
+}
+
+/// Whether a stored identity has a cross-signing key made of any number of
+/// keys but one. As the library writes it: `{"Own" | "Other": {"master_key":
+/// {"keys": {"ed25519:...": "..."}}, ...}}`, in MessagePack.
+fn identity_is_malformed(data: &[u8]) -> bool {
+    let Ok(stored) = rmp_serde::from_slice::<Value>(data) else { return false };
+    let Some(identity) = stored.as_object().and_then(|kinds| kinds.values().next()) else { return false };
+    ["master_key", "self_signing_key", "user_signing_key"]
+        .iter()
+        .filter_map(|which| identity[which]["keys"].as_object())
+        .any(|keys| keys.len() != 1)
+}
+
 impl CryptoSession {
     /// Opens (or creates) this account's own crypto store directory under
     /// `<data_dir>/matrix-crypto/<sanitized account id>/` - mirrors the
@@ -127,6 +176,14 @@ impl CryptoSession {
     pub async fn open(data_dir: &Path, account_id: &str, user_id: &UserId, device_id: &DeviceId) -> Result<Self> {
         let dir = data_dir.join("matrix-crypto").join(sanitize_account_id(account_id));
         tokio::fs::create_dir_all(&dir).await.context("creating matrix crypto store directory")?;
+        let dropped = {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || drop_malformed_identities(&dir)).await.context("checking the store's identities")?
+        };
+        let dropped = dropped.unwrap_or_else(|e| {
+            tracing::warn!("matrix crypto: could not check the identities in {}: {e:#}", dir.display());
+            Vec::new()
+        });
         let store = SqliteCryptoStore::open(&dir, None).await.context("opening matrix crypto store")?;
         let machine = match OlmMachineBuilder::new(user_id, device_id).with_crypto_store(store).build().await {
             Ok(machine) => machine,
@@ -155,6 +212,10 @@ impl CryptoSession {
             }
             Err(e) => return Err(e).context("initializing OlmMachine"),
         };
+        if !dropped.is_empty() {
+            tracing::warn!("matrix crypto: removed the stored signing identity of {} - it held more than one key; asking the server again", dropped.join(", "));
+            machine.mark_all_tracked_users_as_dirty().await.context("asking for the removed identities again")?;
+        }
         Ok(Self { machine, outgoing_lock: AsyncMutex::new(()) })
     }
 

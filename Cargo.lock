@@ -5297,6 +5297,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "resvg",
+ "rmp-serde",
  "rqrr",
  "ruma-client-api",
  "ruma-common",

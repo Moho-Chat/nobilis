@@ -158,6 +158,8 @@ ruma-common = "=0.21.0"
 ruma-client-api = "=0.26.0"
 ruma-events = "=0.36.0"
 js_int = "=0.2.2"
+# The format matrix-sdk-sqlite keeps an identity in; read once at opening, see crypto.rs `drop_malformed_identities`.
+rmp-serde = "1.3"
 # Discord voice is this crate's own connection (backend/discord/voiceconn.rs):
 # cpal for the sound devices, opus2 for the codec. Songbird carried calls until
 # they needed video, which it never asks Discord for.
