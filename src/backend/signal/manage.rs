@@ -87,6 +87,18 @@ fn wire_role(admin: bool) -> i32 {
     }
 }
 
+/// The most people a group holds, the invited ones among them. Signal's clients read this from the server's settings
+/// (`global.groupsv2.groupSizeHardLimit`) and take 1001 when it says nothing, which is what the server has.
+const GROUP_SIZE: usize = 1001;
+
+/// Whether a group of `size` can take `more` people, in words when it cannot.
+pub fn fits(size: usize, more: usize) -> Result<(), String> {
+    if size + more > GROUP_SIZE {
+        return Err(format!("A Signal group holds at most {GROUP_SIZE} people"));
+    }
+    Ok(())
+}
+
 /// Whether the account may make this edit at all, in words when it may not: Signal's server would refuse it, and a
 /// refusal in a person's words is better than one in the server's.
 pub fn allowed(group: &Group, own: &Aci, edit: &Edit) -> Result<(), String> {
@@ -99,6 +111,7 @@ pub fn allowed(group: &Group, own: &Aci, edit: &Edit) -> Result<(), String> {
     match edit {
         Edit::Rename(_) | Edit::Describe(_) | Edit::Picture(_) | Edit::Timer(_) if attributes_by_admins && !admin => Err("Only an admin can change this group's details".to_string()),
         Edit::Add(_) if members_by_admins && !admin => Err("Only an admin can add people to this group".to_string()),
+        Edit::Add(who) => fits(group.members.len() + group.pending_members.len(), who.len()),
         Edit::Remove(_) | Edit::Ban(_) | Edit::Unban(_) | Edit::Admin(..) | Edit::Approve(..) | Edit::Link(_) | Edit::ResetLink | Edit::DetailsRights(_) | Edit::AddRights(_) | Edit::AnnouncementsOnly(_) if !admin => {
             Err("Only an admin can do that".to_string())
         }
@@ -275,6 +288,9 @@ mod tests {
         assert!(allowed(&g, &aci(2), &Edit::Leave).is_ok());
         assert!(allowed(&group(vec![member(1, true)]), &aci(1), &Edit::Leave).is_ok(), "alone, the last admin may go");
         assert!(allowed(&g, &aci(1), &Edit::Rename("  ".into())).is_err());
+        let people = |n: usize| Edit::Add(vec![(Uuid::from(aci(9)), true); n]);
+        assert!(allowed(&g, &aci(1), &people(999)).is_ok());
+        assert!(allowed(&g, &aci(1), &people(1000)).unwrap_err().contains("1001"), "more than a group holds");
     }
 
     #[test]

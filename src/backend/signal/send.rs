@@ -940,6 +940,7 @@ pub async fn create_group(state: &AppState, account_id: &str, title: &str, membe
         });
     }
     let members = ids;
+    super::manage::fits(1, members.len())?;
     let (done, answer) = oneshot::channel();
     handle.commands.send(Command::CreateGroup { title: title.to_string(), members, done }).map_err(|_| "that Signal account is not connected".to_string())?;
     let key = wait(answer, Duration::from_secs(120)).await?;
