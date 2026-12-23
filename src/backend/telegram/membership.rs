@@ -62,7 +62,10 @@ pub async fn join(state: &AppState, account_id: &str, input: &str) -> Result<(),
     let handle = state.runtime.telegram_handle(account_id).ok_or_else(|| "that Telegram account is not connected".to_string())?;
     match target {
         Target::Invite(hash) => {
-            handle.client.invoke(&tl::functions::messages::ImportChatInvite { hash }).await.map_err(|e| match &e {
+            let joined = handle.client.invoke(&tl::functions::messages::ImportChatInvite { hash }).await.map(drop);
+            // Already in it: there is nothing to refuse, only its conversation to show.
+            let joined = joined.or_else(|e| if e.is("USER_ALREADY_PARTICIPANT") { Ok(()) } else { Err(e) });
+            joined.map_err(|e| match &e {
                 grammers_client::InvocationError::Rpc(r) if r.name == "INVITE_HASH_EXPIRED" || r.name == "INVITE_HASH_INVALID" => "That invite link is no longer valid".to_string(),
                 grammers_client::InvocationError::Rpc(r) if r.name == "INVITE_REQUEST_SENT" => "Your request to join was sent: an administrator has to accept it".to_string(),
                 _ => explain(&e),
@@ -109,7 +112,14 @@ pub async fn leave(state: &AppState, buffer: &Buffer) -> Result<(), String> {
         }
         _ => {
             // History is deleted from this account's side only; the other person keeps theirs.
-            handle.client.invoke(&tl::functions::messages::DeleteHistory { just_clear: false, revoke: false, peer: peer.into(), max_id: 0, min_date: None, max_date: None }).await.map_err(|e| explain(&e))?;
+            // A long one goes in parts: Telegram says when there is more.
+            for _ in 0..100 {
+                let tl::enums::messages::AffectedHistory::History(done) =
+                    handle.client.invoke(&tl::functions::messages::DeleteHistory { just_clear: false, revoke: false, peer: peer.into(), max_id: 0, min_date: None, max_date: None }).await.map_err(|e| explain(&e))?;
+                if done.offset <= 0 {
+                    break;
+                }
+            }
         }
     }
     Ok(())

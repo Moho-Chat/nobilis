@@ -54,12 +54,18 @@ async fn topic_page(
     Ok(found.into_iter().flatten().collect())
 }
 
+/// The date to ask for what came before a time. Telegram leaves the date itself out, and several messages can share a
+/// second (an album does), so the page starts with that second again.
+fn before_date(before: Option<i64>) -> Option<i32> {
+    before.filter(|t| *t > 0).map(|t| t.saturating_add(1).min(i64::from(i32::MAX)) as i32)
+}
+
 async fn read(state: &AppState, buffer: &Buffer, before: Option<i64>) -> Result<usize> {
     let handle = state.runtime.telegram_handle(&buffer.account_id).ok_or_else(|| anyhow!("this Telegram account is not connected"))?;
     let peer = buffer.remote_id.as_deref().and_then(peers::peer_id_of).ok_or_else(|| anyhow!("this is not a Telegram conversation"))?;
     let peer = handle.session.peer_ref(peer).await.ok().flatten().ok_or_else(|| anyhow!("Telegram has not told this account about that conversation yet"))?;
     if let Some(topic) = topics::topic_of_buffer(buffer) {
-        let date = before.filter(|t| *t > 0).map(|t| t.clamp(0, i64::from(i32::MAX)) as i32).unwrap_or(0);
+        let date = before_date(before).unwrap_or(0);
         let got = topic_page(&handle, peer, topic, 0, date, 0, PAGE as i32).await?;
         let count = got.len();
         for message in &got {
@@ -68,8 +74,8 @@ async fn read(state: &AppState, buffer: &Buffer, before: Option<i64>) -> Result<
         return Ok(count);
     }
     let mut iter = handle.client.iter_messages(peer).limit(PAGE);
-    if let Some(ts) = before.filter(|t| *t > 0) {
-        iter = iter.offset_date(ts.clamp(0, i64::from(i32::MAX)) as i32);
+    if let Some(date) = before_date(before) {
+        iter = iter.offset_date(date);
     }
     let mut got = Vec::new();
     while let Some(message) = iter.next().await.map_err(|e| anyhow!("{e}"))? {
@@ -156,4 +162,17 @@ pub async fn newer(state: &AppState, buffer: &Buffer, msg_id: &str) -> Result<us
         count += 1;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolling_back_asks_again_for_the_second_it_stopped_in() {
+        assert_eq!(before_date(None), None);
+        assert_eq!(before_date(Some(0)), None);
+        assert_eq!(before_date(Some(1_790_000_000)), Some(1_790_000_001));
+        assert_eq!(before_date(Some(i64::MAX)), Some(i32::MAX));
+    }
 }

@@ -261,6 +261,17 @@ pub fn sort_of(name: &str) -> Sort {
     }
 }
 
+/// Telegram's limit on a picture sent as one. A larger one is sent as a file, which it takes.
+const PHOTO_MAX: u64 = 10 * 1024 * 1024;
+
+/// The same, for a file of this size.
+fn sort_with(name: &str, size: u64) -> Sort {
+    match sort_of(name) {
+        Sort::Photo if size > PHOTO_MAX => Sort::Other,
+        sort => sort,
+    }
+}
+
 async fn upload(client: &grammers_client::Client, path: &str, base: u64, total: u64, report: &(dyn Fn(u64, u64) + Send + Sync)) -> Result<(Uploaded, String), String> {
     let file = tokio::fs::File::open(path).await.map_err(|e| format!("could not read {path}: {e}"))?;
     let size = file.metadata().await.map_err(|e| e.to_string())?.len();
@@ -309,8 +320,9 @@ pub async fn send_files(state: &AppState, buffer: &Buffer, caption: &str, files:
     let mut base = 0u64;
     for (path, spoiler) in files {
         let (up, name) = upload(&handle.client, path, base, total, &report).await?;
-        base += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        uploaded.push((up, sort_of(&name), *spoiler));
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        base += size;
+        uploaded.push((up, sort_with(&name, size), *spoiler));
     }
     if let Some(p) = progress {
         p.at(Phase::Waiting, total as usize, "Telegram");
@@ -386,6 +398,9 @@ mod tests {
         assert_eq!(sort_of("clip.mp4"), Sort::Video);
         assert_eq!(sort_of("report.pdf"), Sort::Other);
         assert_eq!(sort_of("noextension"), Sort::Other);
+        assert_eq!(sort_with("Holiday.JPG", PHOTO_MAX), Sort::Photo);
+        assert_eq!(sort_with("Holiday.JPG", PHOTO_MAX + 1), Sort::Other, "too large for a picture");
+        assert_eq!(sort_with("clip.mp4", PHOTO_MAX + 1), Sort::Video);
         // A GIF is sent as a file so Telegram keeps it moving.
         assert_eq!(sort_of("cat.gif"), Sort::Other);
     }

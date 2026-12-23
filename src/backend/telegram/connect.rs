@@ -181,7 +181,16 @@ async fn stay(state: &AppState, config: &TelegramAccountConfig, account_id: &str
     let mut presence = tokio::time::interval(super::account::ONLINE_EVERY);
     loop {
         tokio::select! {
-            _ = presence.tick() => super::account::apply_presence(state, account_id, &handle).await,
+            _ = presence.tick() => {
+                // Said every so often, so it is also where a session ended from another device is found out: Telegram
+                // stops sending updates then, and says nothing.
+                if let Err(e) = super::account::apply_presence(state, account_id, &handle).await {
+                    if let ending @ Ending::SignInAgain(_) = classify(&e) {
+                        let _ = stream.sync_update_state().await;
+                        return Ok(ending);
+                    }
+                }
+            }
             _ = save.tick() => {
                 if let Err(e) = link.session.save_if_dirty() {
                     tracing::warn!("telegram[{account_id}]: saving the session: {e:#}");

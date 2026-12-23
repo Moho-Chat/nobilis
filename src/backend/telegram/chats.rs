@@ -126,8 +126,12 @@ pub async fn create(state: &AppState, account_id: &str, title: &str, broadcast: 
     .ok_or_else(|| "Telegram made the chat but did not say which it is".to_string())?;
     let peer = grammers_client::peer::Peer::from_raw(&handle.client, chat);
     let peer_ref = peer.to_ref().await.ok().flatten().ok_or_else(|| "Telegram did not say how to reach the new chat".to_string())?;
-    let note = if names_in(members).is_empty() { None } else { add_to(&handle, peer_ref, &names_in(members)).await? };
-    dialogs::sync(state, account_id, &handle).await.map_err(|e| e.to_string())?;
+    // The chat is there from here on. What goes wrong after is a note, not a failure: told that it failed, somebody
+    // would make another.
+    let note = if names_in(members).is_empty() { None } else { add_to(&handle, peer_ref, &names_in(members)).await.unwrap_or_else(|e| Some(format!("It was made, but nobody was added: {e}"))) };
+    if let Err(e) = dialogs::sync(state, account_id, &handle).await {
+        tracing::warn!("telegram[{account_id}]: reading the conversations after making one: {e:#}");
+    }
     let buffer = peers::buffer_for(state, account_id, &peer);
     Ok(json!({ "bufferId": buffer.id, "note": note }))
 }
@@ -181,6 +185,66 @@ pub async fn info(state: &AppState, buffer: &Buffer) -> Result<Value, String> {
         "slowMode": slow.unwrap_or(0),
         "membersMaySend": default_send,
     }))
+}
+
+/// What a chat denies its ordinary members.
+fn rights_of(chat: &tl::enums::Chat) -> Option<tl::types::ChatBannedRights> {
+    let rights = match chat {
+        tl::enums::Chat::Chat(c) => c.default_banned_rights.clone(),
+        tl::enums::Chat::Channel(c) => c.default_banned_rights.clone(),
+        _ => None,
+    }?;
+    let tl::enums::ChatBannedRights::Rights(rights) = rights;
+    Some(rights)
+}
+
+/// The same rights with sending allowed or not, and the rest (who may invite, pin, rename) left alone.
+fn with_sending(now: Option<tl::types::ChatBannedRights>, may: bool) -> tl::types::ChatBannedRights {
+    let no = !may;
+    let now = now.unwrap_or(tl::types::ChatBannedRights {
+        view_messages: false,
+        send_messages: false,
+        send_media: false,
+        send_stickers: false,
+        send_gifs: false,
+        send_games: false,
+        send_inline: false,
+        embed_links: false,
+        send_polls: false,
+        change_info: false,
+        invite_users: false,
+        pin_messages: false,
+        manage_topics: false,
+        send_photos: false,
+        send_videos: false,
+        send_roundvideos: false,
+        send_audios: false,
+        send_voices: false,
+        send_docs: false,
+        send_plain: false,
+        edit_rank: false,
+        manage_linked_peers: false,
+        send_reactions: false,
+        until_date: 0,
+    });
+    tl::types::ChatBannedRights {
+        send_messages: no,
+        send_media: no,
+        send_stickers: no,
+        send_gifs: no,
+        send_games: no,
+        send_inline: no,
+        embed_links: no,
+        send_polls: no,
+        send_photos: no,
+        send_videos: no,
+        send_roundvideos: no,
+        send_audios: no,
+        send_voices: no,
+        send_docs: no,
+        send_plain: no,
+        ..now
+    }
 }
 
 /// Whether ordinary members may send messages, from the chat's default rights.
@@ -285,32 +349,12 @@ pub async fn change(state: &AppState, buffer: &Buffer, action: &str, params: &Va
         // Whether ordinary members may write; everything else they may do is left as it was.
         "membersMaySend" => {
             let may = params.get("may").and_then(|v| v.as_bool()).unwrap_or(true);
-            let rights = tl::types::ChatBannedRights {
-                view_messages: false,
-                send_messages: !may,
-                send_media: !may,
-                send_stickers: !may,
-                send_gifs: !may,
-                send_games: !may,
-                send_inline: !may,
-                embed_links: !may,
-                send_polls: !may,
-                change_info: true,
-                invite_users: false,
-                pin_messages: true,
-                manage_topics: true,
-                send_photos: !may,
-                send_videos: !may,
-                send_roundvideos: !may,
-                send_audios: !may,
-                send_voices: !may,
-                send_docs: !may,
-                send_plain: !may,
-                edit_rank: false,
-                manage_linked_peers: false,
-                send_reactions: false,
-                until_date: 0,
+            let resolved = handle.client.resolve_peer(peer).await.map_err(|e| explain(&e))?;
+            let now = match &resolved {
+                grammers_client::peer::Peer::Group(g) => rights_of(&g.raw),
+                _ => None,
             };
+            let rights = with_sending(now, may);
             handle
                 .client
                 .invoke(&tl::functions::messages::EditChatDefaultBannedRights { peer: peer.into(), banned_rights: rights.into() })
@@ -343,6 +387,16 @@ mod tests {
         assert_eq!(checked_about(""), Ok(String::new()), "an empty description takes it off");
         assert!(checked_about(&"é".repeat(256)).is_err());
         assert!(checked_about(&"é".repeat(255)).is_ok());
+    }
+
+    #[test]
+    fn closing_a_chat_to_members_leaves_their_other_rights_alone() {
+        let mut before = with_sending(None, true);
+        before.pin_messages = true;
+        let closed = with_sending(Some(before.clone()), false);
+        assert!(closed.send_messages && closed.send_plain && closed.send_photos && closed.pin_messages);
+        assert!(!closed.invite_users && !closed.change_info, "what members could do besides writing they still can");
+        assert_eq!(with_sending(Some(closed), true), before);
     }
 
     #[test]
