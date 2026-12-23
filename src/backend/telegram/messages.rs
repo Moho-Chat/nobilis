@@ -178,11 +178,45 @@ pub fn service_text(who: &str, action: &tl::enums::MessageAction) -> Option<Stri
         A::ScreenshotTaken => format!("{who} took a screenshot"),
         A::ContactSignUp => format!("{who} joined Telegram"),
         A::SetMessagesTtl(a) => if a.period == 0 { "Messages no longer disappear".to_string() } else { format!("Messages now disappear after {} seconds", a.period) },
-        A::PhoneCall(a) => format!("{who} {} call", if a.video { "had a video" } else { "had a voice" }),
+        // Which way it went is not in the action: `call_line` says it where that is known.
+        A::PhoneCall(a) => format!("{who} made a {} call", if a.video { "video" } else { "voice" }),
         A::TopicCreate(a) => format!("{who} created the topic \"{}\"", a.title),
         A::Empty => return None,
         _ => format!("{who} did something Telegram describes in a way moho does not show yet"),
     })
+}
+
+/// How long something took, in words: "45 seconds", "2 minutes 5 seconds", "1 hour 3 minutes".
+pub fn for_how_long(seconds: i32) -> String {
+    let part = |n: i32, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    let parts: Vec<String> = [(h, "hour"), (m, "minute"), (if h > 0 { 0 } else { s }, "second")].into_iter().filter(|(n, _)| *n > 0).map(|(n, u)| part(n, u)).collect();
+    if parts.is_empty() { part(seconds, "second") } else { parts.join(" ") }
+}
+
+/// A call as the history keeps it: the line of text, and the card it is drawn as (an embed of kind "call": `title`
+/// what happened, `description` how long it was, `icon` a Material Symbols name, `target` "voice" or "video", which
+/// is what calling back makes).
+pub fn call_line(call: &tl::types::MessageActionPhoneCall, outgoing: bool) -> (String, crate::model::Embed) {
+    use tl::enums::PhoneCallDiscardReason as R;
+    let kind = if call.video { "video" } else { "voice" };
+    let lasted = call.duration.filter(|d| *d > 0).map(for_how_long);
+    let way = if outgoing { "Outgoing" } else { "Incoming" };
+    let (title, icon) = match (&call.reason, outgoing) {
+        (Some(R::Missed), false) => (format!("Missed {kind} call"), if call.video { "missed_video_call" } else { "phone_missed" }),
+        (Some(R::Missed), true) => (format!("Outgoing {kind} call, not answered"), "call_made"),
+        (Some(R::Busy), false) => (format!("Declined {kind} call"), "call_end"),
+        (Some(R::Busy), true) => (format!("Outgoing {kind} call, declined"), "call_end"),
+        (Some(R::MigrateConferenceCall(_)), _) => (format!("{way} {kind} call, which became a group call"), "groups"),
+        (Some(R::Disconnect), _) if lasted.is_none() => (format!("{way} {kind} call, could not connect"), "call_end"),
+        _ => (format!("{way} {kind} call"), if outgoing { "call_made" } else { "call_received" }),
+    };
+    let body = match &lasted {
+        Some(lasted) => format!("{title}, {lasted}"),
+        None => title.clone(),
+    };
+    let card = crate::model::Embed { title: Some(title), description: lasted, kind: Some("call".to_string()), icon: Some(icon.to_string()), target: Some(kind.to_string()), ..Default::default() };
+    (body, card)
 }
 
 /// A person's name, for a line that says who did something.
@@ -240,8 +274,17 @@ pub fn record_in(state: &AppState, account_id: &str, own: &Own, message: &Messag
     let id = message.id().to_string();
 
     if let Some(action) = message.action() {
-        let Some(text) = service_text(&from, action) else { return false };
-        return state.runtime.record_message_at(state, account_id, &buffer.name, &buffer.kind, "Telegram", &text, false, "system", None, Some(id), false, None, Vec::new(), Vec::new(), None, Some(ts), None, None);
+        let (text, cards) = match action {
+            tl::enums::MessageAction::PhoneCall(call) => {
+                let (text, card) = call_line(call, outgoing);
+                (text, vec![card])
+            }
+            action => {
+                let Some(text) = service_text(&from, action) else { return false };
+                (text, Vec::new())
+            }
+        };
+        return state.runtime.record_message_at(state, account_id, &buffer.name, &buffer.kind, "Telegram", &text, false, "system", None, Some(id), false, None, cards, Vec::new(), None, Some(ts), None, None);
     }
 
     let topic_only = matches!(&message.raw, tl::enums::Message::Message(m) if m.reply_to.as_ref().is_some_and(is_topic_root));
@@ -483,5 +526,25 @@ mod tests {
         assert_eq!(service_text("Ann", &title).as_deref(), Some("Ann changed the title to \"Lunch\""));
         assert_eq!(service_text("Ann", &tl::enums::MessageAction::PinMessage).as_deref(), Some("Ann pinned a message"));
         assert_eq!(service_text("Ann", &tl::enums::MessageAction::Empty), None);
+    }
+
+    #[test]
+    fn a_call_in_the_history_says_how_it_went() {
+        use tl::enums::PhoneCallDiscardReason as R;
+        let line = |outgoing: bool, video: bool, reason: Option<R>, duration: Option<i32>| {
+            let (body, card) = call_line(&tl::types::MessageActionPhoneCall { video, call_id: 1, reason, duration }, outgoing);
+            assert_eq!((card.kind.as_deref(), card.target.as_deref()), (Some("call"), Some(if video { "video" } else { "voice" })));
+            assert_eq!(card.description.is_some(), duration.is_some());
+            (body, card.icon.unwrap())
+        };
+        assert_eq!(line(false, false, Some(R::Missed), None), ("Missed voice call".into(), "phone_missed".into()));
+        assert_eq!(line(false, true, Some(R::Missed), None), ("Missed video call".into(), "missed_video_call".into()));
+        assert_eq!(line(true, false, Some(R::Missed), None).0, "Outgoing voice call, not answered");
+        assert_eq!(line(false, false, Some(R::Busy), None).0, "Declined voice call");
+        assert_eq!(line(true, true, Some(R::Busy), None).0, "Outgoing video call, declined");
+        assert_eq!(line(true, false, Some(R::Hangup), Some(125)), ("Outgoing voice call, 2 minutes 5 seconds".into(), "call_made".into()));
+        assert_eq!(line(false, true, None, Some(3661)).0, "Incoming video call, 1 hour 1 minute");
+        assert_eq!(line(false, false, Some(R::Disconnect), None).0, "Incoming voice call, could not connect");
+        assert_eq!((for_how_long(0), for_how_long(1), for_how_long(60)), ("0 seconds".into(), "1 second".into(), "1 minute".into()));
     }
 }
