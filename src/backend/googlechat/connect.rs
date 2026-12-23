@@ -53,7 +53,8 @@ async fn run_with_retry(state: &AppState, account_id: &str) {
         let started = Instant::now();
         let detail = match run_once(state, &config, account_id).await {
             Ok(Ending::SignedOut) => return signed_out(state, account_id),
-            Err(e) if e.is_signed_out() => return signed_out(state, account_id),
+            // Everything that fails in there asks about the account itself.
+            Err(e) if e.account_refused() => return signed_out(state, account_id),
             Ok(Ending::Closed(why)) => why,
             Err(e) => {
                 tracing::warn!("googlechat[{account_id}]: {e}");
