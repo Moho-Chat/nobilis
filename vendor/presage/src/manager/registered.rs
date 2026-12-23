@@ -15,7 +15,7 @@ use libsignal_service::{
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
     groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
-    messagepipe::{Incoming, MessagePipe, ServiceCredentials},
+    messagepipe::{Acknowledgement, Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, Uuid},
     profile_cipher::ProfileCipher,
     proto::{
@@ -671,7 +671,9 @@ impl<S: Store> Manager<S, Registered> {
         timestamp: u64,
     ) -> Result<(Option<crate::model::groups::Group>, libsignal_service::proto::GroupChange), Error<S::Error>> {
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
-        let before = upsert_group(&self.store, &mut groups_manager, &master_key, &0)
+        // The group as the server has it now: a change is made to one revision, and is refused when that is not the
+        // newest (somebody else's change that has not reached this device yet).
+        let before = upsert_group(&self.store, &mut groups_manager, &master_key, &u32::MAX)
             .await?
             .ok_or(Error::UnknownGroup)?;
         let secret_params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key));
@@ -691,6 +693,43 @@ impl<S: Store> Manager<S, Registered> {
             .after_group_change(&mut groups_manager, master_key, Some(&before), signed.clone(), timestamp)
             .await?;
         Ok((after, signed))
+    }
+
+    /// moho: accepts an invitation to a group: the account, listed as invited (by its ACI, or by its number's PNI when
+    /// `by_pni`), becomes a member by presenting its profile key credential, as Signal-Android's
+    /// `GroupsV2Operations.createAcceptInviteChange` and `createAcceptPniInviteChange` build it.
+    pub async fn accept_group_invitation(
+        &mut self,
+        master_key: [u8; 32],
+        by_pni: bool,
+        timestamp: u64,
+    ) -> Result<(Option<crate::model::groups::Group>, libsignal_service::proto::GroupChange), Error<S::Error>> {
+        use libsignal_service::proto::group_change::{actions, Actions};
+        let own = self.state.data.service_ids.aci();
+        let credential = self
+            .profile_key_credential(own)
+            .await?
+            .ok_or(Error::GroupChange("this account's own profile key is not known".into()))?;
+        let params = self.state.service_configuration().zkgroup_server_public_params;
+        self.change_group(
+            master_key,
+            |operations, _| {
+                let presentation = operations.create_member_presentation(&params, &credential);
+                let mut change = Actions::default();
+                if by_pni {
+                    change.promote_members_pending_pni_aci_profile_key.push(
+                        actions::PromoteMemberPendingPniAciProfileKeyAction { presentation, ..Default::default() },
+                    );
+                } else {
+                    change.promote_members_pending_profile_key.push(
+                        actions::PromoteMemberPendingProfileKeyAction { presentation, ..Default::default() },
+                    );
+                }
+                Ok(change)
+            },
+            timestamp,
+        )
+        .await
     }
 
     /// moho: puts a picture up as a group's avatar (encrypted with the group's key, uploaded to the CDN), and answers the
@@ -1006,6 +1045,9 @@ impl<S: Store> Manager<S, Registered> {
             message_sender: MessageSender<AciStore>,
             account_entropy_pool: Option<AccountEntropyPool>,
             registration_type: RegistrationType,
+            /// moho: the envelope handled last, acknowledged when the next one is asked for: by then it has been decrypted,
+            /// saved, and dealt with by whoever reads this stream.
+            unacknowledged: Option<Acknowledgement>,
         }
 
         let identified_push_service = self.identified_push_service();
@@ -1058,6 +1100,7 @@ impl<S: Store> Manager<S, Registered> {
             message_sender: self.new_message_sender().await?,
             account_entropy_pool: self.account_entropy_pool().await?,
             registration_type: self.registration_type(),
+            unacknowledged: None,
         };
 
         debug!("starting to consume incoming message stream");
@@ -1065,8 +1108,12 @@ impl<S: Store> Manager<S, Registered> {
         let incoming_messages_stream = futures::stream::unfold(init, |mut state| {
             async move {
                 loop {
+                    if let Some(handled) = state.unacknowledged.take() {
+                        handled.acknowledge();
+                    }
                     match state.encrypted_messages.next().await {
-                        Some(Ok(Incoming::Envelope(envelope))) => {
+                        Some(Ok(Incoming::Envelope(envelope, acknowledgement))) => {
+                            state.unacknowledged = Some(acknowledgement);
                             let envelope = {
                                 // the permit is released at the end of the block (impl Drop)
                                 match envelope.parse_destination_service_id() {
@@ -1377,7 +1424,7 @@ impl<S: Store> Manager<S, Registered> {
                                         // there's two things to implement: the group metadata (fetched from HTTP API)
                                         // and the group changes, which are part of the protobuf messages
                                         // this means we kinda need our own internal representation of groups inside of presage?
-                                        if let Ok(Some(group)) = upsert_group(
+                                        if let Ok(Some(_)) = upsert_group(
                                             &state.store,
                                             &mut state.groups_manager,
                                             master_key_bytes,
@@ -1385,7 +1432,7 @@ impl<S: Store> Manager<S, Registered> {
                                         )
                                         .await
                                         {
-                                            trace!(?group, "upserted group");
+                                            trace!("upserted group");
                                         }
                                     }
 
@@ -1912,7 +1959,9 @@ impl<S: Store> Manager<S, Registered> {
                 *timer = store_expire_timer.and_then(|(t, _)| if t == 0 { None } else { Some(t) });
                 *version = Some(store_expire_timer.map(|(_, v)| v).unwrap_or_default());
             } else {
-                *version = Some(store_expire_timer.map(|(_, v)| v).unwrap_or_default() + 1);
+                // moho: never below the version the caller gave, which it also keeps in the store.
+                let next = store_expire_timer.map(|(_, v)| v).unwrap_or_default() + 1;
+                *version = Some(version.unwrap_or_default().max(next));
             }
         }
     }
@@ -2485,7 +2534,7 @@ async fn upsert_group<S: Store>(
 ) -> Result<Option<Group>, Error<S::Error>> {
     let upsert_group = match store.group(master_key_bytes.try_into()?).await {
         Ok(Some(group)) => {
-            debug!(group_name =% group.title, "loaded group from local db");
+            debug!("loaded group from local db");
             group.revision < *revision
         }
         Ok(None) => true,
@@ -2679,7 +2728,13 @@ async fn save_message<S: Store>(
                     ..
                 } => {
                     // replace an existing message by an empty NullMessage
-                    if let Some(mut existing_msg) = store.message(&thread, *ts).await? {
+                    // moho: only its author can take a message back; upstream let anybody in a group blank the kept
+                    // copy of another member's.
+                    if let Some(mut existing_msg) = store
+                        .message(&thread, *ts)
+                        .await?
+                        .filter(|m| m.metadata.sender == message.metadata.sender)
+                    {
                         existing_msg.metadata.sender = Aci::from(Uuid::nil()).into();
                         existing_msg.body = NullMessage::default().into();
                         store.save_message(&thread, existing_msg).await?;
@@ -2767,16 +2822,16 @@ async fn save_message<S: Store>(
             None
         }
         ContentBody::ReceiptMessage(_) => Some(message),
-        ContentBody::TypingMessage(msg) => {
-            debug!(?msg, "skipping saving typing message");
+        ContentBody::TypingMessage(_) => {
+            debug!("skipping saving typing message");
             None
         }
-        ContentBody::StoryMessage(msg) => {
-            debug!(?msg, "skipping story message");
+        ContentBody::StoryMessage(_) => {
+            debug!("skipping story message");
             None
         }
         ContentBody::EditMessage(msg) => {
-            debug!(?msg, "invalid edited");
+            debug!(target = ?msg.target_sent_timestamp, "invalid edited");
             None
         }
     };

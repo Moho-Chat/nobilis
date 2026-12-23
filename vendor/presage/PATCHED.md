@@ -42,6 +42,12 @@ What is changed, and nothing else:
 - `src/manager/registered.rs`: `call_link_auth_credentials` and `create_call_link_credential` (call links).
 - `src/errors.rs`: `Error::GroupChange`, a refusal in words.
 - `src/manager/registered.rs`: the identified websocket asks for stories (`X-Signal-Receive-Stories: true`).
+- `src/manager/registered.rs`: an envelope is acknowledged when the caller asks for the next one, so after it was
+  decrypted, saved and handled (see the service crate's `Acknowledgement`); upstream has it acknowledged on reading.
+- `src/manager/registered.rs`: `restore_thread_timer` never lowers a disappearing-messages timer's version, and a
+  "delete" only blanks a stored message whose sender is who asks (upstream looks at the time alone).
+- `src/manager/registered.rs`: `change_group` reads the group from the server first, so a change is made to what the
+  group is now; `accept_group_invitation` (by the account's id, or by its number's).
 - `Cargo.toml`: reqwest's `socks` feature; the dev-dependencies are dropped (they named sibling crates of the
   upstream workspace that are not copied).
 

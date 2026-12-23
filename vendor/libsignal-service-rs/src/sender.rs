@@ -1145,8 +1145,8 @@ where
             ContentBody::DataMessage(m) => (Some(m), None, None),
             ContentBody::EditMessage(m) => (None, Some(m), None),
             ContentBody::StoryMessage(m) => (None, None, Some(m)),
-            content_body => {
-                tracing::trace!(?content_body, "not syncing to self");
+            _ => {
+                tracing::trace!("not syncing to self");
                 return None;
             },
         };
