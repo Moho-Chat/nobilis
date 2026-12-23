@@ -13,8 +13,9 @@
 //!   device: whoever can read the file can read the account's messages from now on, which is why it is created with the
 //!   mode set at creation and the directory closed to others (see `crate::secure`). It is not encrypted otherwise,
 //!   like the tokens in `accounts.toml`.
-//! - **Not the shared scrollback.** Signal messages are kept here and nowhere else, so that a disappearing message can
-//!   be removed in one place and nothing readable is left beside other services' history.
+//! - **Not the only copy.** What is drawn is in the daemon's shared scrollback like any service's messages; this file has
+//!   the message as Signal sent it, with the keys of its files. So a message that goes (deleted, or its time is up) is
+//!   taken from both, with its edits and its cached files, in one place: `expiry::erase`.
 //! - **Durable before acknowledged.** `synchronous = FULL`: a ratchet that advanced and was not written would make the
 //!   next message from that person undecryptable, so a write that returned has reached the disk.
 //! - **One connection behind a mutex.** SQLite work here is short and local; no `await` is held across the lock, so a
@@ -50,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-type Result<T> = std::result::Result<T, SignalStoreError>;
+pub type Result<T> = std::result::Result<T, SignalStoreError>;
 
 const REGISTRATION: &str = "registration";
 const SENDER_CERTIFICATE: &str = "sender_certificate";
@@ -138,6 +139,7 @@ impl SignalStore {
     }
 
     /// A store that lives in memory and is gone when it is dropped. For tests.
+    #[cfg(test)]
     pub fn open_in_memory(trust_new_identities: OnNewIdentity) -> Result<Self> {
         Self::init(Connection::open_in_memory()?, trust_new_identities)
     }
@@ -146,6 +148,8 @@ impl SignalStore {
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
+        // What is deleted is overwritten: a message that disappeared is not to be read out of the file's free pages.
+        conn.pragma_update_and_check(None, "secure_delete", true, |row| row.get::<_, i64>(0))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let store = Self { db: Arc::new(Mutex::new(conn)), trust_new_identities, changed: Arc::default() };
         store.migrate()?;
@@ -214,6 +218,21 @@ impl SignalStore {
 
     pub fn set_blob(&self, name: &str, value: &[u8]) -> Result<()> {
         self.write(|tx| kv_set(tx, &format!("moho:{name}"), value))
+    }
+
+    /// Forgets a small named value.
+    pub fn forget_blob(&self, name: &str) -> Result<()> {
+        self.write(|tx| kv_delete(tx, &format!("moho:{name}")))
+    }
+
+    /// The names of the values that begin with `prefix` and hold exactly `value`.
+    pub fn blobs_holding(&self, prefix: &str, value: &[u8]) -> Result<Vec<String>> {
+        let whole = format!("moho:{prefix}");
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT key FROM kv WHERE substr(key, 1, length(?1)) = ?1 AND value = ?2")?;
+            let rows = stmt.query_map(params![whole, value], |row| row.get::<_, String>(0))?;
+            Ok(rows.filter_map(|r| r.ok()).filter_map(|k| k.strip_prefix("moho:").map(String::from)).collect())
+        })
     }
 
     /// Moves everything the write-ahead log holds into the main file, so the file alone is the store and can be renamed.

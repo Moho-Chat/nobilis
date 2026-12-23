@@ -50,6 +50,17 @@ impl SignalStore {
         })
     }
 
+    /// Every one kept track of, due or not: carried over when the account is linked again and its file is a new one.
+    pub fn expiry_all(&self) -> Result<Vec<Expiry>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT buffer_id, msg_id, thread_remote, sent_ms, seconds, deadline FROM expiries")?;
+            let rows = stmt.query_map([], |row| {
+                Ok(Expiry { buffer_id: row.get(0)?, msg_id: row.get(1)?, thread_remote: row.get(2)?, sent_ms: row.get::<_, i64>(3)? as u64, seconds: row.get(4)?, deadline: row.get(5)? })
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
     /// Forgets one, because the message is gone.
     pub fn expiry_done(&self, buffer_id: &str, msg_id: &str) -> Result<()> {
         self.write(|tx| {
@@ -59,6 +70,7 @@ impl SignalStore {
     }
 
     /// How many are being kept track of.
+    #[cfg(test)]
     pub fn expiry_count(&self) -> Result<usize> {
         self.read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM expiries", [], |row| row.get::<_, i64>(0))? as usize))
     }

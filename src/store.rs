@@ -658,6 +658,7 @@ impl Store {
         tx.execute("DELETE FROM messages WHERE buffer_id = ?1", params![buffer_id])?;
         tx.execute("DELETE FROM matrix_reactions WHERE buffer_id = ?1", params![buffer_id])?;
         tx.execute("DELETE FROM live_cards WHERE buffer_id = ?1", params![buffer_id])?;
+        tx.execute("DELETE FROM message_edits WHERE buffer_id = ?1", params![buffer_id])?;
         tx.commit()?;
         Ok(bodies)
     }
@@ -690,6 +691,8 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute("DELETE FROM messages WHERE buffer_id = ?1 AND msg_id = ?2", params![buffer_id, msg_id])?;
         conn.execute("DELETE FROM message_expiry WHERE buffer_id = ?1 AND msg_id = ?2", params![buffer_id, msg_id])?;
+        // What it said before it was edited goes with it: a message taken back or expired is not to be read there.
+        conn.execute("DELETE FROM message_edits WHERE buffer_id = ?1 AND msg_id = ?2", params![buffer_id, msg_id])?;
         Ok(rows > 0)
     }
 
@@ -1428,6 +1431,7 @@ impl Store {
         let removed = conn.execute("DELETE FROM messages", [])?;
         conn.execute("DELETE FROM matrix_reactions", [])?;
         conn.execute("DELETE FROM live_cards", [])?;
+        conn.execute("DELETE FROM message_edits", [])?;
         // A full vacuum rather than the incremental one: this is one deliberate
         // act, and the point of it is the space.
         conn.execute_batch("VACUUM;")?;
@@ -1821,6 +1825,9 @@ mod tests {
         let history = s.edit_history("b", "m1").unwrap();
         assert_eq!(history.iter().map(|(b, _)| b.as_str()).collect::<Vec<_>>(), vec!["hi", "second"]);
         assert!(s.edit_history("b", "nope").unwrap().is_empty());
+        // Deleted, its earlier words are gone too.
+        s.delete_message("b", "m1").unwrap();
+        assert!(s.edit_history("b", "m1").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
