@@ -206,7 +206,7 @@ pub async fn start(state: &AppState, buffer: &Buffer, question: &str, answers: &
     let poll = build(question, answers, disclosed)?;
     let (handle, peer) = peer_for(state, buffer).await?;
     let media = tl::types::InputMediaPoll { poll: tl::enums::Poll::Poll(poll), correct_answers: None, attached_media: None, solution: None, solution_entities: None, solution_media: None };
-    let input = grammers_client::message::InputMessage::new().media(tl::enums::InputMedia::Poll(Box::new(media)));
+    let input = grammers_client::message::InputMessage::new().media(tl::enums::InputMedia::Poll(Box::new(media))).reply_to(super::topics::topic_to_name(buffer));
     let sent = handle.client.send_message(peer, input).await.map_err(|e| explain(&e))?;
     super::messages::record(state, &buffer.account_id, &handle.own, &sent);
     Ok(())

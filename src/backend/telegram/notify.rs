@@ -21,10 +21,18 @@ pub fn silent(settings: &tl::enums::PeerNotifySettings, now: i64) -> bool {
     s.mute_until.is_some_and(|until| i64::from(until) > now)
 }
 
+/// The conversation settings are about: a chat's, or a topic's in a group that has them.
+fn remote_of(peer: &tl::enums::NotifyPeer) -> Option<String> {
+    match peer {
+        tl::enums::NotifyPeer::Peer(p) => Some(peers::remote_id(PeerId::from(p.peer.clone()))),
+        tl::enums::NotifyPeer::NotifyForumTopic(t) => Some(super::topics::remote_of(&peers::remote_id(PeerId::from(t.peer.clone())), t.top_msg_id)),
+        _ => None,
+    }
+}
+
 /// A chat's settings changed (on another of the account's apps, or here): the buffer follows.
 pub fn changed(state: &AppState, account_id: &str, update: &tl::types::UpdateNotifySettings) {
-    let tl::enums::NotifyPeer::Peer(p) = &update.peer else { return };
-    let remote = peers::remote_id(PeerId::from(p.peer.clone()));
+    let Some(remote) = remote_of(&update.peer) else { return };
     let Some(buffer) = state.runtime.list_buffers().into_iter().find(|b| b.account_id == account_id && b.remote_id.as_deref() == Some(remote.as_str())) else { return };
     let level = level_of(silent(&update.notify_settings, chrono::Utc::now().timestamp()));
     state.runtime.set_notify_level(state, &buffer.id, level, level);
@@ -42,7 +50,11 @@ pub async fn set_muted(state: &AppState, buffer: &Buffer, muted: bool) -> Result
         stories_hide_sender: None,
         stories_sound: None,
     };
-    let peer = tl::enums::InputNotifyPeer::Peer(tl::types::InputNotifyPeer { peer: peer.into() });
+    // A topic is muted by itself: muting its group would silence every other topic too.
+    let peer: tl::enums::InputNotifyPeer = match super::topics::topic_of_buffer(buffer) {
+        Some(top_msg_id) => tl::types::InputNotifyForumTopic { peer: peer.into(), top_msg_id }.into(),
+        None => tl::types::InputNotifyPeer { peer: peer.into() }.into(),
+    };
     handle.client.invoke(&tl::functions::account::UpdateNotifySettings { peer, settings: settings.into() }).await.map_err(|e| explain(&e))?;
     let level = level_of(muted);
     state.runtime.set_notify_level(state, &buffer.id, level, level);
@@ -77,6 +89,15 @@ mod tests {
             stories_android_sound: None,
             stories_other_sound: None,
         })
+    }
+
+    #[test]
+    fn a_topics_settings_are_the_topics() {
+        let channel = tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 1234 });
+        let group = peers::remote_id(PeerId::from(channel.clone()));
+        assert_eq!(remote_of(&tl::types::NotifyPeer { peer: channel.clone() }.into()), Some(group.clone()));
+        assert_eq!(remote_of(&tl::types::NotifyForumTopic { peer: channel, top_msg_id: 45 }.into()), Some(format!("{group}:45")));
+        assert_eq!(remote_of(&tl::enums::NotifyPeer::NotifyUsers), None);
     }
 
     #[test]

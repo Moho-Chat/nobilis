@@ -171,6 +171,8 @@ fn buffer_in(state: &AppState, account_id: &str, peer: &Peer, topic: Option<i32>
         let remote = peers::remote_id(peer.id());
         return match (topic, post) {
             (Some(topic), _) => topics::buffer_for_topic(state, account_id, peer, topic, None),
+            // One number after a group with topics is a topic's, when it has a topic of that number.
+            (None, Some(post)) if topics::known(state, account_id, &remote, post) => topics::buffer_for_topic(state, account_id, peer, post, None),
             (None, Some(post)) => topics::holding(state, account_id, &remote, post).unwrap_or_else(|| topics::buffer_for_topic(state, account_id, peer, topics::GENERAL, None)),
             (None, None) => topics::buffer_for_topic(state, account_id, peer, topics::GENERAL, None),
         };

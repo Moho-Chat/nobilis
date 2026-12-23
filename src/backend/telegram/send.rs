@@ -84,7 +84,7 @@ pub async fn send(state: &AppState, buffer: &Buffer, body: &str, reply_to: Optio
     if super::secret_flow::is_secret(buffer) {
         return super::secret_flow::send_text(state, buffer, body, reply_to).await;
     }
-    if let Some(topic) = super::topics::topic_of_buffer(buffer) {
+    if let Some(topic) = super::topics::topic_to_name(buffer) {
         return send_in_topic(state, buffer, body, reply_to, topic).await;
     }
     let input = input_for(body)?;
@@ -294,7 +294,7 @@ pub async fn send_files(state: &AppState, buffer: &Buffer, caption: &str, files:
     }
     let (handle, peer) = peer_for(state, buffer).await?;
     // In a topic, a message with nothing to answer answers the topic's first message, which is how it is sent there.
-    let reply = reply_to.and_then(|id| id.parse::<i32>().ok()).or_else(|| super::topics::topic_of_buffer(buffer));
+    let reply = reply_to.and_then(|id| id.parse::<i32>().ok()).or_else(|| super::topics::topic_to_name(buffer));
     let total: u64 = files.iter().filter_map(|(p, _)| std::fs::metadata(p).ok().map(|m| m.len())).sum();
     if let Some(p) = progress {
         p.at(Phase::Preparing, total as usize, "Telegram");
@@ -356,7 +356,7 @@ pub async fn send_voice(state: &AppState, buffer: &Buffer, path: &std::path::Pat
     let none = |_: u64, _: u64| {};
     let (up, _) = upload(&handle.client, &path.to_string_lossy(), 0, 0, &none).await?;
     let voice = grammers_client::media::InputAudio::new(up).voice(true).duration(std::time::Duration::from_secs_f64(duration_secs.max(0.0))).mime_type("audio/ogg");
-    let sent = handle.client.send_message(peer, InputMessage::new().media(voice)).await.map_err(|e| explain(&e))?;
+    let sent = handle.client.send_message(peer, InputMessage::new().media(voice).reply_to(super::topics::topic_to_name(buffer))).await.map_err(|e| explain(&e))?;
     messages::record(state, &buffer.account_id, &handle.own, &sent);
     Ok(())
 }
