@@ -4762,6 +4762,11 @@ impl Runtime {
         self.slack_handles.lock().unwrap().get(account_id).cloned()
     }
 
+    /// Every connected Google Chat account.
+    pub fn all_googlechat_handles(&self) -> Vec<crate::backend::googlechat::Handle> {
+        self.googlechat_handles.lock().unwrap().values().cloned().collect()
+    }
+
     pub fn set_googlechat_handle(&self, account_id: &str, handle: crate::backend::googlechat::Handle) {
         self.googlechat_handles.lock().unwrap().insert(account_id.to_string(), handle);
     }

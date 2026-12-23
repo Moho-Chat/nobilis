@@ -3634,6 +3634,14 @@ pub async fn dispatch(
             }
         }
 
+        // Whether a call may be made for an account, and why not: its media would go around Tor or a proxy. Without an
+        // account the question is whether everything is routed. For a call the daemon has no part in (a Google Meet
+        // link, which main holds in a hidden page), so that it is refused here as every other is.
+        "callsAllowed" => {
+            let why = crate::net::route::router().call_refusal(p_str_opt(params, "accountId").unwrap_or(""));
+            (Some(serde_json::json!({ "allowed": why.is_none(), "reason": why })), None)
+        }
+
         // What is ringing right now. The daemon outlives any one window, so a
         // client that opens mid-call has missed the event that announced it
         // and would otherwise show nothing while the phone is still going.
@@ -3654,6 +3662,7 @@ pub async fn dispatch(
                 .chain(state.runtime.all_mattermost_handles().into_iter().flat_map(|h| backend::mattermost::calls::ringing(state, &h)))
                 .chain(state.runtime.all_fluxer_handles().into_iter().flat_map(|h| backend::fluxer::voice::ringing(state, &h)))
                 .chain(state.runtime.all_slack_handles().into_iter().flat_map(|h| backend::slack::huddles::ringing(state, &h)))
+                .chain(state.runtime.all_googlechat_handles().into_iter().flat_map(|h| backend::googlechat::calls::ringing(state, &h)))
                 .collect();
             (Some(Value::Array(calls)), None)
         }

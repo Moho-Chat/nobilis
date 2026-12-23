@@ -13,7 +13,7 @@ use super::api::Api;
 use super::channel::{Channel, End};
 use super::session::{GcError, Session};
 use super::world::{self, World};
-use super::{messages, pb, Group, Handle};
+use super::{calls, messages, pb, Group, Handle};
 use crate::accounts::GoogleChatAccountConfig;
 use crate::runtime::ConnState;
 use crate::state::AppState;
@@ -138,6 +138,7 @@ async fn run_once(state: &AppState, config: &GoogleChatAccountConfig, account_id
     for group in &groups {
         world::register(state, &handle, group, false);
     }
+    note_calls(state, &handle, &world_response);
     state.runtime.set_googlechat_handle(account_id, handle.clone());
     state.runtime.set_conn_state(state, account_id, ConnState::Connected, None);
     tracing::info!("googlechat[{account_id}]: connected ({} conversations)", groups.len());
@@ -224,7 +225,17 @@ async fn catch_up(state: &AppState, handle: &Handle) -> Result<(), GcError> {
             tracing::debug!("googlechat[{}]: catching up: {e:#}", handle.account_id);
         }
     }
+    note_calls(state, handle, &response);
     Ok(())
+}
+
+/// The calls the conversation list says are going on.
+fn note_calls(state: &AppState, handle: &Handle, response: &pb::PaginatedWorldResponse) {
+    for item in &response.world_items {
+        if let Some(group) = Group::from_pb(item.group_id.as_ref()) {
+            calls::note_payloads(state, handle, &group, &item.space_integration_payloads, None);
+        }
+    }
 }
 
 async fn handle_event(state: &AppState, handle: &Handle, event: pb::Event) {
@@ -249,6 +260,24 @@ async fn handle_event(state: &AppState, handle: &Handle, event: pb::Event) {
             let Some(msg_id) = deleted.message_id.as_ref().map(|m| m.message_id().to_string()).filter(|s| !s.is_empty()) else { return };
             if let Some(buffer) = world::buffer_of(state, &handle.account_id, &group) {
                 state.runtime.delete_message(state, &buffer.id, &msg_id);
+                calls::forget(state, handle, &group, &buffer.id, &msg_id);
+            }
+        }
+        // Of what a conversation is now, only its call and who may post: its name and description come with a message
+        // of their own.
+        Type::GroupUpdated(updated) => {
+            let Some(now) = updated.new else { return };
+            let Some(group) = Group::from_pb(now.group_id.as_ref()).or(group) else { return };
+            calls::note_payloads(state, handle, &group, &now.space_integration_payloads, updated.old.as_ref().map(|g| g.space_integration_payloads.as_slice()));
+            if let Some(buffer) = world::buffer_of(state, &handle.account_id, &group) {
+                // Who manages it is known once its members were read, and until then nothing is said.
+                let manager = {
+                    let world = handle.world();
+                    world.conversations.get(&group).filter(|c| !c.owners.is_empty()).map(|c| c.owners.contains(&world.own_id))
+                };
+                if let Some(manager) = manager {
+                    super::space_settings::apply_posting(state, &buffer, Some(&now), manager);
+                }
             }
         }
         Type::MessageReaction(reaction) => {
@@ -393,15 +422,8 @@ async fn handle_event(state: &AppState, handle: &Handle, event: pb::Event) {
             let Some(uid) = us.user_id.as_ref().map(|u| u.id().to_string()).filter(|s| !s.is_empty()) else { return };
             let dnd = us.dnd_settings.as_ref().is_some_and(|d| d.dnd_state() == pb::dnd_settings::DndStateState::Dnd);
             let custom = us.custom_status.as_ref().and_then(|cs| {
-                let emoji = cs
-                    .emoji
-                    .as_ref()
-                    .and_then(|e| match &e.content {
-                        Some(pb::emoji::Content::Unicode(u)) => Some(u.as_str()),
-                        _ => None,
-                    })
-                    .unwrap_or(cs.status_emoji());
-                let combined = format!("{emoji} {}", cs.status_text()).trim().to_string();
+                let (text, emoji) = super::people::custom_status_parts(cs);
+                let combined = format!("{emoji} {text}").trim().to_string();
                 (!combined.is_empty()).then_some(combined)
             });
             let mut world = handle.world();

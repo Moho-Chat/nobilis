@@ -265,6 +265,22 @@ pub fn render(message: &pb::Message, own: &str, account_id: &str) -> Rendered {
                     ..Default::default()
                 });
             }
+            Some(Metadata::GsuiteIntegrationMetadata(_)) => {
+                let Some(call) = super::calls::of_annotation(annotation) else { continue };
+                let on = call.status == super::calls::Status::Started;
+                embeds.push(Embed {
+                    kind: Some("meet".to_string()),
+                    color: Some(0x00897b),
+                    icon: Some(if call.huddle { "headphones" } else { "videocam" }.to_string()),
+                    title: Some(if call.huddle { "Huddle" } else { "Google Meet" }.to_string()),
+                    description: super::calls::words(&call, ""),
+                    provider: Some("Google Meet".to_string()),
+                    cta: on.then(|| EmbedLink { label: "Join".to_string(), url: Some(call.url.clone()) }),
+                    // A call that is over has nowhere to go.
+                    url: on.then_some(call.url),
+                    ..Default::default()
+                });
+            }
             _ => {}
         }
     }
@@ -616,6 +632,22 @@ mod tests {
             metadata: Some(Metadata::FormatMetadata(pb::FormatMetadata { format_type: Some(kind as i32), ..Default::default() })),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_huddles_message_can_be_joined_until_it_ends() {
+        use pb::call_annotation_data::CallStatus;
+        let card = |status| {
+            let message = pb::Message { annotations: vec![crate::backend::googlechat::calls::tests::huddle(status)], ..Default::default() };
+            render(&message, "1", "googlechat:test").embeds.remove(0)
+        };
+        let on = card(CallStatus::CallStarted);
+        assert_eq!((on.title.as_deref(), on.url.as_deref()), (Some("Huddle"), Some("https://meet.google.com/abc-defg-hij")));
+        assert!(on.cta.is_some());
+        let over = card(CallStatus::CallEnded);
+        assert_eq!((over.description.as_deref(), over.url.as_deref()), (Some("The huddle ended"), None));
+        assert!(over.cta.is_none());
+        assert_eq!(card(CallStatus::CallMissed).description.as_deref(), Some("Missed huddle"));
     }
 
     #[test]

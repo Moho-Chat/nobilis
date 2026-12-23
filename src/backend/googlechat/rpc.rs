@@ -6,7 +6,7 @@
 //!   `kickMember`, `listInvites`, `acceptInvite`, `declineInvite`).
 
 use super::api::Api;
-use super::people;
+use super::{calls, people};
 use super::session::{self, Session};
 use crate::accounts::GoogleChatAccountConfig;
 use crate::state::AppState;
@@ -163,27 +163,37 @@ async fn dispatch_action(state: &AppState, params: &Value) -> Result<Value, Stri
             people::move_to_section(&handle, &buf, section_id).await?;
             Ok(json!({ "ok": true }))
         }
-        "sessionCookies" => Ok(json!({
-            "cookies": handle.api.session.cookies(),
-            "userAgent": handle.api.session.user_agent(),
-        })),
+        // For the hidden page a call is held in, and only for that: a routed account has no calls.
+        "sessionCookies" => match crate::net::route::router().call_refusal(&account_id) {
+            Some(why) => Err(why),
+            None => Ok(json!({
+                "cookies": handle.api.session.cookies(),
+                "userAgent": handle.api.session.user_agent(),
+            })),
+        },
         "listHuddles" => {
-            let huddles = people::list_huddles(&handle);
+            let huddles = calls::list(&handle);
             Ok(json!({ "huddles": huddles }))
         }
         "startHuddle" => {
             let buf = buffer.ok_or("startHuddle requires \"bufferId\"")?;
-            let huddle = people::start_huddle(state, &handle, &buf).await?;
+            let huddle = calls::start(state, &handle, &buf).await?;
             Ok(json!({ "ok": true, "huddle": huddle }))
         }
         "joinHuddle" => {
             let buf = buffer.ok_or("joinHuddle requires \"bufferId\"")?;
-            let huddle = people::join_huddle(state, &handle, &buf)?;
+            let huddle = calls::join(state, &handle, &buf)?;
             Ok(json!({ "ok": true, "url": huddle.meeting_url, "huddle": huddle }))
         }
         "dismissHuddle" => {
             let buf = buffer.ok_or("dismissHuddle requires \"bufferId\"")?;
-            people::dismiss_huddle(state, &handle, &buf)?;
+            calls::dismiss(state, &handle, &buf)?;
+            Ok(json!({ "ok": true }))
+        }
+        // Not answering: it stops ringing, in every window, and nothing is sent.
+        "silenceHuddle" => {
+            let buf = buffer.ok_or("silenceHuddle requires \"bufferId\"")?;
+            calls::silence(state, &handle, &calls::group_of(&buf)?);
             Ok(json!({ "ok": true }))
         }
         "inviteMember" => {
@@ -219,6 +229,7 @@ async fn dispatch_action(state: &AppState, params: &Value) -> Result<Value, Stri
             people::set_custom_status(&handle, text, emoji, duration_secs).await?;
             Ok(json!({ "ok": true }))
         }
+        "ownStatus" => people::own_status(&handle).await,
         "setDnd" => {
             let dnd = params.get("dnd").and_then(Value::as_bool).unwrap_or(true);
             let duration_secs = params.get("durationSecs").and_then(Value::as_i64);

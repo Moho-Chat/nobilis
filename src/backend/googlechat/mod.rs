@@ -23,6 +23,7 @@
 #![allow(dead_code)]
 
 pub mod api;
+pub mod calls;
 pub mod channel;
 pub mod chunk;
 pub mod connect;
