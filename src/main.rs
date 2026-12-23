@@ -481,6 +481,8 @@ async fn run() -> Result<()> {
         }
     }
     for cfg in state.accounts.all_signal() {
+        // An account that is not to connect still has messages due to disappear.
+        backend::signal::expiry::watch(&state);
         if !state.accounts.is_disconnected(&cfg.account_id()) {
             backend::signal::spawn(state.clone(), cfg);
         }

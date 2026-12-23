@@ -31,10 +31,6 @@ const END_SESSION: u32 = 1;
 const EXPIRATION_TIMER_UPDATE: u32 = 2;
 const PROFILE_KEY_UPDATE: u32 = 4;
 
-/// `AttachmentPointer.flags` bits.
-const VOICE_MESSAGE: u32 = 1;
-const GIF: u32 = 8;
-
 fn ctx<'a>(state: &'a AppState, handle: &'a Handle, manager: &Manager<SignalStore, Registered>) -> Ctx<'a> {
     ctx_for(state, &handle.account_id, manager)
 }
@@ -154,6 +150,10 @@ pub async fn open_groups(state: &AppState, account_id: &str, manager: &Manager<S
     let Ok(groups) = manager.store().groups().await else { return };
     let keys: Vec<[u8; 32]> = groups.filter_map(|g| g.ok()).map(|(key, _)| key).collect();
     for key in keys {
+        // One the account is asked about is not a conversation until it is answered.
+        if !super::requests::may_open(&ctx.store, &ids::remote_id(&Thread::Group(key))) || super::requests::invitation(&ctx, &key).await.is_some() {
+            continue;
+        }
         if ctx.store.is_group_left(key).await.unwrap_or(false) {
             // A group the account left keeps its conversation, as on the phone ("You are no longer in the group"), if
             // there is history in it: it was taken away after connecting, history and all, and could not be found
@@ -181,7 +181,10 @@ pub async fn open_people(state: &AppState, account_id: &str, manager: &Manager<S
     match manager.store().people_with_messages() {
         Ok(people) => {
             for who in people {
-                people::buffer_for(&ctx, &Thread::Contact(ServiceId::Aci(who.into()))).await;
+                let thread = Thread::Contact(ServiceId::Aci(who.into()));
+                if super::requests::may_open(&ctx.store, &ids::remote_id(&thread)) {
+                    people::buffer_for(&ctx, &thread).await;
+                }
             }
         }
         Err(e) => tracing::warn!("signal[{account_id}]: listing the conversations: {e:#}"),
@@ -272,8 +275,24 @@ pub async fn content(state: &AppState, handle: &Handle, manager: &Manager<Signal
         ContentBody::DataMessage(dm) => {
             let Ok(thread) = Thread::try_from(&content) else { return };
             match super::requests::gate(&ctx, &thread, &sender).await {
-                Gate::Drop => return,
+                Gate::Drop => {
+                    // Not kept either: the library has put it in the account's file by now.
+                    let _ = ctx.store.clone().delete_message(&thread, dm.timestamp.unwrap_or(sent_at)).await;
+                    return;
+                }
                 Gate::Hold => {
+                    if let Thread::Group(key) = &thread {
+                        if invitation_ended(&ctx, dm) {
+                            super::requests::withdrawn(&ctx, &thread).await;
+                            return;
+                        }
+                        // The message that invites says nothing itself: asked about under the name of who sent it.
+                        if let Some(invitation) = super::requests::invitation(&ctx, key).await {
+                            super::requests::hold(&ctx, &thread, &invitation.inviter, dm.timestamp.unwrap_or(sent_at), dm.body.as_deref().unwrap_or("")).await;
+                            delivered(handle, &content, dm.timestamp.unwrap_or(sent_at));
+                            return;
+                        }
+                    }
                     // Kept by the library already; the window hears only that somebody is asking. Delivered is said,
                     // as Signal's own clients say it: read is not, until the request is accepted and read.
                     if shows_something(dm) {
@@ -302,20 +321,59 @@ pub async fn content(state: &AppState, handle: &Handle, manager: &Manager<Signal
         ContentBody::ReceiptMessage(receipt) => receipt_seen(&ctx, handle, &content, receipt).await,
         ContentBody::NullMessage(_) => {}
         ContentBody::CallMessage(call) => {
+            if !may_ring(&ctx, &sender, call).await {
+                return;
+            }
             let server_ms = content.metadata.server_timestamp.timestamp_millis().max(0) as u64;
             super::calls::arrived(&ctx, sender, server_ms, call).await;
             super::calls::hand_to_app(&ctx, sender, u32::from(u8::from(content.metadata.sender_device)), server_ms, call);
         }
         ContentBody::StoryMessage(story) => {
-            // Nothing from somebody blocked; a story is otherwise shown whoever posted it, as Signal's clients do for
-            // the people the account has accepted (a stranger's do not reach it).
-            let blocked = super::storage::current(ctx.account_id, &ctx.store).blocked(&format!("p:{sender}"));
-            if !blocked {
+            if may_show_story(&ctx, &sender, story).await {
                 super::stories::arrived(&ctx, sender, sent_at, story).await;
             }
         }
         ContentBody::DecryptionErrorMessage(_) => {}
     }
+}
+
+/// Whether a call message may ring (or reach the app): nothing from somebody blocked, and no new call from somebody whose
+/// request has not been answered, as Signal's clients ignore those. What follows an offer (the answer to a call made from
+/// here to somebody new, its candidates, its end) always passes; a group's ring is judged by the group's own rules.
+async fn may_ring(ctx: &Ctx<'_>, sender: &Uuid, call: &presage::proto::CallMessage) -> bool {
+    if super::storage::current(ctx.account_id, &ctx.store).blocked(&format!("p:{sender}")) {
+        return false;
+    }
+    let with = Thread::Contact(ServiceId::Aci(presage::libsignal_service::protocol::Aci::from(*sender)));
+    call.offer.is_none() || super::requests::gate(ctx, &with, sender).await == Gate::Show
+}
+
+/// Whether a story is shown: not from somebody blocked, not in a blocked group, and one posted to people (not to a group)
+/// only from somebody the account has accepted, as Signal's clients show them.
+async fn may_show_story(ctx: &Ctx<'_>, sender: &Uuid, story: &presage::proto::StoryMessage) -> bool {
+    let kept = super::storage::current(ctx.account_id, &ctx.store);
+    if kept.blocked(&format!("p:{sender}")) {
+        return false;
+    }
+    match story.group.as_ref().and_then(|g| g.master_key.as_deref()).and_then(|k| <[u8; 32]>::try_from(k).ok()) {
+        Some(key) => super::requests::gate(ctx, &Thread::Group(key), sender).await == Gate::Show,
+        None => {
+            let with = Thread::Contact(ServiceId::Aci(presage::libsignal_service::protocol::Aci::from(*sender)));
+            super::requests::gate(ctx, &with, sender).await == Gate::Show
+        }
+    }
+}
+
+/// Whether a group message takes back the invitation this account had.
+fn invitation_ended(ctx: &Ctx<'_>, dm: &DataMessage) -> bool {
+    use presage::libsignal_service::groups_v2::GroupChange;
+    let number_id = ctx.state.accounts.get_signal(ctx.account_id).and_then(|a| ids::own_pni(&a.pni));
+    let Some(changes) = dm.group_v2.as_ref().and_then(super::groups::change_of) else { return false };
+    changes.changes.iter().any(|c| match c {
+        GroupChange::DeletePendingMember(id @ ServiceId::Aci(_)) => ids::uuid_of(id) == ctx.own,
+        GroupChange::DeletePendingMember(id @ ServiceId::Pni(_)) => Some(ids::uuid_of(id)) == number_id,
+        _ => false,
+    })
 }
 
 /// Says, in the conversation with them, that somebody's safety number changed. The library trusts the new key (as Signal's
@@ -326,12 +384,19 @@ async fn announce_changed_identities(ctx: &Ctx<'_>, at_ms: u64) {
         if ctx.is_own(&who) {
             continue;
         }
+        // Somebody marked verified is not any more, and nothing goes to them until that is looked at, as on the phone.
+        let verified = super::profile::was_verified(&ctx.store, &who);
+        if verified {
+            super::profile::hold_for_confirmation(&ctx.store, &who);
+        }
         let thread = Thread::Contact(ServiceId::Aci(presage::libsignal_service::protocol::Aci::from(who)));
+        // No conversation is opened for it with somebody blocked, or whose request has not been answered.
+        if super::requests::gate(ctx, &thread, &who).await != Gate::Show {
+            continue;
+        }
         let buffer = people::buffer_for(ctx, &thread).await;
         let person = people::person(ctx, &who).await;
-        // Somebody marked verified is not any more, and nothing goes to them until that is looked at, as on the phone.
-        if super::profile::was_verified(&ctx.store, &who) {
-            super::profile::hold_for_confirmation(&ctx.store, &who);
+        if verified {
             system(ctx, &buffer, &format!("Your safety number with {person} has changed, and you had marked them verified. Nothing is sent to them until you compare it again or say to send anyway, in their profile"), at_ms);
             continue;
         }
@@ -392,8 +457,7 @@ async fn synchronized(ctx: &Ctx<'_>, handle: &Handle, content: &Content, sync: &
     }
 }
 
-/// What the phone's call log says about a call, as a line in the conversation: moho cannot take part in a call, so what it
-/// can honestly show is that one happened and how it ended.
+/// What the phone's call log says about a call, as a line in the conversation: that one happened, and how it ended.
 pub fn call_words(kind: i32, direction: i32, event: i32) -> Option<String> {
     use presage::proto::sync_message::call_event::{Direction, Event, Type};
     let what = match Type::try_from(kind).unwrap_or(Type::UnknownType) {
@@ -427,7 +491,7 @@ async fn call_logged(ctx: &Ctx<'_>, content: &Content, event: &presage::proto::s
     let buffer = people::buffer_for(ctx, &thread).await;
     let at = event.timestamp.unwrap_or_else(|| content.metadata.client_timestamp.timestamp_millis().max(0) as u64);
     let id = format!("call-{}-{}", event.call_id.unwrap_or(at), event.event.unwrap_or(0));
-    ctx.state.runtime.record_message_at(ctx.state, ctx.account_id, &buffer.name, &buffer.kind, "Signal", &format!("{words}. Calls are answered in Signal on your phone"), false, "system", None, Some(id), false, None, Vec::new(), Vec::new(), None, Some(seconds(at)), None, None);
+    ctx.state.runtime.record_message_at(ctx.state, ctx.account_id, &buffer.name, &buffer.kind, "Signal", &words, false, "system", None, Some(id), false, None, Vec::new(), Vec::new(), None, Some(seconds(at)), None, None);
 }
 
 /// Tells the sender their message arrived, as every Signal client does. It says nothing about it having been read.
@@ -451,7 +515,7 @@ async fn thread_of_group_id(ctx: &Ctx<'_>, group_id: &[u8]) -> Option<Thread> {
 /// Somebody is typing, or stopped.
 async fn typing_seen(ctx: &Ctx<'_>, handle: &Handle, content: &Content, typing: &TypingMessage) {
     let who = ids::uuid_of(&content.metadata.sender);
-    if who == handle.own {
+    if who == handle.own || super::storage::current(ctx.account_id, &ctx.store).blocked(&format!("p:{who}")) {
         return;
     }
     let thread = match &typing.group_id {
@@ -523,6 +587,10 @@ async fn read_on_phone(ctx: &Ctx<'_>, reads: &[presage::proto::sync_message::Rea
         let Ok(Some(thread)) = ctx.store.thread_for_sender_and_timestamp(&sender, ts).await else { continue };
         let remote = ids::remote_id(&thread);
         let Some(buffer) = ctx.state.runtime.list_buffers().into_iter().find(|b| b.account_id == ctx.account_id && b.remote_id.as_deref() == Some(remote.as_str())) else { continue };
+        // Read there is read: what was waiting to disappear starts to run down here too.
+        super::expiry::started(&ctx.store, &buffer.id);
+        // Told there already: not told again from here.
+        super::memory::newly_read(&ctx.store, &remote, vec![ids::message_id(ts, &from)]);
         let newer = ctx
             .state
             .store
@@ -589,11 +657,7 @@ async fn deleted_on_phone(ctx: &Ctx<'_>, deletes: &presage::proto::sync_message:
             // An edited message is named by its newest revision (seen on the first real account); moho and the library
             // keep it under its first send.
             let id = super::revisions::original(&ctx.store, &ids::message_id(sent, &author));
-            let first = ids::parse_message_id(&id).map(|(ms, _)| ms).unwrap_or(sent);
-            if let Some(buffer) = &buffer {
-                ctx.state.runtime.delete_message(ctx.state, &buffer.id, &id);
-            }
-            let _ = presage::store::ContentsStore::delete_message(&mut store, &thread, first).await;
+            super::expiry::erase(ctx.state, &ctx.store, Some(&thread), buffer.as_ref().map(|b| b.id.as_str()).unwrap_or(""), &id).await;
         }
     }
     let whole = deletes.conversation_deletes.iter().filter_map(|d| d.conversation.as_ref()).chain(deletes.local_only_conversation_deletes.iter().filter_map(|d| d.conversation.as_ref()));
@@ -639,8 +703,18 @@ fn seconds(ms: u64) -> i64 {
 
 /// Writes a line that is the conversation speaking, not a person.
 pub(super) fn system(ctx: &Ctx<'_>, buffer: &Buffer, text: &str, at_ms: u64) {
+    line(ctx, buffer, text, None, at_ms);
+}
+
+/// As `system`, for news that can arrive twice (delivered again after a crash, or told by two people): `id` names it, and
+/// it is one line.
+pub(super) fn system_once(ctx: &Ctx<'_>, buffer: &Buffer, text: &str, id: &str, at_ms: u64) {
+    line(ctx, buffer, text, Some(id.to_string()), at_ms);
+}
+
+fn line(ctx: &Ctx<'_>, buffer: &Buffer, text: &str, id: Option<String>, at_ms: u64) {
     ctx.state.runtime.record_message_at(
-        ctx.state, ctx.account_id, &buffer.name, &buffer.kind, "Signal", text, false, "system", None, None, false, None, Vec::new(), Vec::new(), None, Some(seconds(at_ms)), None, None,
+        ctx.state, ctx.account_id, &buffer.name, &buffer.kind, "Signal", text, false, "system", None, id, false, None, Vec::new(), Vec::new(), None, Some(seconds(at_ms)), None, None,
     );
 }
 
@@ -655,8 +729,11 @@ pub(super) async fn data_message(ctx: &Ctx<'_>, thread: &Thread, author: Uuid, a
     let buffer = people::buffer_for(ctx, thread).await;
     // A change to the group, said line by line; the library has already brought the group's state up to date.
     if let Some(changes) = dm.group_v2.as_ref().and_then(super::groups::change_of) {
-        for line in super::groups::lines_for(ctx, &changes).await {
-            system(ctx, &buffer, &line, at);
+        for (n, line) in super::groups::lines_for(ctx, &changes).await.iter().enumerate() {
+            system_once(ctx, &buffer, line, &ids::line_id(at, &author, n), at);
+        }
+        if let Thread::Group(key) = thread {
+            taken_out(ctx, key, &changes).await;
         }
         if changes.changes.iter().any(|c| matches!(c, presage::libsignal_service::groups_v2::GroupChange::Title(_))) {
             rename_known(ctx).await;
@@ -669,7 +746,7 @@ pub(super) async fn data_message(ctx: &Ctx<'_>, thread: &Thread, author: Uuid, a
         let timer = dm.expire_timer.unwrap_or(0);
         let who = people::person(ctx, &author).await;
         let words = super::send::timer_line(&who, timer);
-        system(ctx, &buffer, &words, at);
+        system_once(ctx, &buffer, &words, &ids::line_id(at, &author, 0), at);
         let mut store = ctx.store.clone();
         let _ = presage::store::ContentsStore::update_expire_timer(&mut store, thread, timer, dm.expire_timer_version.unwrap_or(1)).await;
         return;
@@ -681,7 +758,7 @@ pub(super) async fn data_message(ctx: &Ctx<'_>, thread: &Thread, author: Uuid, a
         if !reaction.remove.unwrap_or(false) {
             let who = people::person(ctx, &author).await;
             let whose = if reaction.target_author_aci.as_deref() == Some(ctx.own.to_string().as_str()) { "your" } else { "a" };
-            system(ctx, &buffer, &format!("{who} reacted {} to {whose} story", reaction.emoji.as_deref().unwrap_or("")), at);
+            system_once(ctx, &buffer, &format!("{who} reacted {} to {whose} story", reaction.emoji.as_deref().unwrap_or("")), &ids::line_id(at, &author, 0), at);
         }
         return;
     }
@@ -714,9 +791,11 @@ pub(super) async fn data_message(ctx: &Ctx<'_>, thread: &Thread, author: Uuid, a
         tracing::debug!("signal[{}]: a message with nothing to show", ctx.account_id);
         return;
     }
-    if dm.group_call_update.is_some() {
+    if let Some(update) = &dm.group_call_update {
+        // Everybody who joins (and leaves) sends one of these for the same call, named by its era.
         let who = people::person(ctx, &author).await;
-        system(ctx, &buffer, &format!("{who} started a call"), at);
+        let id = update.era_id.as_deref().filter(|e| !e.is_empty()).map(|era| format!("groupcall-{era}")).unwrap_or_else(|| ids::line_id(at, &author, 0));
+        system_once(ctx, &buffer, &format!("{who} started a call"), &id, at);
         return;
     }
 
@@ -770,20 +849,16 @@ pub(super) async fn data_message(ctx: &Ctx<'_>, thread: &Thread, author: Uuid, a
     if let (true, false, Some(sticker)) = (recorded, own, &dm.sticker) {
         super::sticker_packs::offer(ctx, &buffer.id, &id, sticker).await;
     }
-    if recorded {
-        if let (Some(pointer), Some(handle)) = (long_text, ctx.state.runtime.signal_handle(ctx.account_id)) {
-            // The whole text, fetched now rather than on look: it is the message, not an attachment to it.
-            let (state, buffer_id, id) = (ctx.state.clone(), buffer.id.clone(), ids::message_id(at, &author));
-            tokio::task::spawn_local(async move {
-                let (done, answer) = tokio::sync::oneshot::channel();
-                if handle.commands.send(super::Command::Fetch { pointer: Box::new(pointer), plaintext_hash: None, done }).is_err() {
-                    return;
-                }
-                if let Ok(Ok(bytes)) = answer.await {
-                    let text = String::from_utf8_lossy(&bytes).to_string();
-                    state.runtime.update_message_body_only(&state, &buffer_id, &id, &text);
-                }
-            });
+    if let (true, Some(pointer)) = (recorded, long_text) {
+        fetch_whole_text(ctx, &buffer.id, &id, pointer, dm, None);
+    }
+    // An edit that overtook the message it changes: it is laid over it now.
+    let newest = super::revisions::latest_ms(&ctx.store, &id, 0);
+    if recorded && newest > 0 {
+        if let Some(later) = super::media::stored_content(&ctx.store, thread, newest).await.filter(|c| ids::uuid_of(&c.metadata.sender) == author) {
+            if let Some(newer) = super::media::data_message_of(&later) {
+                revise(ctx, thread, &buffer, &author, &id, newest, newer).await;
+            }
         }
     }
     if !recorded {
@@ -967,10 +1042,64 @@ fn reaction_change(by_person: &mut std::collections::BTreeMap<String, String>, b
 async fn deleted(ctx: &Ctx<'_>, thread: &Thread, buffer: &Buffer, author: &Uuid, target_ms: u64) {
     // Named by its newest revision if it was edited; moho and the library keep it under its first send.
     let id = super::revisions::original(&ctx.store, &ids::message_id(target_ms, author));
-    let first_ms = ids::parse_message_id(&id).map(|(ms, _)| ms).unwrap_or(target_ms);
-    ctx.state.runtime.delete_message(ctx.state, &buffer.id, &id);
-    let mut store = ctx.store.clone();
-    let _ = presage::store::ContentsStore::delete_message(&mut store, thread, first_ms).await;
+    super::expiry::erase(ctx.state, &ctx.store, Some(thread), &buffer.id, &id).await;
+}
+
+/// Marks a group the account was taken out of (or left on another device) as left, unless what the account knows of the
+/// group is newer than the change: a message from before it was let back in, arriving late.
+async fn taken_out(ctx: &Ctx<'_>, key: &[u8; 32], changes: &presage::libsignal_service::groups_v2::GroupChanges) {
+    use presage::libsignal_service::groups_v2::GroupChange;
+    let me = presage::libsignal_service::protocol::Aci::from(ctx.own);
+    if !changes.changes.iter().any(|c| matches!(c, GroupChange::DeleteMember(aci) if *aci == me)) {
+        return;
+    }
+    let known = ctx.store.group(*key).await.ok().flatten().map(|g| g.revision).unwrap_or(0);
+    if changes.version >= known {
+        let _ = ctx.store.clone().mark_group_left(*key).await;
+    }
+}
+
+/// Fetches the whole of a text too long for its message, and draws it, styles and mentions and all. Fetched now rather
+/// than on look: it is the message, not an attachment to it. `revision` is the edit it belongs to, if it is one's.
+fn fetch_whole_text(ctx: &Ctx<'_>, buffer_id: &str, id: &str, pointer: presage::proto::AttachmentPointer, dm: &DataMessage, revision: Option<u64>) {
+    let Some(handle) = ctx.state.runtime.signal_handle(ctx.account_id) else { return };
+    let (state, buffer_id, id, mut whole) = (ctx.state.clone(), buffer_id.to_string(), id.to_string(), dm.clone());
+    tokio::task::spawn_local(async move {
+        let (done, answer) = tokio::sync::oneshot::channel();
+        if handle.commands.send(super::Command::Fetch { pointer: Box::new(pointer), plaintext_hash: None, done }).is_err() {
+            return;
+        }
+        let Ok(Ok(bytes)) = answer.await else {
+            tracing::warn!("signal[{}]: the rest of a long message could not be fetched", handle.account_id);
+            return;
+        };
+        // Changed (again) while it was on its way: the newer text stands.
+        if super::revisions::latest_ms(&handle.store, &id, 0) != revision.unwrap_or(0) {
+            return;
+        }
+        whole.body = Some(String::from_utf8_lossy(&bytes).to_string());
+        let ctx = Ctx::new(&state, &handle.account_id, handle.store.clone(), handle.own);
+        let shown = describe(&ctx, &whole).await;
+        redraw_quietly(&state, &buffer_id, &id, &shown.body, shown.html.as_deref());
+    });
+}
+
+/// Changes a message's words and styles without calling it edited.
+fn redraw_quietly(state: &AppState, buffer_id: &str, id: &str, body: &str, html: Option<&str>) {
+    let _ = state.store.set_message_html(buffer_id, id, html);
+    if state.store.update_message_body_silent(buffer_id, id, body).unwrap_or(false) {
+        state.events.emit("messageUpdated", serde_json::json!({ "bufferId": buffer_id, "id": id, "body": body, "html": html, "edited": false }));
+    }
+}
+
+/// Draws a message as it is after an edit. Whether it was there to be changed.
+pub(super) fn redraw(state: &AppState, buffer_id: &str, id: &str, body: &str, html: Option<&str>, embeds: &[crate::model::Embed], attachments: &[crate::model::Attachment]) -> bool {
+    let _ = state.store.set_message_html(buffer_id, id, html);
+    if !state.runtime.update_message(state, buffer_id, id, body, embeds, attachments) {
+        return false;
+    }
+    state.events.emit("messageUpdated", serde_json::json!({ "bufferId": buffer_id, "id": id, "body": body, "html": html, "edited": true }));
+    true
 }
 
 /// A message its author changed.
@@ -978,14 +1107,29 @@ pub(super) async fn edited(ctx: &Ctx<'_>, thread: &Thread, author: Uuid, edit: &
     let (Some(target), Some(dm)) = (edit.target_sent_timestamp, edit.data_message.as_ref()) else { return };
     let buffer = people::buffer_for(ctx, thread).await;
     let id = super::revisions::original(&ctx.store, &ids::message_id(target, &author));
-    if let Some(revision_ms) = dm.timestamp {
-        super::revisions::note(&ctx.store, &author, revision_ms, &id);
+    let known = super::revisions::latest_ms(&ctx.store, &id, 0);
+    let revision_ms = dm.timestamp.unwrap_or(known.max(target));
+    super::revisions::note(&ctx.store, &author, revision_ms, &id);
+    if revision_ms < known {
+        tracing::debug!("signal[{}]: an older edit arrived after a newer one", ctx.account_id);
+        return;
     }
-    let shown = describe(ctx, dm).await;
-    let held = ctx.state.store.get_message(&buffer.id, &id).ok().flatten();
-    let (embeds, attachments) = held.map(|m| (m.embeds, m.attachments)).unwrap_or_default();
-    if !ctx.state.runtime.update_message(ctx.state, &buffer.id, &id, &shown.body, &embeds, &attachments) {
+    revise(ctx, thread, &buffer, &author, &id, revision_ms, dm).await;
+}
+
+/// Lays the edit sent at `revision_ms` over the message `id`: its words, their styles and its cards. Its files stay.
+async fn revise(ctx: &Ctx<'_>, thread: &Thread, buffer: &Buffer, author: &Uuid, id: &str, revision_ms: u64, dm: &DataMessage) {
+    let Some(held) = ctx.state.store.get_message(&buffer.id, id).ok().flatten() else {
+        // It waits in the library's store, under its own time, for the message it changes.
         tracing::debug!("signal[{}]: an edit of a message that is not here", ctx.account_id);
+        return;
+    };
+    let shown = describe(ctx, dm).await;
+    // The library keeps an edit under the edit's time, which is where the pictures of its cards are found again.
+    let cards = super::media::previews_of(ctx.account_id, thread, author, revision_ms, dm);
+    redraw(ctx.state, &buffer.id, id, &shown.body, shown.html.as_deref(), &cards, &held.attachments);
+    if let Some(pointer) = dm.attachments.iter().find(|p| p.content_type.as_deref() == Some(super::media::LONG_TEXT)) {
+        fetch_whole_text(ctx, &buffer.id, id, pointer.clone(), dm, Some(revision_ms));
     }
 }
 
@@ -1546,7 +1690,7 @@ pub(super) mod tests {
         let buffer = only_buffer(&state);
         // Unknown settings: the phone is told, Alice is not.
         send::mark_read(&state, &buffer).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Command::ReadSync { reads }) if reads == vec![(uuid(ALICE), 1_700_000_050_000)]));
+        assert!(matches!(rx.try_recv(), Ok(Command::ReadSync { reads, .. }) if reads == vec![(uuid(ALICE), 1_700_000_050_000)]));
         assert!(rx.try_recv().is_err());
         // Reading again sends nothing.
         send::mark_read(&state, &buffer).unwrap();
@@ -1618,6 +1762,104 @@ pub(super) mod tests {
         assert!(super::super::profile::unconfirmed(&store, &uuid(ALICE)));
         super::super::profile::confirm(&store, &uuid(ALICE));
         assert!(!super::super::profile::unconfirmed(&store, &uuid(ALICE)));
+    }
+
+    #[tokio::test]
+    async fn an_edit_brings_its_styles_an_older_one_arriving_late_changes_nothing_and_one_that_overtook_its_message_is_laid_over_it() {
+        let (state, store) = world("edit-order").await;
+        let ctx = ctx(&state, &store);
+        let thread = person(ALICE);
+        let bold = |length: u32| BodyRange { start: Some(0), length: Some(length), associated_value: Some(body_range::AssociatedValue::Style(body_range::Style::Bold as i32)) };
+        let edit = |target: u64, dm: DataMessage| EditMessage { target_sent_timestamp: Some(target), data_message: Some(dm) };
+        let mut events = state.events.subscribe();
+        data_message(&ctx, &thread, uuid(ALICE), 1_700_000_100_000, &DataMessage { body_ranges: vec![bold(5)], ..text("first", 1_700_000_100_000) }).await;
+        let newest = DataMessage { body_ranges: vec![bold(5)], ..text("third thing", 1_700_000_103_000) };
+        edited(&ctx, &thread, uuid(ALICE), &edit(1_700_000_100_000, newest)).await;
+        edited(&ctx, &thread, uuid(ALICE), &edit(1_700_000_100_000, text("second", 1_700_000_102_000))).await;
+        let buffer = only_buffer(&state);
+        let row = backlog(&state, &buffer).remove(0);
+        assert_eq!(row.body, "third thing");
+        assert!(row.html.as_deref().is_some_and(|h| h.contains("third") && !h.contains("first")), "{:?}", row.html);
+        // Changed to plain words: the styles go, and the window is told so.
+        edited(&ctx, &thread, uuid(ALICE), &edit(1_700_000_100_000, text("plain", 1_700_000_104_000))).await;
+        assert_eq!(backlog(&state, &buffer)[0].html, None);
+        let mut last = None;
+        while let Ok(event) = events.try_recv() {
+            if event.name == "messageUpdated" {
+                last = Some(event.data.clone());
+            }
+        }
+        let last = last.expect("told");
+        assert!(last.get("html").is_some_and(|h| h.is_null()) && last["body"] == "plain", "{last}");
+
+        // The edit first, as a device that was away can get them; the library has kept it by then.
+        let early = edit(1_700_000_110_000, text("the plan", 1_700_000_111_000));
+        let content = content_at(ALICE, ContentBody::EditMessage(early.clone()), false, 1_700_000_111_000);
+        store.save_message(&thread, content).await.unwrap();
+        edited(&ctx, &thread, uuid(ALICE), &early).await;
+        assert_eq!(backlog(&state, &buffer).len(), 1);
+        data_message(&ctx, &thread, uuid(ALICE), 1_700_000_110_000, &text("teh plan", 1_700_000_110_000)).await;
+        let rows = backlog(&state, &buffer);
+        assert_eq!((rows[1].body.as_str(), rows[1].edited), ("the plan", true));
+    }
+
+    #[tokio::test]
+    async fn a_ring_or_a_story_from_a_stranger_or_somebody_blocked_does_not_get_in() {
+        use presage::libsignal_service::proto::{storage_record, ContactRecord, StorageRecord};
+        use presage::proto::{call_message, CallMessage, StoryMessage};
+        const STRANGER: &str = "33333333-3333-4333-8333-333333333333";
+        let (state, store) = world("gates").await;
+        // An account name of its own: what the storage service said is kept for the whole process.
+        let account = "signal:gates-test";
+        let ctx = Ctx::new(&state, account, store.clone(), uuid(ME));
+        let contact = |aci: &str, blocked: bool| StorageRecord { record: Some(storage_record::Record::Contact(ContactRecord { aci: aci.into(), whitelisted: !blocked, blocked, ..Default::default() })) };
+        super::super::storage::keep(account, &store, super::super::storage::Kept::from_records(4, &[contact(ALICE, false), contact(BOB, true)]));
+        let offer = CallMessage { offer: Some(call_message::Offer { id: Some(1), ..Default::default() }), ..Default::default() };
+        let answer = CallMessage { answer: Some(call_message::Answer { id: Some(1), ..Default::default() }), ..Default::default() };
+        assert!(may_ring(&ctx, &uuid(ALICE), &offer).await);
+        assert!(!may_ring(&ctx, &uuid(BOB), &offer).await && !may_ring(&ctx, &uuid(BOB), &answer).await);
+        assert!(!may_ring(&ctx, &uuid(STRANGER), &offer).await);
+        assert!(may_ring(&ctx, &uuid(STRANGER), &answer).await, "a call made from here to somebody new is answered");
+        let to_people = StoryMessage::default();
+        let to_group = StoryMessage { group: Some(presage::proto::GroupContextV2 { master_key: Some(vec![5; 32]), ..Default::default() }), ..Default::default() };
+        assert!(may_show_story(&ctx, &uuid(ALICE), &to_people).await);
+        assert!(!may_show_story(&ctx, &uuid(BOB), &to_people).await && !may_show_story(&ctx, &uuid(BOB), &to_group).await);
+        assert!(!may_show_story(&ctx, &uuid(STRANGER), &to_people).await);
+        assert!(may_show_story(&ctx, &uuid(STRANGER), &to_group).await, "a member of a group the account is in");
+        super::super::storage::forget(account);
+    }
+
+    #[tokio::test]
+    async fn news_told_twice_is_one_line_and_a_call_is_said_to_have_started_once() {
+        let (state, store) = world("told-twice").await;
+        let ctx = ctx(&state, &store);
+        let thread = Thread::Group([8; 32]);
+        let call = |at: u64| DataMessage { group_call_update: Some(data_message::GroupCallUpdate { era_id: Some("abc".into()) }), timestamp: Some(at), ..Default::default() };
+        data_message(&ctx, &thread, uuid(ALICE), 1_700_000_120_000, &call(1_700_000_120_000)).await;
+        data_message(&ctx, &thread, uuid(BOB), 1_700_000_121_000, &call(1_700_000_121_000)).await;
+        let timer = DataMessage { flags: Some(EXPIRATION_TIMER_UPDATE), expire_timer: Some(60), expire_timer_version: Some(3), ..text("", 1_700_000_122_000) };
+        for _ in 0..2 {
+            data_message(&ctx, &person(ALICE), uuid(ALICE), 1_700_000_122_000, &timer).await;
+        }
+        let said: Vec<usize> = state.runtime.list_buffers().iter().map(|b| backlog(&state, b).len()).collect();
+        assert_eq!(said, [1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_group_the_account_is_taken_out_of_is_left_unless_it_is_back_in_by_then() {
+        use presage::libsignal_service::groups_v2::{GroupChange, GroupChanges};
+        let (state, store) = world("taken-out").await;
+        let ctx = ctx(&state, &store);
+        let group = |revision: u32| Group { title: "Climbing".into(), avatar: String::new(), disappearing_messages_timer: None, access_control: None, revision, members: Vec::new(), pending_members: Vec::new(), requesting_members: Vec::new(), invite_link_password: Vec::new(), description: None, announcements_only: false, banned: Vec::new() };
+        let removed = |who: &str, version: u32| GroupChanges { group_id: [0; 32], editor: Aci::from(uuid(BOB)), version, changes: vec![GroupChange::DeleteMember(Aci::from(uuid(who)))], change_epoch: 0 };
+        let key = [9u8; 32];
+        store.save_group(key, group(5)).await.unwrap();
+        taken_out(&ctx, &key, &removed(ALICE, 6)).await;
+        assert!(!store.has_left(&key), "somebody else was");
+        taken_out(&ctx, &key, &removed(ME, 4)).await;
+        assert!(!store.has_left(&key), "from before the account was let back in");
+        taken_out(&ctx, &key, &removed(ME, 6)).await;
+        assert!(store.has_left(&key));
     }
 
     #[test]

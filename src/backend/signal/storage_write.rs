@@ -146,6 +146,7 @@ fn all_bytes(bytes: &[u8], number: u32) -> Vec<&[u8]> {
     fields(bytes).unwrap_or_default().into_iter().filter(|f| f.number == number && f.wire == 2).map(|f| f.value).collect()
 }
 
+#[cfg(test)]
 fn varint_of(bytes: &[u8], number: u32) -> Option<u64> {
     let f = fields(bytes)?.into_iter().rfind(|f| f.number == number && f.wire == 0)?;
     let mut at = 0;

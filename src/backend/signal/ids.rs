@@ -57,6 +57,16 @@ pub fn aci_of(text: Option<&str>, binary: Option<&[u8]>) -> Option<Uuid> {
     binary.and_then(|b| Uuid::from_slice(b).ok()).or_else(|| text.and_then(|t| Uuid::parse_str(t).ok()))
 }
 
+/// The id of an account's number as its settings keep it, with or without the `PNI:` Signal writes before one.
+pub fn own_pni(text: &str) -> Option<Uuid> {
+    Uuid::parse_str(text.trim_start_matches("PNI:")).ok()
+}
+
+/// The id of a line the conversation says about something `author` did at `ms`: the same news twice is one line.
+pub fn line_id(ms: u64, author: &Uuid, n: usize) -> String {
+    format!("line-{ms}-{author}-{n}")
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -7,7 +7,8 @@
 //! What the library does when it receives (presage's `receive_messages`): opens the authenticated and the
 //! unauthenticated websockets, sets the account's attributes, counts the pre-keys on the server and uploads more when
 //! they are short (EC, signed and last-resort Kyber), decrypts each envelope, keeps the session and group state it
-//! learns of in the store, and acknowledges an envelope when it has been handled. What is added here is the
+//! learns of in the store, and acknowledges an envelope once it has been handled: decrypted, kept, and
+//! translated here (a patch of ours: it acknowledged on reading, and a crash in between lost the message). What is added here is the
 //! lifecycle around it, and the translation of what it hands back (`inbox`).
 
 use super::memory::{Memory, Synced};
@@ -35,8 +36,6 @@ pub enum Ending {
     LinkAgain(String),
     /// Something has to be done on the phone first (a challenge); try again after a long wait.
     Slow(Duration, String),
-    /// Something about how the account is set up stops it, and retrying will not change that.
-    Refused(String),
     /// The connection ended; try again after the usual wait.
     Closed(String),
 }
@@ -85,6 +84,8 @@ pub fn spawn(state: AppState, config: SignalAccountConfig) {
     state.runtime.reset_connection(&account_id);
     // A view-once picture left on disk by a window that closed while showing it.
     super::viewonce::sweep();
+    // Disappearing messages go at their time whether or not this connects.
+    super::expiry::watch(&state);
     // The thread stops when this sender is dropped, which is what aborting the task below does.
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let done = local::run("signal", {
@@ -121,11 +122,6 @@ async fn run_with_retry(state: &AppState, account_id: &str) {
             Ending::LinkAgain(why) => {
                 tracing::info!("signal[{account_id}]: stopped: {why}");
                 state.runtime.set_conn_state(state, account_id, ConnState::AuthFailed, Some(&format!("{why}. Link Signal again from Accounts.")));
-                return;
-            }
-            Ending::Refused(why) => {
-                tracing::info!("signal[{account_id}]: not connecting: {why}");
-                state.runtime.set_conn_state(state, account_id, ConnState::AuthFailed, Some(&why));
                 return;
             }
             Ending::Slow(wait, why) => {
@@ -193,8 +189,6 @@ async fn run(state: &AppState, config: &SignalAccountConfig, account_id: &str, d
     super::storage::refresh(state, &handle, &manager).await;
     let mut caught_up = false;
     let mut last_stamp = now_seconds();
-    // What fell due while the daemon was away goes first, then the clock keeps watch.
-    super::expiry::sweep(state, manager.store()).await;
     let mut sweeping = tokio::time::interval(Duration::from_secs(20));
     sweeping.tick().await;
 
@@ -232,7 +226,6 @@ async fn run(state: &AppState, config: &SignalAccountConfig, account_id: &str, d
                 }
             }
             _ = sweeping.tick() => {
-                super::expiry::sweep(state, manager.store()).await;
                 // A notification profile's schedule turns on and off with the clock.
                 super::storage::apply_profile(state, account_id, &super::storage::current(account_id, manager.store()));
             }

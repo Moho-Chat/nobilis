@@ -63,6 +63,31 @@ pub async fn account_has_written(ctx: &Ctx<'_>, thread: &Thread) -> bool {
     messages.filter_map(Result::ok).any(|m| ids::uuid_of(&m.metadata.sender) == ctx.own)
 }
 
+/// An invitation to a group that waits for this account's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invitation {
+    pub inviter: Uuid,
+    /// The id it was sent to: the account's, or its number's.
+    pub invited: Uuid,
+    pub by_number: bool,
+}
+
+/// The invitation to the group the account has, if it is invited and not a member.
+pub async fn invitation(ctx: &Ctx<'_>, key: &[u8; 32]) -> Option<Invitation> {
+    use presage::model::ServiceIdType;
+    use presage::store::ContentsStore;
+    let group = ctx.store.group(*key).await.ok().flatten()?;
+    if group.is_member(&ctx.own.into()) || ctx.store.has_left(key) {
+        return None;
+    }
+    let number_id = ctx.state.accounts.get_signal(ctx.account_id).and_then(|a| ids::own_pni(&a.pni));
+    group.pending_members.iter().find_map(|p| {
+        let by_number = matches!(p.service_id_type, ServiceIdType::PhoneNumberIdentity);
+        let mine = if by_number { Some(p.uuid) == number_id } else { p.uuid == ctx.own };
+        mine.then(|| Invitation { inviter: p.added_by_aci.into(), invited: p.uuid, by_number })
+    })
+}
+
 /// What to do with something arriving in `thread` from `author`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Gate {
@@ -87,6 +112,12 @@ pub async fn gate(ctx: &Ctx<'_>, thread: &Thread, author: &Uuid) -> Gate {
         return Gate::Show;
     }
     let own_remote = format!("p:{}", ctx.own);
+    // Invited and not in it: a question, whatever else is known of the group.
+    if let Thread::Group(key) = thread {
+        if invitation(ctx, key).await.is_some() {
+            return Gate::Hold;
+        }
+    }
     // A group the storage service does not know yet is one the phone has not caught up with, not a stranger's.
     if matches!(thread, Thread::Group(_)) && kept.standing(&remote).is_none() {
         return Gate::Show;
@@ -129,6 +160,15 @@ pub fn take(store: &SignalStore, remote: &str) -> bool {
         save(store, &held);
     }
     was
+}
+
+/// An invitation taken back by whoever sent it, or answered elsewhere: no longer asked about.
+pub async fn withdrawn(ctx: &Ctx<'_>, thread: &Thread) {
+    if take(&ctx.store, &ids::remote_id(thread)) {
+        let mut store = ctx.store.clone();
+        let _ = presage::store::ContentsStore::clear_thread(&mut store, thread).await;
+        announce(ctx).await;
+    }
 }
 
 /// The list as the window draws it: people as friend requests, groups as invitations.
@@ -293,6 +333,31 @@ mod tests {
         assert_eq!(Answer::from_response(Type::Spam as i32), Some(Answer::Delete));
         assert_eq!(Answer::from_response(Type::Unknown as i32), None);
         assert_eq!(Answer::parse("block").unwrap().response_type(), Type::BlockAndDelete);
+    }
+
+    #[tokio::test]
+    async fn an_invitation_to_a_group_is_a_question_until_the_account_is_in_it() {
+        use presage::model::groups::{Group, Member, PendingMember};
+        use presage::model::ServiceIdType;
+        use presage::store::ContentsStore;
+        let state = crate::backend::kick::testkit::simulated_daemon("signal-invited");
+        let store = SignalStore::open_in_memory(OnNewIdentity::Trust).unwrap();
+        let (own, friend) = (Uuid::parse_str(OWN).unwrap(), Uuid::parse_str(FRIEND).unwrap());
+        let ctx = Ctx::new(&state, "signal:invited-test", store.clone(), own);
+        let key = [6u8; 32];
+        let member = |who: Uuid| Member { aci: who.into(), role: presage::libsignal_service::groups_v2::Role::Default, profile_key: presage::libsignal_service::prelude::ProfileKey::create([1; 32]), joined_at_revision: 1, label: None, label_emoji: None };
+        let group = |members: Vec<Member>, pending_members: Vec<PendingMember>| Group { title: "Climbing".into(), avatar: String::new(), disappearing_messages_timer: None, access_control: None, revision: 1, members, pending_members, requesting_members: Vec::new(), invite_link_password: Vec::new(), description: None, announcements_only: false, banned: Vec::new() };
+        let invited = PendingMember { uuid: own, service_id_type: ServiceIdType::AccountIdentity, role: presage::libsignal_service::groups_v2::Role::Default, added_by_aci: friend.into(), timestamp: 1 };
+        store.save_group(key, group(vec![member(friend)], vec![invited])).await.unwrap();
+        assert_eq!(invitation(&ctx, &key).await, Some(Invitation { inviter: friend, invited: own, by_number: false }));
+        assert_eq!(gate(&ctx, &Thread::Group(key), &friend).await, Gate::Hold, "even from a friend");
+        hold(&ctx, &Thread::Group(key), &friend, 1000, "").await;
+        withdrawn(&ctx, &Thread::Group(key)).await;
+        assert!(load(&store).is_empty());
+        // In it, it is a conversation.
+        store.save_group(key, group(vec![member(friend), member(own)], Vec::new())).await.unwrap();
+        assert_eq!(invitation(&ctx, &key).await, None);
+        assert_eq!(gate(&ctx, &Thread::Group(key), &friend).await, Gate::Show);
     }
 
     #[tokio::test]

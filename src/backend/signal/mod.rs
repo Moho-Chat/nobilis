@@ -3,11 +3,8 @@
 //! The protocol itself - the ratchets, sealed sender, groups, the storage service - is Signal's own `libsignal`, reached
 //! through Whisperfish's `libsignal-service-rs` and `presage` (all AGPL-3.0, see Cargo.toml for why that is accepted and
 //! how the dependency graph was made to resolve). This module is what moho adds around them: where the account's keys
-//! and conversations are kept (`store`), the sign-in by QR code (`link`), and, to come, the connection and the translation into
-//! the daemon's unified model.
-
-// The store is built before the connection that uses it (issue 35, Round 0/2); each piece is used as it lands.
-#![allow(dead_code)]
+//! and conversations are kept (`store`), the sign-in by QR code (`link`), the connection (`connect`), and the translation
+//! into the daemon's unified model and back (`inbox`, `commands`, `send`).
 
 pub mod backup;
 pub mod call_links;
@@ -25,6 +22,7 @@ pub mod manage;
 pub mod local;
 pub mod media;
 pub mod memory;
+pub mod missed;
 pub mod network;
 pub mod people;
 pub mod polls;
@@ -87,8 +85,6 @@ pub type Done = tokio::sync::oneshot::Sender<Result<u64, String>>;
 /// Something the daemon asks the account's thread to do.
 #[derive(Debug)]
 pub enum Command {
-    /// Ask the phone to send its contacts again.
-    RefreshContacts,
     /// Say something. `body` is plain text and `ranges` the styles over it; `view_once` makes its one picture or video
     /// something each person can open once.
     Send { thread: presage::store::Thread, body: String, ranges: Vec<presage::proto::BodyRange>, quote: Option<presage::proto::data_message::Quote>, attachments: Vec<presage::proto::AttachmentPointer>, view_once: bool, done: Done },
@@ -108,7 +104,7 @@ pub enum Command {
     /// the pointer's digest (a file from transferred history).
     Fetch { pointer: Box<presage::proto::AttachmentPointer>, plaintext_hash: Option<Vec<u8>>, done: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>> },
     /// Tell the account's other devices these messages were read here.
-    ReadSync { reads: Vec<(uuid::Uuid, u64)> },
+    ReadSync { conversation: String, reads: Vec<(uuid::Uuid, u64)> },
     /// Say the account is typing in a conversation, or has stopped.
     Typing { thread: presage::store::Thread, started: bool },
     /// Ask the phone to send something again: its settings, its contacts.
@@ -189,6 +185,28 @@ pub enum Command {
     CallRelays { done: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>> },
     /// A view-once message was opened here: the other devices are told, and the sender if `receipt`.
     ViewOnceOpened { sender: uuid::Uuid, sent_ms: u64, receipt: bool },
-    /// Change one of the account's own messages.
-    Edit { thread: presage::store::Thread, target_ms: u64, body: String, ranges: Vec<presage::proto::BodyRange>, done: Done },
+    /// Change one of the account's own messages: `message` is the whole of it as it is to be.
+    Edit { thread: presage::store::Thread, target_ms: u64, message: Box<presage::proto::DataMessage>, done: Done },
+    /// Send a group message again to those it missed, named by the line that says so (see `missed`).
+    SendAgain { line: String, done: tokio::sync::oneshot::Sender<Result<(), String>> },
+}
+
+impl Command {
+    /// The conversation something is said in, and whoever waits to hear it went: these take turns (see `Memory::turn`).
+    pub fn said_in(&self) -> Option<(&presage::store::Thread, &Done)> {
+        match self {
+            Self::Send { thread, done, .. }
+            | Self::React { thread, done, .. }
+            | Self::Delete { thread, done, .. }
+            | Self::Edit { thread, done, .. }
+            | Self::SetTimer { thread, done, .. }
+            | Self::Vote { thread, done, .. }
+            | Self::EndPoll { thread, done, .. }
+            | Self::Poll { thread, done, .. }
+            | Self::StoryAnswer { thread, done, .. }
+            | Self::SendSticker { thread, done, .. }
+            | Self::SendContact { thread, done, .. } => Some((thread, done)),
+            _ => None,
+        }
+    }
 }

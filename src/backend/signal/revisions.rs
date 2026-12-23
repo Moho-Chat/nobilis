@@ -41,6 +41,25 @@ pub fn latest_ms(store: &SignalStore, original_id: &str, sent_ms: u64) -> u64 {
     store.blob(&latest_key(original_id)).ok().flatten().and_then(|b| String::from_utf8(b).ok()).and_then(|t| t.parse().ok()).unwrap_or(sent_ms)
 }
 
+/// How many times a message has been changed.
+pub fn count(store: &SignalStore, original_id: &str) -> usize {
+    store.blobs_holding("revision:", original_id.as_bytes()).map(|names| names.len()).unwrap_or(0)
+}
+
+/// Forgets what was noted of a message's edits, answering when each was sent: the library keeps an edit as a message of
+/// its own under that time, words and all, so a message that goes takes them with it.
+pub fn take(store: &SignalStore, original_id: &str) -> Vec<u64> {
+    let mut sent = Vec::new();
+    for name in store.blobs_holding("revision:", original_id.as_bytes()).unwrap_or_default() {
+        if let Some((ms, _)) = name.strip_prefix("revision:").and_then(ids::parse_message_id) {
+            sent.push(ms);
+        }
+        let _ = store.forget_blob(&name);
+    }
+    let _ = store.forget_blob(&latest_key(original_id));
+    sent
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,6 +79,13 @@ mod tests {
         assert_eq!(original(&store, &ids::message_id(200, &me)), message);
         assert_eq!(original(&store, &ids::message_id(300, &me)), message);
         assert_eq!(latest_ms(&store, &message, 100), 300);
+        assert_eq!(count(&store, &message), 3);
+        // Taken: every revision's time, once.
+        let mut taken = take(&store, &message);
+        taken.sort_unstable();
+        assert_eq!(taken, [200, 250, 300]);
+        assert!(take(&store, &message).is_empty());
+        assert_eq!(latest_ms(&store, &message, 100), 100);
         // Another author's message sent at the same moment is not this one.
         assert_eq!(original(&store, &ids::message_id(300, &Uuid::from_u128(2))), ids::message_id(300, &Uuid::from_u128(2)));
     }

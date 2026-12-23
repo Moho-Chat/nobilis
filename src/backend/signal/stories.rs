@@ -2,8 +2,8 @@
 //! Stories, each as a message from whoever posted it, and taken away 24 hours after it was posted. A reply or a
 //! reaction made on one there goes to its author as Signal's clients send it: a message to them that names the story.
 //!
-//! A story can be posted to a group (see `send::post_story`). Posting to "My Story" or a custom list is not built: those
-//! lists live in the storage service's distribution lists. Stories the phone hides (a person's or a group's) are not
+//! A story can be posted to a group, to "My Story" or to a list of one's own (see `send::post_story`); those lists live in
+//! the storage service's distribution lists. Stories the phone hides (a person's or a group's) are not
 //! shown, and looking at Stories tells the authors they were viewed when the account's setting says so.
 
 use super::ids;

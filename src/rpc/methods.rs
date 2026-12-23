@@ -1126,7 +1126,7 @@ pub async fn dispatch(
                         // A Google session is the browser's: nothing is ended at Google, the cookies are just forgotten.
                         state.runtime.clear_googlechat_handle(id);
                         if let Some(config) = signal_account {
-                            backend::signal::unlink::start(config.aci, config.use_tor || crate::net::route::router().tunnel_all());
+                            backend::signal::unlink::start(state, config.aci, config.use_tor || crate::net::route::router().tunnel_all());
                         }
                         backend::xmpp::transport::forget_refused(id);
                         if let Some(config) = telegram_account {
@@ -7698,6 +7698,10 @@ pub async fn dispatch(
         }
         // What an edited message said before, oldest first, with when each was replaced. Any service.
         "signalStickerPackFromMessage" => match backend::signal::sticker_packs::install_from_message(state, p_str(params, "bufferId", ""), p_str(params, "messageId", "")).await {
+            Ok(()) => (Some(ok_node()), None),
+            Err(e) => (None, Some(e)),
+        },
+        "signalSendAgain" => match backend::signal::missed::send_again(state, p_str(params, "bufferId", ""), p_str(params, "messageId", "")).await {
             Ok(()) => (Some(ok_node()), None),
             Err(e) => (None, Some(e)),
         },
