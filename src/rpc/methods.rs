@@ -1524,7 +1524,7 @@ pub async fn dispatch(
             }
             match state.runtime.irc_sender(id) {
                 None => (None, Some("join failed (account not connected?)".to_string())),
-                Some(sender) => match sender.send_join(name) {
+                Some(sender) => match backend::irc::join::join(state, id, &sender, name) {
                     Ok(()) => (Some(ok_node()), None),
                     Err(e) => (None, Some(format!("{e:#}"))),
                 },

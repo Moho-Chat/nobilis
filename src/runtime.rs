@@ -947,6 +947,8 @@ pub struct Runtime {
     irc_isupport: Mutex<HashMap<String, HashMap<String, String>>>,
     /// Channel buffers whose roster has been asked for on this connection.
     irc_rostered: Mutex<std::collections::HashSet<String>>,
+    /// The keys of channels gone into this run, by account and channel: the server asks for them again after a reconnect.
+    irc_keys: Mutex<HashMap<(String, String), String>>,
     /// account -> the room catalogue last read off the site.
     ///
     /// Cached because reading it costs a Tor round trip and a proof-of-work
@@ -1255,6 +1257,7 @@ impl Runtime {
             matrix_server_facts: Mutex::new(HashMap::new()),
             irc_isupport: Mutex::new(HashMap::new()),
             irc_rostered: Mutex::new(std::collections::HashSet::new()),
+            irc_keys: Mutex::new(HashMap::new()),
             discord_mutes: Mutex::new(HashMap::new()),
             irc_splits: Mutex::new(HashMap::new()),
             irc_whois: Mutex::new(HashMap::new()),
@@ -4406,6 +4409,40 @@ impl Runtime {
         self.irc_rostered.lock().unwrap().insert(buffer_id.to_string())
     }
 
+    /// The channels this account was in when its connection ended. Leaving one, or being kicked, takes its conversation
+    /// away, so what is still open was not left. Not those only put back from the last run: nobody has been in them yet.
+    pub fn irc_open_channels(&self, account_id: &str) -> Vec<(String, Option<String>)> {
+        // One table after the other: restore_layout holds the first two at once.
+        let mut open: Vec<(String, String)> = self
+            .buffers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|b| b.account_id == account_id && b.kind == "channel")
+            .map(|b| (b.id.clone(), b.name.clone()))
+            .collect();
+        {
+            let restored = self.restored_buffers.lock().unwrap();
+            open.retain(|(id, _)| !restored.contains_key(id));
+        }
+        open.sort();
+        let keys = self.irc_keys.lock().unwrap();
+        open.into_iter()
+            .map(|(_, name)| {
+                let key = keys.get(&(account_id.to_string(), name.to_lowercase())).cloned();
+                (name, key)
+            })
+            .collect()
+    }
+
+    /// Keeps the keys a JOIN was sent with; the first key is the first channel's.
+    pub fn remember_irc_keys(&self, account_id: &str, channels: &str, keys: &str) {
+        let mut known = self.irc_keys.lock().unwrap();
+        for (channel, key) in channels.split(',').zip(keys.split(',')) {
+            known.insert((account_id.to_string(), channel.to_lowercase()), key.to_string());
+        }
+    }
+
     /// Records the tokens a server advertises in RPL_ISUPPORT.
     ///
     /// Kept separately from capabilities because they are a different
@@ -6231,7 +6268,7 @@ impl Runtime {
             discord_voice_names, discord_voice_avatars, discord_forum_tags, matrix_member_avatars,
             matrix_room_avatars, matrix_room_topics, matrix_power_levels, matrix_pinned,
             matrix_room_members, matrix_read_receipts,
-            irc_whois, discord_mutes, matrix_presence,
+            irc_whois, irc_keys, discord_mutes, matrix_presence,
             matrix_own_reactions, irc_splits, matrix_widgets,
             matrix_directs, discord_stage_topics, matrix_verifications,
         );

@@ -138,14 +138,6 @@ pub fn spawn(state: AppState, config: IrcAccountConfig) {
     state.runtime.insert_task_handle(&account_id, join_handle.abort_handle());
 }
 
-pub fn send_autojoin(sender: &Sender, autojoin_csv: &str) {
-    if !autojoin_csv.trim().is_empty() {
-        if let Err(e) = sender.send_join(autojoin_csv) {
-            tracing::warn!("autojoin failed: {e}");
-        }
-    }
-}
-
 // Confirmed live: a plain `tokio::time::timeout(CONNECT_TIMEOUT,
 // Client::from_config(..))` is not a reliable enough bound in practice -
 // reproduced an account sitting at "Resolving and connecting..." for
@@ -321,7 +313,7 @@ fn act_on_late_sasl(state: &AppState, account_id: &str, sender: &Sender, config:
                 note("system", &format!("SASL is available again, and moho has logged in{who} without reconnecting."));
                 // Channels that only take registered users refused us at
                 // connect; asking again is harmless for the ones we are in.
-                send_autojoin(sender, &config.autojoin);
+                super::join::send_all(sender, &super::join::on_connect(state, account_id, &config.autojoin));
             }
             Out::Refused { why, credentials } => {
                 tracing::warn!("irc[{account_id}]: the late SASL login did not happen: {why}");
@@ -541,6 +533,7 @@ pub(super) async fn establish(state: &AppState, config: &IrcAccountConfig) -> Re
     // was asked for. A server that turned out not to offer it leaves the
     // account unidentified, and skipping NickServ there would silently drop
     // the one credential that still works.
+    let joins = super::join::on_connect(state, &account_id, &config.autojoin);
     let nickserv_wait = if !authenticated {
         if let Some(pw) = &config.nickserv_password {
             // No report_progress here (unlike every earlier stage) -
@@ -552,13 +545,13 @@ pub(super) async fn establish(state: &AppState, config: &IrcAccountConfig) -> Re
             // back afterward (NickServ identify has no success event of
             // its own to hang a correction on).
             sender.send_privmsg("NickServ", format!("IDENTIFY {pw}"))?;
-            Some(NickservWait::arm(sender.clone(), config.autojoin.clone()))
+            Some(NickservWait::arm(sender.clone(), joins))
         } else {
-            send_autojoin(&sender, &config.autojoin);
+            super::join::send_all(&sender, &joins);
             None
         }
     } else {
-        send_autojoin(&sender, &config.autojoin);
+        super::join::send_all(&sender, &joins);
         None
     };
 
