@@ -31,6 +31,11 @@ fn wrap_result(res: anyhow::Result<Value>) -> (Option<Value>, Option<String>) {
     }
 }
 
+/// The microphone and camera a call begins with, and whether its page may be opened outside Tor or the proxy.
+fn call_with(params: &Value) -> calls::With {
+    calls::With { mic: p_bool(params, "mic", true), cam: p_bool(params, "cam", false), leave_route: p_bool(params, "leaveRoute", false) }
+}
+
 /// Returns `Some((result, error))` if `method` is a Rocket.Chat RPC, or `None` otherwise.
 pub async fn dispatch(
     state: &AppState,
@@ -548,7 +553,7 @@ pub async fn dispatch(
             let Some(h) = p_str(params, "accountId").and_then(|a| state.runtime.rocketchat_handle(a)) else {
                 return Some((None, Some("account not connected".into())));
             };
-            wrap_result(calls::capabilities(&h).await)
+            wrap_result(calls::capabilities(&h, p_str(params, "roomId")).await)
         }
 
         "rocketchatVideoConfStart" => {
@@ -558,37 +563,23 @@ pub async fn dispatch(
             ) else {
                 return Some((None, Some("rocketchatVideoConfStart requires accountId and roomId".into())));
             };
-            wrap_result(calls::start(&h, rid, p_str(params, "title"), p_bool(params, "allowRinging", true)).await)
+            wrap_result(calls::start(state, &h, rid, p_str(params, "title"), call_with(params)).await)
         }
 
-        "rocketchatVideoConfJoin" => {
-            let (Some(h), Some(cid)) = (
+        "rocketchatVideoConfJoin" | "rocketchatVideoConfAnswer" | "rocketchatVideoConfDecline" | "rocketchatVideoConfCancel" | "rocketchatVideoConfInfo" => {
+            let (Some(h), Some(call)) = (
                 p_str(params, "accountId").and_then(|a| state.runtime.rocketchat_handle(a)),
                 p_str(params, "callId"),
             ) else {
-                return Some((None, Some("rocketchatVideoConfJoin requires accountId and callId".into())));
+                return Some((None, Some(format!("{method} requires accountId and callId"))));
             };
-            wrap_result(calls::join(&h, cid, p_bool(params, "mic", true), p_bool(params, "cam", false)).await)
-        }
-
-        "rocketchatVideoConfCancel" => {
-            let (Some(h), Some(cid)) = (
-                p_str(params, "accountId").and_then(|a| state.runtime.rocketchat_handle(a)),
-                p_str(params, "callId"),
-            ) else {
-                return Some((None, Some("rocketchatVideoConfCancel requires accountId and callId".into())));
-            };
-            wrap_result(calls::cancel(&h, cid).await)
-        }
-
-        "rocketchatVideoConfInfo" => {
-            let (Some(h), Some(cid)) = (
-                p_str(params, "accountId").and_then(|a| state.runtime.rocketchat_handle(a)),
-                p_str(params, "callId"),
-            ) else {
-                return Some((None, Some("rocketchatVideoConfInfo requires accountId and callId".into())));
-            };
-            wrap_result(calls::info(&h, cid).await)
+            wrap_result(match method {
+                "rocketchatVideoConfJoin" => calls::join(&h, call, call_with(params)).await,
+                "rocketchatVideoConfAnswer" => calls::answer(state, &h, call, call_with(params)).await,
+                "rocketchatVideoConfDecline" => calls::decline(state, &h, call).await,
+                "rocketchatVideoConfCancel" => calls::cancel(state, &h, call),
+                _ => calls::info(state, &h, call).await,
+            })
         }
 
         "rocketchatWebrtcSignal" => {

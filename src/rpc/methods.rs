@@ -3662,6 +3662,7 @@ pub async fn dispatch(
                 .chain(state.runtime.all_mattermost_handles().into_iter().flat_map(|h| backend::mattermost::calls::ringing(state, &h)))
                 .chain(state.runtime.all_fluxer_handles().into_iter().flat_map(|h| backend::fluxer::voice::ringing(state, &h)))
                 .chain(state.runtime.all_slack_handles().into_iter().flat_map(|h| backend::slack::huddles::ringing(state, &h)))
+                .chain(state.runtime.all_rocketchat_handles().into_iter().flat_map(|h| backend::rocketchat::calls::ringing(state, &h)))
                 .chain(state.runtime.all_googlechat_handles().into_iter().flat_map(|h| backend::googlechat::calls::ringing(state, &h)))
                 .collect();
             (Some(Value::Array(calls)), None)

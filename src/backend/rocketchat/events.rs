@@ -189,6 +189,7 @@ pub fn handle_ddp(state: &AppState, handle: &Handle, msg: DdpMessage) {
                                     }
                                 }
                                 register_room(state, handle, &room);
+                                super::connect::subscribe_room(handle, &room.id);
                             }
                         }
                     }
@@ -215,6 +216,7 @@ pub fn handle_ddp(state: &AppState, handle: &Handle, msg: DdpMessage) {
                                     }
                                 }
                                 register_room(state, handle, &room);
+                                super::connect::subscribe_room(handle, &room.id);
                                 if room.unread == 0 && !room.alert {
                                     if let Some(buf) = messages::buffer_of(state, &handle.account_id, &room.id) {
                                         state.runtime.set_buffer_unread(state, &buf.id, 0, 0);
@@ -243,16 +245,7 @@ pub fn handle_ddp(state: &AppState, handle: &Handle, msg: DdpMessage) {
                         }),
                     );
                 }
-                "video-conference" => {
-                    // Video conference ring / join / cancel events
-                    state.events.emit(
-                        "rocketchatVideoConference",
-                        json!({
-                            "accountId": handle.account_id,
-                            "payload": args,
-                        }),
-                    );
-                }
+                "video-conference" => super::calls::heard(state, handle, &args),
                 "otr" => {
                     // Legacy OTR handshake / notice
                     state.events.emit(
@@ -318,6 +311,8 @@ pub fn handle_ddp(state: &AppState, handle: &Handle, msg: DdpMessage) {
                         );
                     }
                 }
+                // A conference call of this room changed: somebody joined, it was answered, it is over.
+                "videoconf" => super::calls::changed(state, handle, args.first().and_then(|v| v.as_str()).unwrap_or("")),
                 "deleteMessageBulk" => {
                     if let Some(buf) = messages::buffer_of(state, &handle.account_id, rid) {
                         delete_in_bulk(state, handle, &buf.id, args.first().unwrap_or(&serde_json::Value::Null));

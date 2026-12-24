@@ -233,7 +233,8 @@ pub fn system_message_text(t: &str, who: &str, msg_text: &str) -> Option<String>
         "subscription-role-removed" => format!("{who} removed a role from {msg_text}"),
         "discussion-created" => format!("{who} started a discussion: {msg_text}"),
         "otr" => format!("OTR session notice from {who}: {msg_text} (moho uses Rocket.Chat E2EE; legacy OTR is view-only)"),
-        "videoconf" => format!("{who} started a video conference"),
+        // A room's call is announced by the provider's app or by rocket.cat; the card says who started it.
+        "videoconf" => "A video call was started".to_string(),
         "livechat-close" => format!("Livechat conversation closed by {who}"),
         _ => return None,
     })
@@ -286,7 +287,8 @@ pub fn record(state: &AppState, handle: &Handle, msg: &Value) -> bool {
     // Handle system messages
     if !msg_type.is_empty() && msg_type != "e2e" {
         if let Some(sys_text) = system_message_text(msg_type, &from_display, raw_text) {
-            return state.runtime.record_message_at(
+            let call = super::calls::call_of(msg);
+            let kept = state.runtime.record_message_at(
                 state,
                 account_id,
                 &buffer.name,
@@ -299,13 +301,17 @@ pub fn record(state: &AppState, handle: &Handle, msg: &Value) -> bool {
                 Some(id.to_string()),
                 false,
                 None,
-                Vec::new(),
+                call.map(super::calls::first_card).into_iter().collect(),
                 Vec::new(),
                 None,
                 Some(ts),
                 None,
                 None,
             );
+            if let Some(call) = call.filter(|_| kept) {
+                super::calls::changed(state, handle, call);
+            }
+            return kept;
         }
     }
 
