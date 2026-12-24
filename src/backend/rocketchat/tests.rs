@@ -119,3 +119,27 @@ fn persists_rocketchat_account_config_with_expected_account_id() {
     assert!(loaded.omnichannel_enabled);
     assert!(loaded.use_tor);
 }
+
+#[test]
+fn a_bulk_deletion_says_what_is_gone() {
+    use super::events::{bulk_of, Bulk};
+    let date = |ms: i64| json!({ "$date": ms });
+    // Ids go before the span.
+    assert_eq!(
+        bulk_of(&json!({ "rid": "r", "excludePinned": true, "ids": ["a", "b"], "ts": { "$gt": date(0), "$lt": date(9_000) } })),
+        Bulk::Ids(vec!["a".into(), "b".into()])
+    );
+    // Whole seconds inside the span: 2 to 8 of 1.5 s to 9 s.
+    assert_eq!(
+        bulk_of(&json!({ "users": ["ada"], "ignoreDiscussion": true, "ts": { "$gte": date(1_500), "$lt": date(9_000) } })),
+        Bulk::Span { after: 1, until: 8, users: vec!["ada".into()], keep_system: true }
+    );
+    assert_eq!(
+        bulk_of(&json!({ "ts": { "$gt": "1970-01-01T00:00:01.000Z", "$lte": "1970-01-01T00:00:04.500Z" } })),
+        Bulk::Span { after: 1, until: 3, users: vec![], keep_system: false }
+    );
+    // Not sure what went, or only files: nothing is taken off.
+    assert_eq!(bulk_of(&json!({ "excludePinned": true, "ts": { "$lt": date(9_000) } })), Bulk::Nothing);
+    assert_eq!(bulk_of(&json!({ "filesOnly": true, "ids": ["a"] })), Bulk::Nothing);
+    assert_eq!(bulk_of(&json!({})), Bulk::Nothing);
+}

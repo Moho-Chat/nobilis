@@ -320,10 +320,7 @@ pub fn handle_ddp(state: &AppState, handle: &Handle, msg: DdpMessage) {
                 }
                 "deleteMessageBulk" => {
                     if let Some(buf) = messages::buffer_of(state, &handle.account_id, rid) {
-                        state.events.emit(
-                            "rocketchatBulkDelete",
-                            json!({ "bufferId": buf.id, "detail": args }),
-                        );
+                        delete_in_bulk(state, handle, &buf.id, args.first().unwrap_or(&serde_json::Value::Null));
                     }
                 }
                 _ => {}
@@ -382,4 +379,58 @@ pub fn handle_ddp(state: &AppState, handle: &Handle, msg: DdpMessage) {
         },
         _ => {}
     }
+}
+
+/// Takes off what a prune or the room's retention rule deleted, each message told like any other deletion.
+fn delete_in_bulk(state: &AppState, handle: &Handle, buffer_id: &str, detail: &serde_json::Value) {
+    let gone = match bulk_of(detail) {
+        Bulk::Nothing => return,
+        Bulk::Ids(ids) => ids,
+        Bulk::Span { after, until, users, keep_system } => {
+            let Ok(held) = state.store.messages_between(buffer_id, after, until, i64::MAX) else { return };
+            let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+            held.into_iter()
+                .filter(|m| !(keep_system && m.kind == "system"))
+                .filter(|m| users.is_empty() || m.sender_id.as_deref().and_then(|id| world.users.get(id)).is_some_and(|u| users.contains(&u.username)))
+                .map(|m| m.id)
+                .collect()
+        }
+    };
+    for id in gone {
+        let _ = state.store.delete_message(buffer_id, &id);
+        state.events.emit("messageDeleted", json!({ "bufferId": buffer_id, "id": id }));
+    }
+}
+
+/// What a `deleteMessageBulk` notice says is gone.
+#[derive(Debug, PartialEq)]
+pub enum Bulk {
+    /// Nothing this end can be sure of.
+    Nothing,
+    Ids(Vec<String>),
+    /// Everything after one second up to another, by these usernames (none named: by anybody).
+    Span { after: i64, until: i64, users: Vec<String>, keep_system: bool },
+}
+
+/// Reads a `deleteMessageBulk` notice (Rocket.Chat's `StreamerEvents`: ids go before the time span). A prune of files
+/// only leaves the messages, and one that spares pinned messages does not say which those are, so neither deletes
+/// here. The marker of a discussion is a system line, so one that spares discussions leaves those lines.
+pub fn bulk_of(detail: &serde_json::Value) -> Bulk {
+    let words = |key: &str| -> Vec<String> { detail[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect() };
+    if detail["filesOnly"].as_bool() == Some(true) {
+        return Bulk::Nothing;
+    }
+    let ids = words("ids");
+    if !ids.is_empty() {
+        return Bulk::Ids(ids);
+    }
+    let millis = |key: &str| {
+        let v = &detail["ts"][key];
+        v["$date"].as_i64().or_else(|| v.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|t| t.timestamp_millis()))
+    };
+    // Messages are held by the second: one at the edge of the span is deleted only when its whole second is inside.
+    let from = millis("$gte").or_else(|| millis("$gt").map(|t| t + 1)).map(|t| t.div_euclid(1000) + i64::from(t.rem_euclid(1000) != 0));
+    let to = millis("$lte").or_else(|| millis("$lt").map(|t| t - 1)).map(|t| (t + 1).div_euclid(1000) - 1);
+    let Some(until) = to.filter(|_| detail["excludePinned"].as_bool() != Some(true)) else { return Bulk::Nothing };
+    Bulk::Span { after: from.unwrap_or(0) - 1, until, users: words("users"), keep_system: detail["ignoreDiscussion"].as_bool() == Some(true) }
 }
