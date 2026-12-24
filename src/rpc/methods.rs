@@ -6659,6 +6659,7 @@ pub async fn dispatch(
                     "manage" => manage::run(state, &handle, &need_buffer()?, p_str(params, "do", ""), params).await?,
                     "openTeams" => manage::open_teams(&handle).await?,
                     "browse" => manage::browse(&handle, &team, p_str(params, "term", "")).await?,
+                    "joinChannel" => serde_json::json!({ "bufferId": manage::join_listed(state, &handle, p_str(params, "channelId", "")).await? }),
                     "createChannel" => serde_json::json!({ "bufferId": manage::create_channel(state, &handle, &team, p_str(params, "name", ""), p_bool(params, "private", false), p_str(params, "purpose", "")).await? }),
                     "leaveTeam" => {
                         manage::leave_team(state, &handle, &team).await?;

@@ -66,6 +66,15 @@ async fn join_channel(state: &AppState, handle: &Handle, channel_id: &str) -> Re
     Ok(())
 }
 
+/// Joins one of the channels `browse` listed, by its id, and says which conversation it is.
+pub async fn join_listed(state: &AppState, handle: &Handle, channel_id: &str) -> Result<String> {
+    if !super::is_id(channel_id) {
+        bail!("say which channel to join");
+    }
+    join_channel(state, handle, channel_id).await?;
+    messages::buffer_of(state, &handle.account_id, channel_id).map(|b| b.id).ok_or_else(|| anyhow!("the channel did not come up"))
+}
+
 /// A team by its name in addresses or what it is called, among those the account is in or may join.
 async fn find_team(handle: &Handle, name: &str) -> Option<String> {
     let lowered = name.to_lowercase();
@@ -204,6 +213,17 @@ pub fn url_name(display: &str) -> String {
     }
 }
 
+/// The permissions that let somebody see a team's webhooks. A newer server (12.1's `team_admin` role, read from a running
+/// one) has split each of the older two into one's own and others'.
+const WEBHOOK_PERMISSIONS: [&str; 6] = [
+    "manage_incoming_webhooks",
+    "manage_outgoing_webhooks",
+    "manage_own_incoming_webhooks",
+    "manage_others_incoming_webhooks",
+    "manage_own_outgoing_webhooks",
+    "manage_others_outgoing_webhooks",
+];
+
 /// What the account may do in a channel and its team, for the window to offer only that.
 pub fn powers(handle: &Handle, buffer: &Buffer) -> Value {
     let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,7 +245,7 @@ pub fn powers(handle: &Handle, buffer: &Buffer) -> Value {
         "teamMembers": !team.is_empty() && world.may_in_team(team, "manage_team"),
         "teamRoles": !team.is_empty() && world.may_in_team(team, "manage_team_roles"),
         "teamInvite": !team.is_empty() && world.may_in_team(team, "invite_user"),
-        "webhooks": !team.is_empty() && (world.may_in_team(team, "manage_incoming_webhooks") || world.may_in_team(team, "manage_outgoing_webhooks")),
+        "webhooks": !team.is_empty() && WEBHOOK_PERMISSIONS.iter().any(|p| world.may_in_team(team, p)),
         "moderation": !channel.is_personal() && world.may_in_team(team, "manage_channel_roles"),
         "archived": channel.archived,
         "channelAdmin": world.members.get(&channel.id).is_some_and(|m| m.admin),
@@ -346,14 +366,22 @@ pub async fn run(state: &AppState, handle: &Handle, buffer: &Buffer, action: &st
         "webhooks" => {
             let query = [("team_id", team.clone()), ("per_page", "100".to_string())];
             let (incoming, outgoing) = tokio::join!(handle.api.get("/api/v4/hooks/incoming", &query), handle.api.get("/api/v4/hooks/outgoing", &query));
-            let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
-            let describe = |h: &Value, kind: &str| {
-                let channel = h["channel_id"].as_str().and_then(|c| world.channels.get(c)).map(|c| world.title_of(c, &handle.server.teammate_name));
-                json!({ "id": h["id"], "kind": kind, "name": h["display_name"], "description": h["description"], "channel": channel, "by": world.name_of(h["creator_id"].as_str().unwrap_or(""), &handle.server.teammate_name), "triggers": h["trigger_words"] })
+            // An account may be let into one kind and not the other; refused both, it is told so.
+            let (incoming, outgoing) = match (incoming, outgoing) {
+                (Err(e), Err(_)) => return Err(err(e)),
+                (i, o) => (i.unwrap_or(Value::Null), o.unwrap_or(Value::Null)),
             };
-            let mut out: Vec<Value> = incoming.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|h| describe(h, "incoming")).collect();
-            out.extend(outgoing.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|h| describe(h, "outgoing")));
-            Ok(json!(out))
+            let hooks: Vec<(&Value, &str)> = incoming.as_array().into_iter().flatten().map(|h| (h, "incoming")).chain(outgoing.as_array().into_iter().flatten().map(|h| (h, "outgoing"))).collect();
+            let makers: Vec<Value> = hooks.iter().map(|(h, _)| json!({ "user_id": hook_maker(h) })).collect();
+            messages::learn_authors(handle, &makers.iter().collect::<Vec<_>>()).await;
+            let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(json!(hooks
+                .into_iter()
+                .map(|(h, kind)| {
+                    let channel = h["channel_id"].as_str().and_then(|c| world.channels.get(c)).map(|c| world.title_of(c, &handle.server.teammate_name));
+                    json!({ "id": h["id"], "kind": kind, "name": h["display_name"], "description": h["description"], "channel": channel, "by": world.name_of(hook_maker(h), &handle.server.teammate_name), "triggers": h["trigger_words"] })
+                })
+                .collect::<Vec<_>>()))
         }
         "moderation" => {
             let list = handle.api.get(&format!("/api/v4/channels/{channel}/moderations"), &[]).await.map_err(err)?;
@@ -368,6 +396,11 @@ pub async fn run(state: &AppState, handle: &Handle, buffer: &Buffer, action: &st
         }
         other => bail!("there is no such action as {other}"),
     }
+}
+
+/// Who made a webhook: the server says `creator_id` on an outgoing one and `user_id` on an incoming one.
+fn hook_maker(hook: &Value) -> &str {
+    ["creator_id", "user_id"].iter().find_map(|k| hook[*k].as_str().filter(|id| !id.is_empty())).unwrap_or("")
 }
 
 /// A person by id or username.
@@ -391,6 +424,13 @@ mod tests {
         assert_eq!(read_target("~off-topic"), Some(Target::Name("off-topic".into())));
         assert_eq!(read_target("beta"), Some(Target::Name("beta".into())));
         assert_eq!(read_target("  "), None);
+    }
+
+    #[test]
+    fn a_webhooks_maker_is_named_either_way() {
+        assert_eq!(hook_maker(&json!({ "id": "h1", "user_id": "u1" })), "u1");
+        assert_eq!(hook_maker(&json!({ "id": "h2", "creator_id": "u2" })), "u2");
+        assert_eq!(hook_maker(&json!({ "id": "h3" })), "");
     }
 
     #[test]
