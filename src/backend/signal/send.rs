@@ -534,16 +534,31 @@ pub async fn react(state: &AppState, buffer: &Buffer, msg_id: &str, emoji: &str,
     Ok(())
 }
 
-/// Takes one of the account's own messages back, for everyone.
-pub async fn delete(state: &AppState, buffer: &Buffer, msg_id: &str) -> Result<(), String> {
+/// How long after it was sent a message can be taken back, as Signal's clients have it. Note to Self is not held to it.
+const DELETABLE_FOR_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether a message can (still) be taken back. Others' clients ignore a later one, so it must not look gone for them.
+fn may_delete(sent_ms: u64, now_ms: u64, note_to_self: bool) -> Result<(), String> {
+    if !note_to_self && now_ms.saturating_sub(sent_ms) > DELETABLE_FOR_MS {
+        return Err("Signal lets a message be deleted for everyone for a day after it was sent, and this one is older. It can still be deleted here".to_string());
+    }
+    Ok(())
+}
+
+/// Takes one of the account's own messages back: for `everyone`, or from this computer alone, which nobody is told of.
+pub async fn delete(state: &AppState, buffer: &Buffer, msg_id: &str, everyone: bool) -> Result<(), String> {
     let (handle, thread) = target(state, buffer)?;
     let (sent_ms, author) = ids::parse_message_id(msg_id).ok_or("that is not a Signal message")?;
     if author != handle.own {
         return Err("Only your own messages can be taken back".to_string());
     }
-    let target_ms = super::revisions::latest_ms(&handle.store, msg_id, sent_ms);
     let gone_from = thread.clone();
-    ask(&handle, |done| Command::Delete { thread, target_ms, done }).await?;
+    if everyone {
+        let note_to_self = matches!(&thread, Thread::Contact(id) if ids::uuid_of(id) == handle.own);
+        may_delete(sent_ms, commands::now_ms(), note_to_self)?;
+        let target_ms = super::revisions::latest_ms(&handle.store, msg_id, sent_ms);
+        ask(&handle, |done| Command::Delete { thread, target_ms, done }).await?;
+    }
     super::expiry::erase(state, &handle.store, Some(&gone_from), &buffer.id, msg_id).await;
     Ok(())
 }
@@ -1412,6 +1427,15 @@ mod tests {
         assert_eq!((dm.quote.and_then(|q| q.id), dm.expire_timer, dm.expire_timer_version), (Some(7), Some(60), Some(4)));
         let bare = revised(None, "x", "x".into(), Vec::new(), vec![file(super::super::media::LONG_TEXT)]);
         assert_eq!((bare.body.as_deref(), bare.attachments.len()), (Some("x"), 1));
+    }
+
+    #[test]
+    fn a_message_is_taken_back_from_everyone_for_a_day() {
+        let day = DELETABLE_FOR_MS;
+        assert!(may_delete(1000, 1000 + day, false).is_ok());
+        assert!(may_delete(1000, 1001 + day, false).unwrap_err().contains("a day"));
+        assert!(may_delete(1000, 1001 + day, true).is_ok(), "Note to Self");
+        assert!(may_delete(2000, 1000, false).is_ok(), "a clock behind the one it was sent by");
     }
 
     #[test]

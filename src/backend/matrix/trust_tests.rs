@@ -345,8 +345,9 @@ async fn emoji_make_a_new_session_trusted_and_bring_it_the_signing_keys() {
     assert!(moho.holds_all_keys().await, "asked the phone for the keys and got them");
 }
 
-/// moho shows, the phone scans. Mode 1 where moho holds the keys, mode 2 where the phone does.
-async fn scanned(shows: &Session, scans: &Session, mode: u8) {
+/// moho shows, the phone scans, and moho asks about it: the check's id, and the phone's end of it. Mode 1 where moho
+/// holds the keys, mode 2 where the phone does.
+async fn as_far_as_the_question(shows: &Session, scans: &Session, mode: u8) -> (String, matrix_sdk_crypto::QrVerification) {
     let request = {
         let device = scans.crypto.machine.get_device(&scans.user, <&DeviceId>::from(shows.device.as_str()), None).await.unwrap().unwrap();
         // A phone with a camera; moho itself offers to show only.
@@ -364,6 +365,21 @@ async fn scanned(shows: &Session, scans: &Session, mode: u8) {
     assert_eq!(payload[7], mode);
     let qr = request.scan_qr_code(QrVerificationData::from_bytes(payload).unwrap()).await.unwrap().unwrap();
     scans.send(qr.reciprocate().unwrap()).await;
+    turns(&[shows, scans], 4).await;
+    let states: Vec<_> = shows.told("matrixVerificationStatus").iter().map(|s| s["state"].clone()).collect();
+    assert_eq!(states.last(), Some(&json!("scanned")), "the window was never asked: {states:?}");
+    assert!(!qr.is_done(), "the scan was confirmed without being asked about");
+    assert!(!shows.trusts_device(&scans.device).await, "trusted before anybody said so");
+    (id, qr)
+}
+
+async fn scanned(shows: &Session, scans: &Session, mode: u8) {
+    let (id, qr) = as_far_as_the_question(shows, scans, mode).await;
+    shows.they_match(&id).await.unwrap();
+    // Pressed twice.
+    if shows.verifying(&id).is_some() {
+        shows.they_match(&id).await.unwrap();
+    }
     turns(&[shows, scans], 4).await;
     assert!(qr.is_done(), "{:?}", qr.state());
     assert!(shows.verifying(&id).is_none());
@@ -387,6 +403,22 @@ async fn a_scan_makes_a_new_session_trusted_when_the_one_scanning_holds_the_keys
     let server = Homeserver::start().await;
     let (phone, moho) = phone_and_moho(&server).await;
     scanned(&moho, &phone, 2).await;
+}
+
+#[tokio::test]
+async fn a_scan_the_other_device_does_not_show_is_refused_and_trusts_nobody() {
+    let server = Homeserver::start().await;
+    let (phone, moho) = phone_and_moho(&server).await;
+    let (id, qr) = as_far_as_the_question(&moho, &phone, 2).await;
+    verification::confirm_sas(&moho.state, &moho.account_id, &id, false).await.unwrap();
+    assert!(moho.verifying(&id).is_none());
+    assert_eq!(moho.told("matrixVerificationResult").first().map(|r| r["success"].clone()), Some(json!(false)));
+    turns(&[&moho, &phone], 4).await;
+    assert!(qr.is_cancelled(), "{:?}", qr.state());
+    moho.look_again().await;
+    phone.look_again().await;
+    assert!(!moho.trusts_own_identity().await);
+    assert!(!moho.trusts_device("PHONE").await && !phone.trusts_device("MOHO").await);
 }
 
 #[tokio::test]

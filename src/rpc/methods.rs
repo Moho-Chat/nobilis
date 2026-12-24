@@ -5288,10 +5288,14 @@ pub async fn dispatch(
                         Err(e) => (None, Some(format!("{e:#}"))),
                     },
                 },
-                Some(buffer) if buffer.account_id.starts_with("signal:") => match backend::signal::send::delete(state, &buffer, msg_id).await {
-                    Ok(()) => (Some(ok_node()), None),
-                    Err(e) => (None, Some(e)),
-                },
+                Some(buffer) if buffer.account_id.starts_with("signal:") => {
+                    // For everyone unless the window says it is only to be removed from this computer.
+                    let everyone = params.get("forEveryone").and_then(|v| v.as_bool()).unwrap_or(true);
+                    match backend::signal::send::delete(state, &buffer, msg_id, everyone).await {
+                        Ok(()) => (Some(ok_node()), None),
+                        Err(e) => (None, Some(e)),
+                    }
+                }
                 Some(buffer) if buffer.account_id.starts_with("telegram:") => {
                     // For everyone unless the window says it is only to be removed from this account's view.
                     let everyone = params.get("forEveryone").and_then(|v| v.as_bool()).unwrap_or(true);

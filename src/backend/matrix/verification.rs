@@ -335,13 +335,12 @@ async fn confirm_scan(
     let Some(outgoing) = qr.confirm_scanning() else {
         tracing::info!("matrix[{account_id}]: a scan was confirmed while the code was in state {before:?}");
         match before {
-            // Already finished. Both of these mean the flow got where it was
-            // going without this press, which is a success arriving out of
-            // order rather than a failure - and telling somebody their
-            // verification failed when the device is verified is worse than
-            // saying nothing.
-            matrix_sdk_crypto::QrVerificationState::Confirmed
-            | matrix_sdk_crypto::QrVerificationState::Done { .. } => {
+            // A second press of Yes. The first one is on its way, and `tick`
+            // says how it ends once the other side has.
+            matrix_sdk_crypto::QrVerificationState::Confirmed => return Ok(()),
+            // Already finished: a success arriving out of order rather than
+            // a failure.
+            matrix_sdk_crypto::QrVerificationState::Done { .. } => {
                 state.events.emit(
                     "matrixVerificationResult",
                     serde_json::json!({ "accountId": account_id, "verificationId": verification_id, "success": true }),
@@ -716,28 +715,10 @@ pub async fn tick(state: &AppState, account_id: &str, session: &CryptoSession, o
                     });
                     if changed {
                         tracing::info!("matrix verification[{id}]: QR flow is {named}");
-                        // Answered here rather than asked about. The spec has
-                        // the side that showed the code confirm that the
-                        // other device reported success, and Element asks -
-                        // but the scan already proves the scanner held this
-                        // screen's code, and a second dialog on top of a
-                        // gesture somebody has just performed reads as the
-                        // client not believing them. So it is confirmed as
-                        // soon as the scan lands.
-                        if named == "scanned" {
-                            match qr.confirm_scanning() {
-                                Some(outgoing) => {
-                                    if let Err(e) = session
-                                        .send_verification_request(homeserver_url, access_token, outgoing)
-                                        .await
-                                    {
-                                        tracing::warn!("matrix verification[{id}]: confirming the scan failed: {e:#}");
-                                    }
-                                    session.process_outgoing_requests(homeserver_url, access_token).await;
-                                }
-                                None => tracing::warn!("matrix verification[{id}]: a scan arrived that could not be confirmed"),
-                            }
-                        }
+                        // "scanned" is asked about, never answered here: this side
+                        // knows only that a scan was reported to it. That it was
+                        // the device in the person's hand is what the tick on that
+                        // device says, and only they can see it (`confirm_scan`).
                         match named {
                             "done" => {
                                 if let Err(e) = session.machine.query_missing_secrets_from_other_sessions().await {
@@ -1201,6 +1182,15 @@ mod tests {
             let scan = matrix_sdk_crypto::matrix_sdk_qrcode::QrVerificationData::from_bytes(payload).unwrap();
             let qr = request.scan_qr_code(scan).await.unwrap().unwrap();
             session.send_verification_request(&homeserver, &token, qr.reciprocate().unwrap()).await.unwrap();
+            // Nobody is trusted for having scanned: the person holding both says so first.
+            until("it asks about the scan", || async {
+                shows.state.runtime.get_matrix_verification(&shows.account_id, &id).is_some_and(|v| v.qr_state.as_deref() == Some("scanned"))
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(!qr.is_done(), "the scan was confirmed without being asked about");
+            assert!(!trusts(shows, &phone).await, "the phone is trusted before anybody said so");
+            confirm_sas(&shows.state, &shows.account_id, &id, true).await.unwrap();
             until("the scan is done on the phone", || async { qr.is_done() }).await;
             until("and where the code was", || async { shows.state.runtime.get_matrix_verification(&shows.account_id, &id).is_none() }).await;
             until("they trust the identity", || async { trusts_itself(&phone).await && trusts_itself(shows).await }).await;
