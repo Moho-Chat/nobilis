@@ -412,14 +412,32 @@ pub async fn run_command(state: &AppState, handle: &Handle, buffer: &Buffer, lin
         }
     }
     if let Some(goto) = answer["goto_location"].as_str().filter(|g| !g.is_empty()) {
-        state.events.emit("openUrl", json!({ "url": goto }));
+        if let Some(url) = page_to_open(handle.api.base(), goto) {
+            state.events.emit("openUrl", json!({ "accountId": handle.account_id, "url": url }));
+        }
     }
     Ok(())
+}
+
+/// The page a command's answer sends its asker to. An integration may name one on the server without the server.
+fn page_to_open(base: &str, goto: &str) -> Option<String> {
+    let url = reqwest::Url::parse(&format!("{}/", base.trim_end_matches('/'))).ok()?.join(goto.trim()).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_opens_only_a_web_page() {
+        let page = |goto| page_to_open("https://chat.example.org", goto);
+        assert_eq!(page("https://forms.example.org/a?b=1").as_deref(), Some("https://forms.example.org/a?b=1"));
+        assert_eq!(page("/orchard/channels/lantern").as_deref(), Some("https://chat.example.org/orchard/channels/lantern"));
+        assert_eq!(page("file:///etc/passwd"), None);
+        assert_eq!(page("mattermost://x"), None);
+    }
+
 
     #[test]
     fn an_answer_of_posts_is_read_in_the_servers_order() {
