@@ -1080,7 +1080,8 @@ impl Store {
             "SELECT msg_id, from_nick, body, ts, is_action, is_highlight, kind, reply_to_id, reply_to_from, reply_to_body, edited, reactions, is_own, avatar_url, embeds, sender_id, attachments, html, sender_color, badges, reply_is_thread, reply_forwarded, components, reply_thread_root, reply_chat, moderated, delivery
              FROM messages
              WHERE buffer_id = ?1 AND ts > ?2
-             ORDER BY ts ASC LIMIT ?3",
+               AND ts <= COALESCE((SELECT ts FROM messages WHERE buffer_id = ?1 AND ts > ?2 ORDER BY ts ASC LIMIT 1 OFFSET ?3 - 1), ts)
+             ORDER BY ts ASC",
         )?;
         let rows = stmt.query_map(params![buffer_id, after, limit], |row| Self::row_to_message(buffer_id, row))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1093,6 +1094,10 @@ impl Store {
     /// into a table that is growing underneath the reader skips rows. Asking
     /// for "after the last one I saw" cannot.
     ///
+    /// Times are whole seconds, so a page never stops in the middle of one: it
+    /// runs past `limit` to the end of the last second it reached. Cut there,
+    /// the rest of that second would be before the next page and never seen.
+    ///
     /// `after` is exclusive and `until` inclusive, so passing the last
     /// timestamp of one page as the `after` of the next neither repeats a
     /// message nor drops one.
@@ -1102,8 +1107,9 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT msg_id, from_nick, body, ts, is_action, is_highlight, kind, reply_to_id, reply_to_from, reply_to_body, edited, reactions, is_own, avatar_url, embeds, sender_id, attachments, html, sender_color, badges, reply_is_thread, reply_forwarded, components, reply_thread_root, reply_chat, moderated, delivery
              FROM messages
-             WHERE buffer_id = ?1 AND ts > ?2 AND ts <= ?3
-             ORDER BY ts ASC LIMIT ?4",
+             WHERE buffer_id = ?1 AND ts > ?2
+               AND ts <= MIN(?3, COALESCE((SELECT ts FROM messages WHERE buffer_id = ?1 AND ts > ?2 ORDER BY ts ASC LIMIT 1 OFFSET ?4 - 1), ?3))
+             ORDER BY ts ASC",
         )?;
         let rows = stmt.query_map(params![buffer_id, after, until, limit], |row| Self::row_to_message(buffer_id, row))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1753,6 +1759,31 @@ mod tests {
         let path = dir.join("scrollback.db");
         let _ = std::fs::remove_file(&path);
         (Store::open(&path).expect("opening store"), dir)
+    }
+
+    #[test]
+    fn paging_forward_by_time_loses_nothing_said_in_the_same_second() {
+        let (s, dir) = store();
+        // Three in second 1, five in second 2 (more than a page), one in second 3.
+        for (i, ts) in [1, 1, 1, 2, 2, 2, 2, 2, 3].into_iter().enumerate() {
+            s.append_message("b", &format!("m{i}"), "someone", "hello", ts, false, false, "chat", None, &[], false, None, &[], &[], None, None, "channel", None, &[])
+                .unwrap();
+        }
+        let walk = |page: &dyn Fn(i64) -> Vec<crate::model::Message>| {
+            let (mut after, mut seen) = (0, 0);
+            loop {
+                let rows = page(after);
+                let Some(last) = rows.last() else { return seen };
+                assert!(last.ts > after);
+                after = last.ts;
+                seen += rows.len();
+            }
+        };
+        assert_eq!(walk(&|after| s.messages_between("b", after, 3, 2).unwrap()), 9);
+        assert_eq!(walk(&|after| s.messages_between("b", after, 2, 2).unwrap()), 8, "and not past the end");
+        assert_eq!(walk(&|after| s.messages_after("b", after, 2).unwrap()), 9);
+        assert_eq!(s.messages_after("b", 0, 1).unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
