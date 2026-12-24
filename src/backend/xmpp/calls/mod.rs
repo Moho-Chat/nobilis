@@ -73,13 +73,16 @@ pub struct Call {
     /// Our offer of a change, while the other end has not answered it; and theirs, while the window has not.
     pub pending: Option<Sdp>,
     pub peer_offer: Option<Sdp>,
+    /// The other end's part in the encrypted connection (`active` or `passive`), settled by the first answer for as long as the
+    /// call lasts: an answer has to name it, while every offer leaves it open.
+    pub their_setup: Option<String>,
     /// Who made each section (`initiator` or `responder`), where it is not the initiator.
     pub creators: Vec<(String, String)>,
 }
 
 impl Call {
     fn new(buffer_id: &str, peer: BareJid, full: Option<Jid>, outgoing: bool, phase: Phase) -> Self {
-        Self { buffer_id: buffer_id.to_string(), peer, full, outgoing, phase, offer: None, mids: Vec::new(), creds: Vec::new(), queued: Vec::new(), held: Vec::new(), ready: false, local: None, remote: None, pending: None, peer_offer: None, creators: Vec::new() }
+        Self { buffer_id: buffer_id.to_string(), peer, full, outgoing, phase, offer: None, mids: Vec::new(), creds: Vec::new(), queued: Vec::new(), held: Vec::new(), ready: false, local: None, remote: None, pending: None, peer_offer: None, their_setup: None, creators: Vec::new() }
     }
 }
 
@@ -256,6 +259,7 @@ pub async fn from_window(state: &AppState, handle: &Handle, buffer: &Buffer, eve
                 call.phase = Phase::Accepted;
                 call.ready = true;
                 call.creds = answer.media.iter().map(|m| (m.mid.clone(), m.ufrag.clone(), m.pwd.clone())).collect();
+                call.their_setup = renegotiate::settled(&answer).map(|ours| if ours == "active" { "passive".into() } else { "active".into() });
                 call.local = Some(answer.clone());
                 (call.full.clone().ok_or("nobody to answer")?, std::mem::take(&mut call.held), call.buffer_id.clone(), call.peer.clone())
             };
@@ -452,7 +456,7 @@ fn answered(state: &AppState, handle: &Handle, sid: &str, buffer_id: &str, peer:
         let mut s = handle.session();
         let Some(call) = s.calls.get_mut(sid) else { return };
         let (Some(offer), Some(remote)) = (call.pending.take(), call.remote.clone()) else { return };
-        let answer = renegotiate::answer(&offer, &remote, accepted);
+        let answer = renegotiate::answer(&offer, &remote, accepted, call.their_setup.as_deref());
         call.local = Some(offer);
         call.remote = Some(answer.clone());
         answer
@@ -672,6 +676,7 @@ pub async fn jingle_iq(state: &AppState, handle: &Handle, from: Option<Jid>, id:
                 c.phase = Phase::Accepted;
                 c.ready = true;
                 c.full = Some(from.clone());
+                c.their_setup = renegotiate::settled(&answer).map(str::to_string);
                 c.remote = Some(answer.clone());
                 std::mem::take(&mut c.held)
             };
