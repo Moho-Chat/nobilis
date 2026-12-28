@@ -75,6 +75,18 @@ pub fn bits_of(names: &[String]) -> Result<u64> {
     Ok(bits)
 }
 
+/// The bits of a mask that have no name here: a newer Fluxer's. The window never sees them, so writing a mask back must
+/// put them where they were, or a save of something else would quietly take them away.
+pub fn unnamed(bits: u64) -> u64 {
+    bits & !PERMISSIONS.iter().fold(0u64, |all, (_, bit, ..)| all | 1u64 << bit)
+}
+
+/// The allow and deny masks to write over a channel's overwrite for `target`: those named, and what it holds unnamed.
+fn overwrite_over(channel: &Value, target: &str, allow: &[String], deny: &[String]) -> Result<(u64, u64)> {
+    let now = channel["permission_overwrites"].as_array().into_iter().flatten().find(|o| o["id"].as_str() == Some(target) && o["type"].as_i64() == Some(0)).unwrap_or(&Value::Null);
+    Ok((bits_of(allow)? | unnamed(world::mask(&now["allow"])), bits_of(deny)? | unnamed(world::mask(&now["deny"]))))
+}
+
 fn names_in(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
 }
@@ -325,7 +337,9 @@ pub async fn reorder_roles(handle: &Handle, buffer: &Buffer, order: &[String]) -
 pub async fn set_role_permissions(handle: &Handle, buffer: &Buffer, role: Option<&str>, allow: &[String]) -> Result<()> {
     let guild = guild_of(handle, buffer)?;
     let role = role.unwrap_or(&guild).to_string();
-    handle.api.patch(&format!("/guilds/{guild}/roles/{role}"), &json!({ "permissions": bits_of(allow)?.to_string() })).await.map(|_| ()).map_err(fail)
+    let roles = handle.api.get(&format!("/guilds/{guild}/roles"), &[]).await.map_err(fail)?;
+    let now = roles.as_array().into_iter().flatten().find(|r| r["id"].as_str() == Some(role.as_str())).map_or(0, |r| world::mask(&r["permissions"]));
+    handle.api.patch(&format!("/guilds/{guild}/roles/{role}"), &json!({ "permissions": (bits_of(allow)? | unnamed(now)).to_string() })).await.map(|_| ()).map_err(fail)
 }
 
 /// Who may do what in one channel, for a role or (with none) for everybody; both lists empty takes the overwrite off.
@@ -333,10 +347,12 @@ pub async fn set_channel_permissions(handle: &Handle, buffer: &Buffer, channel: 
     let guild = guild_of(handle, buffer)?;
     let target = role.unwrap_or(&guild).to_string();
     let path = format!("/channels/{channel}/permissions/{target}");
-    if allow.is_empty() && deny.is_empty() {
+    let now = handle.api.get(&format!("/channels/{channel}"), &[]).await.map_err(fail)?;
+    let (allow, deny) = overwrite_over(&now, &target, allow, deny)?;
+    if allow == 0 && deny == 0 {
         return handle.api.delete(&path).await.map(|_| ()).map_err(fail);
     }
-    handle.api.put(&path, Some(&json!({ "type": 0, "allow": bits_of(allow)?.to_string(), "deny": bits_of(deny)?.to_string() }))).await.map(|_| ()).map_err(fail)
+    handle.api.put(&path, Some(&json!({ "type": 0, "allow": allow.to_string(), "deny": deny.to_string() }))).await.map(|_| ()).map_err(fail)
 }
 
 /// One audit log entry in words.
@@ -559,6 +575,19 @@ mod tests {
         assert_eq!(bits, (1 << 11) | (1 << 51));
         assert_eq!(names_of(bits), vec!["SEND_MESSAGES", "PIN_MESSAGES"]);
         assert!(bits_of(&["FLY".into()]).is_err());
+    }
+
+    #[test]
+    fn a_permission_without_a_name_here_stays_when_the_others_are_written() {
+        let strange = 1u64 << 60;
+        assert_eq!(unnamed(strange | 1 << 11), strange);
+        let channel = json!({ "permission_overwrites": [
+            { "id": "7", "type": 1, "allow": "1", "deny": "0" },
+            { "id": "7", "type": 0, "allow": (strange | 1 << 11).to_string(), "deny": "0" },
+        ] });
+        assert_eq!(overwrite_over(&channel, "7", &[], &["SEND_MESSAGES".into()]).unwrap(), (strange, 1 << 11));
+        assert_eq!(overwrite_over(&channel, "8", &[], &[]).unwrap(), (0, 0), "nothing left: the overwrite is taken off");
+        assert!(overwrite_over(&channel, "7", &["FLY".into()], &[]).is_err());
     }
 
     #[test]

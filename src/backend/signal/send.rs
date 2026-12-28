@@ -25,6 +25,19 @@ fn target(state: &AppState, buffer: &Buffer) -> Result<(Handle, Thread), String>
     Ok((handle, thread))
 }
 
+/// As `target`, for something new said in the conversation: refused too where only admins may speak, and to somebody
+/// whose safety number changed since they were verified.
+async fn to_speak_in(state: &AppState, buffer: &Buffer) -> Result<(Handle, Thread), String> {
+    let (handle, thread) = target(state, buffer)?;
+    if let Thread::Group(key) = &thread {
+        if let Ok(Some(group)) = presage::store::ContentsStore::group(&handle.store, *key).await {
+            may_send(&group, &handle.own)?;
+        }
+    }
+    held_for_safety_number(state, buffer, &handle, &thread).await?;
+    Ok((handle, thread))
+}
+
 async fn ask(handle: &Handle, make: impl FnOnce(Done) -> Command) -> Result<u64, String> {
     let (done, answer) = oneshot::channel();
     handle.commands.send(make(done)).map_err(|_| "that Signal account is not connected".to_string())?;
@@ -33,11 +46,6 @@ async fn ask(handle: &Handle, make: impl FnOnce(Done) -> Command) -> Result<u64,
         Ok(Err(_)) => Err("the connection ended before Signal answered".to_string()),
         Err(_) => Err("Signal did not answer in time".to_string()),
     }
-}
-
-/// Sends text, optionally as a reply to the message `reply_to`.
-pub async fn text(state: &AppState, buffer: &Buffer, body: &str, reply_to: Option<&str>) -> Result<(), String> {
-    files(state, buffer, body, &[], reply_to, None).await
 }
 
 /// The most Signal takes in one attachment, and in one message.
@@ -91,21 +99,8 @@ async fn files_as(state: &AppState, buffer: &Buffer, body: &str, paths: &[(Strin
     if buffer.remote_id.as_deref() == Some(super::stories::REMOTE) {
         return story_reply(state, buffer, body, paths, reply_to).await;
     }
-    let (handle, thread) = target(state, buffer)?;
-    if let Thread::Group(key) = &thread {
-        if let Ok(Some(group)) = presage::store::ContentsStore::group(&handle.store, *key).await {
-            may_send(&group, &handle.own)?;
-        }
-    }
-    held_for_safety_number(state, buffer, &handle, &thread).await?;
-    // In a group, `@Name` for a member is a mention, which Signal carries as a character and a range over it.
-    let (body, mentioned) = match &thread {
-        Thread::Group(key) => compose::mentions(body, &members_of(state, buffer, &handle, key).await),
-        Thread::Contact(_) => (body.to_string(), Vec::new()),
-    };
-    let (plain, mut styles) = compose::parse(&body);
-    styles.extend(compose::mention_ranges(&plain, &mentioned));
-    styles.sort_by_key(|r| (r.start, std::cmp::Reverse(r.length)));
+    let (handle, thread) = to_speak_in(state, buffer).await?;
+    let (plain, styles, mentioned) = composed(state, buffer, &handle, &thread, body).await;
     if plain.trim().is_empty() && paths.is_empty() {
         return Err("there is nothing to send".to_string());
     }
@@ -140,7 +135,7 @@ async fn files_as(state: &AppState, buffer: &Buffer, body: &str, paths: &[(Strin
         uploads.push(super::Upload { name, content_type: content_type.to_string(), bytes, width, height, voice });
     }
     if let Some(whole) = long {
-        uploads.push(super::Upload { name: "long-message.txt".to_string(), content_type: super::media::LONG_TEXT.to_string(), bytes: whole.into_bytes(), width: None, height: None, voice: false });
+        uploads.push(long_text_file(whole));
     }
     let pointers = if uploads.is_empty() {
         Vec::new()
@@ -160,7 +155,10 @@ async fn files_as(state: &AppState, buffer: &Buffer, body: &str, paths: &[(Strin
         }
         pointers
     };
-    let quote = reply_to.and_then(|id| commands::quote_of(state, &handle.store, &buffer.id, id));
+    let quote = match reply_to {
+        Some(id) => commands::quote_of(state, &handle.store, &thread, &buffer.id, id).await,
+        None => None,
+    };
     let reply = reply_to.zip(quote.as_ref()).map(|(id, q)| crate::model::ReplyPreview {
         id: id.to_string(),
         from: q.author_aci.as_deref().and_then(|a| uuid::Uuid::parse_str(a).ok()).map(|a| name_here(state, buffer, &a, &handle)).unwrap_or_default(),
@@ -171,21 +169,15 @@ async fn files_as(state: &AppState, buffer: &Buffer, body: &str, paths: &[(Strin
         chat: None,
     });
     let (plain_for_wire, ranges_for_wire) = (wire_text, wire_ranges);
-    let timer = presage::store::ContentsStore::expire_timer(&handle.store, &thread).await.ok().flatten().map(|(seconds, _)| seconds).filter(|s| *s > 0);
     let noted_thread = thread.clone();
     let sent_pointers = pointers.clone();
     let at = ask(&handle, |done| Command::Send { thread, body: plain_for_wire, ranges: ranges_for_wire, quote, attachments: sent_pointers, view_once, done }).await?;
-    let own = state.runtime.own_identity(&buffer.account_id).unwrap_or_else(|| "Me".to_string());
     if view_once {
         // Not kept here either: the sender cannot open it again on any device, as on the phone.
-        state.runtime.record_message_at(
-            state, &buffer.account_id, &buffer.name, &buffer.kind, &own, VIEW_ONCE_SENT, false, "chat", reply, Some(ids::message_id(at, &handle.own)), false, None, Vec::new(), Vec::new(), Some(handle.own.to_string()), Some((at / 1000) as i64), None, None,
-        );
-        state.runtime.set_message_delivery(state, &buffer.id, &ids::message_id(at, &handle.own), "sent");
+        draw_sent(state, &handle, buffer, &noted_thread, at, VIEW_ONCE_SENT, None, reply, Vec::new(), Vec::new()).await;
         return Ok(());
     }
-    let names: Vec<(String, String)> = mentioned.iter().map(|id| (id.to_string(), name_here(state, buffer, id, &handle))).collect();
-    let drawn = ranges::render(&plain, &styles, |aci| names.iter().find(|(id, _)| id == aci).map(|(_, n)| n.clone()).unwrap_or_else(|| "someone".to_string()));
+    let drawn = drawn_here(&plain, &styles, &mentioned);
     // The files are on hand already: they go into the cache under the names the attachments will be looked for by.
     let mut attachments = super::media::attachments_of(&buffer.account_id, &noted_thread, &handle.own, at, &pointers);
     attachments.retain(|a| a.mimetype.as_deref() != Some(super::media::LONG_TEXT));
@@ -203,17 +195,47 @@ async fn files_as(state: &AppState, buffer: &Buffer, body: &str, paths: &[(Strin
         Some(content) => super::media::data_message_of(&content).map(|dm| super::media::previews_of(&buffer.account_id, &noted_thread, &handle.own, at, dm)).unwrap_or_default(),
         None => Vec::new(),
     };
+    draw_sent(state, &handle, buffer, &noted_thread, at, &drawn.body, drawn.html, reply, embeds, attachments).await;
+    Ok(())
+}
+
+/// What was typed as Signal carries it: the text, its styles and mentions, and who is mentioned (with what they are called
+/// here). In a group, `@Name` for a member is a mention, which Signal carries as a character and a range over it.
+async fn composed(state: &AppState, buffer: &Buffer, handle: &Handle, thread: &Thread, body: &str) -> (String, Vec<presage::proto::BodyRange>, Vec<(String, uuid::Uuid)>) {
+    let members = match thread {
+        Thread::Group(key) => members_of(state, buffer, handle, key).await,
+        Thread::Contact(_) => Vec::new(),
+    };
+    let (body, mentioned) = compose::mentions(body, &members);
+    let (plain, mut styles) = compose::parse(&body);
+    styles.extend(compose::mention_ranges(&plain, &mentioned));
+    styles.sort_by_key(|r| (r.start, std::cmp::Reverse(r.length)));
+    let named = members.into_iter().filter(|(_, id)| mentioned.contains(id)).collect();
+    (plain, styles, named)
+}
+
+/// Text just composed, as the window draws it.
+fn drawn_here(plain: &str, styles: &[presage::proto::BodyRange], mentioned: &[(String, uuid::Uuid)]) -> ranges::Rendered {
+    ranges::render(plain, styles, |aci| mentioned.iter().find(|(_, id)| id.to_string() == aci).map(|(name, _)| name.clone()).unwrap_or_else(|| "someone".to_string()))
+}
+
+/// The file that carries the whole of a text too long for a message.
+fn long_text_file(whole: String) -> super::Upload {
+    super::Upload { name: "long-message.txt".to_string(), content_type: super::media::LONG_TEXT.to_string(), bytes: whole.into_bytes(), width: None, height: None, voice: false }
+}
+
+/// Draws a message the account just sent: as sent, and to disappear when its conversation's messages do.
+#[allow(clippy::too_many_arguments)]
+async fn draw_sent(state: &AppState, handle: &Handle, buffer: &Buffer, thread: &Thread, at: u64, body: &str, html: Option<String>, reply: Option<crate::model::ReplyPreview>, embeds: Vec<crate::model::Embed>, attachments: Vec<crate::model::Attachment>) {
+    let own = state.runtime.own_identity(&buffer.account_id).unwrap_or_else(|| "Me".to_string());
+    let id = ids::message_id(at, &handle.own);
     state.runtime.record_message_at(
-        state, &buffer.account_id, &buffer.name, &buffer.kind, &own, &drawn.body, false, "chat", reply, Some(ids::message_id(at, &handle.own)), false, None, embeds, attachments, Some(handle.own.to_string()), Some((at / 1000) as i64), drawn.html, None,
+        state, &buffer.account_id, &buffer.name, &buffer.kind, &own, body, false, "chat", reply, Some(id.clone()), false, None, embeds, attachments, Some(handle.own.to_string()), Some((at / 1000) as i64), html, None,
     );
     // Signal took it: sent. Delivered and read follow from the receipts (see `inbox::receipt_seen`).
-    state.runtime.set_message_delivery(state, &buffer.id, &ids::message_id(at, &handle.own), "sent");
-    // The conversation has a disappearing timer, which the library put on the message: it runs from now.
-    if let Some(seconds) = timer {
-        let ctx = super::people::Ctx::new(state, &buffer.account_id, handle.store.clone(), handle.own);
-        super::expiry::from_sent(&ctx, &buffer.id, &noted_thread, &ids::message_id(at, &handle.own), at, seconds);
-    }
-    Ok(())
+    state.runtime.set_message_delivery(state, &buffer.id, &id, "sent");
+    let ctx = super::people::Ctx::new(state, &buffer.account_id, handle.store.clone(), handle.own);
+    super::expiry::from_here(&ctx, &buffer.id, thread, &id, at).await;
 }
 
 /// Refuses a send to somebody (or a group with somebody) whose safety number changed after the account marked them
@@ -285,20 +307,10 @@ pub fn contact_card(name: &str, numbers: &[String], emails: &[String], organizat
 
 /// Shares a contact card in a conversation.
 pub async fn contact(state: &AppState, buffer: &Buffer, card: presage::proto::data_message::Contact) -> Result<(), String> {
-    let (handle, thread) = target(state, buffer)?;
-    if let Thread::Group(key) = &thread {
-        if let Ok(Some(group)) = presage::store::ContentsStore::group(&handle.store, *key).await {
-            may_send(&group, &handle.own)?;
-        }
-    }
-    held_for_safety_number(state, buffer, &handle, &thread).await?;
-    let sent = card.clone();
+    let (handle, thread) = to_speak_in(state, buffer).await?;
+    let (sent, to) = (card.clone(), thread.clone());
     let at = ask(&handle, |done| Command::SendContact { thread, card: Box::new(sent), done }).await?;
-    let own = state.runtime.own_identity(&buffer.account_id).unwrap_or_else(|| "Me".to_string());
-    let line = super::inbox::contact_words(&card);
-    let id = ids::message_id(at, &handle.own);
-    state.runtime.record_message_at(state, &buffer.account_id, &buffer.name, &buffer.kind, &own, &line, false, "chat", None, Some(id.clone()), false, None, Vec::new(), Vec::new(), Some(handle.own.to_string()), Some((at / 1000) as i64), None, None);
-    state.runtime.set_message_delivery(state, &buffer.id, &id, "sent");
+    draw_sent(state, &handle, buffer, &to, at, &super::inbox::contact_words(&card), None, None, Vec::new(), Vec::new()).await;
     Ok(())
 }
 
@@ -497,11 +509,7 @@ async fn story_reply(state: &AppState, buffer: &Buffer, body: &str, paths: &[(St
     // Drawn in the conversation with them, where Signal's clients put it, saying what it answers.
     let ctx = super::people::Ctx::new(state, &buffer.account_id, handle.store.clone(), handle.own);
     let theirs = super::people::buffer_for(&ctx, &thread).await;
-    let own = state.runtime.own_identity(&buffer.account_id).unwrap_or_else(|| "Me".to_string());
-    state.runtime.record_message_at(
-        state, &theirs.account_id, &theirs.name, &theirs.kind, &own, &format!("[Reply to a story]\n{plain}"), false, "chat", None, Some(ids::message_id(at, &handle.own)), false, None, Vec::new(), Vec::new(),
-        Some(handle.own.to_string()), Some((at / 1000) as i64), None, None,
-    );
+    draw_sent(state, &handle, &theirs, &thread, at, &format!("[Reply to a story]\n{plain}"), None, None, Vec::new(), Vec::new()).await;
     Ok(())
 }
 
@@ -515,6 +523,7 @@ pub async fn react(state: &AppState, buffer: &Buffer, msg_id: &str, emoji: &str,
         return Ok(());
     }
     let (handle, thread) = target(state, buffer)?;
+    held_for_safety_number(state, buffer, &handle, &thread).await?;
     let (sent_ms, target_author) = ids::parse_message_id(msg_id).ok_or("that is not a Signal message")?;
     // An edited message is named by its newest revision, as Signal's clients name it.
     let target_ms = super::revisions::latest_ms(&handle.store, msg_id, sent_ms);
@@ -525,36 +534,107 @@ pub async fn react(state: &AppState, buffer: &Buffer, msg_id: &str, emoji: &str,
     Ok(())
 }
 
-/// Takes one of the account's own messages back, for everyone.
-pub async fn delete(state: &AppState, buffer: &Buffer, msg_id: &str) -> Result<(), String> {
+/// How long after it was sent a message can be taken back, as Signal's clients have it. Note to Self is not held to it.
+const DELETABLE_FOR_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether a message can (still) be taken back. Others' clients ignore a later one, so it must not look gone for them.
+fn may_delete(sent_ms: u64, now_ms: u64, note_to_self: bool) -> Result<(), String> {
+    if !note_to_self && now_ms.saturating_sub(sent_ms) > DELETABLE_FOR_MS {
+        return Err("Signal lets a message be deleted for everyone for a day after it was sent, and this one is older. It can still be deleted here".to_string());
+    }
+    Ok(())
+}
+
+/// Takes one of the account's own messages back: for `everyone`, or from this computer alone, which nobody is told of.
+pub async fn delete(state: &AppState, buffer: &Buffer, msg_id: &str, everyone: bool) -> Result<(), String> {
     let (handle, thread) = target(state, buffer)?;
     let (sent_ms, author) = ids::parse_message_id(msg_id).ok_or("that is not a Signal message")?;
     if author != handle.own {
         return Err("Only your own messages can be taken back".to_string());
     }
-    let target_ms = super::revisions::latest_ms(&handle.store, msg_id, sent_ms);
-    ask(&handle, |done| Command::Delete { thread, target_ms, done }).await?;
-    state.runtime.delete_message(state, &buffer.id, msg_id);
+    let gone_from = thread.clone();
+    if everyone {
+        let note_to_self = matches!(&thread, Thread::Contact(id) if ids::uuid_of(id) == handle.own);
+        may_delete(sent_ms, commands::now_ms(), note_to_self)?;
+        let target_ms = super::revisions::latest_ms(&handle.store, msg_id, sent_ms);
+        ask(&handle, |done| Command::Delete { thread, target_ms, done }).await?;
+    }
+    super::expiry::erase(state, &handle.store, Some(&gone_from), &buffer.id, msg_id).await;
     Ok(())
+}
+
+/// How long after it was sent a message can be changed, and how many times, as Signal's clients have it. Note to Self is
+/// not held to the day.
+const EDITABLE_FOR_MS: u64 = 24 * 60 * 60 * 1000;
+const MOST_EDITS: usize = 10;
+
+/// Whether a message can (still) be changed. Others' clients ignore a change this refuses, so it must not look changed here.
+fn may_edit(original: Option<&presage::proto::DataMessage>, sent_ms: u64, now_ms: u64, edits: usize, note_to_self: bool) -> Result<(), String> {
+    if !note_to_self && now_ms.saturating_sub(sent_ms) > EDITABLE_FOR_MS {
+        return Err("Signal lets a message be changed for a day after it was sent, and this one is older".to_string());
+    }
+    if edits >= MOST_EDITS {
+        return Err(format!("Signal lets a message be changed {MOST_EDITS} times, and this one has been"));
+    }
+    match original {
+        Some(dm) if dm.sticker.is_some() || !dm.contact.is_empty() || dm.poll_create.is_some() || dm.is_view_once.unwrap_or(false) => Err("Only a message with words, or a caption, can be changed".to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// The whole of a message as it is to be after a change of its words: an edit replaces everything, so what is not said
+/// again (its files, what it answers, its disappearing timer) would be gone on the other side.
+fn revised(original: Option<&presage::proto::DataMessage>, plain: &str, cut: String, ranges: Vec<presage::proto::BodyRange>, long: Vec<presage::proto::AttachmentPointer>) -> presage::proto::DataMessage {
+    let mut attachments: Vec<_> = original.map(|dm| dm.attachments.clone()).unwrap_or_default();
+    attachments.retain(|p| p.content_type.as_deref() != Some(super::media::LONG_TEXT));
+    attachments.extend(long);
+    presage::proto::DataMessage {
+        body: Some(cut),
+        body_ranges: ranges,
+        attachments,
+        quote: original.and_then(|dm| dm.quote.clone()),
+        // A card stays while its link does.
+        preview: original.map(|dm| dm.preview.iter().filter(|p| p.url.as_deref().is_some_and(|u| !u.is_empty() && plain.contains(u))).cloned().collect()).unwrap_or_default(),
+        expire_timer: original.and_then(|dm| dm.expire_timer),
+        expire_timer_version: original.and_then(|dm| dm.expire_timer_version),
+        ..Default::default()
+    }
 }
 
 /// Changes one of the account's own messages.
 pub async fn edit(state: &AppState, buffer: &Buffer, msg_id: &str, body: &str) -> Result<(), String> {
-    let (handle, thread) = target(state, buffer)?;
+    let (handle, thread) = to_speak_in(state, buffer).await?;
+    // Every edit names the message by its first send (as Signal's clients took it on the first real account).
     let (target_ms, author) = ids::parse_message_id(msg_id).ok_or("that is not a Signal message")?;
     if author != handle.own {
         return Err("Only your own messages can be changed".to_string());
     }
-    let (plain, styles) = compose::parse(body);
+    let stored = super::media::stored_content(&handle.store, &thread, target_ms).await.filter(|c| ids::uuid_of(&c.metadata.sender) == handle.own);
+    let original = stored.as_ref().and_then(super::media::data_message_of);
+    let note_to_self = matches!(&thread, Thread::Contact(id) if ids::uuid_of(id) == handle.own);
+    may_edit(original, target_ms, commands::now_ms(), super::revisions::count(&handle.store, msg_id), note_to_self)?;
+    let held = state.store.get_message(&buffer.id, msg_id).ok().flatten();
+    let (embeds, attachments) = held.map(|m| (m.embeds, m.attachments)).unwrap_or_default();
+    if original.is_none() && !attachments.is_empty() {
+        return Err("The files of that message are no longer known here, and changing it would take them away".to_string());
+    }
+    let (plain, styles, mentioned) = composed(state, buffer, &handle, &thread, body).await;
     if plain.trim().is_empty() {
         return Err("a message cannot be changed to nothing; delete it instead".to_string());
     }
-    let (wire_body, wire_ranges) = (plain.clone(), styles);
-    let revision_ms = ask(&handle, |done| Command::Edit { thread, target_ms, body: wire_body, ranges: wire_ranges, done }).await?;
+    let (cut, wire_ranges, long) = cut_long(&plain, &styles);
+    let mut pointers = Vec::new();
+    if let Some(whole) = long {
+        let (done, answer) = oneshot::channel();
+        handle.commands.send(Command::Upload { files: vec![long_text_file(whole)], done }).map_err(|_| "that Signal account is not connected".to_string())?;
+        pointers = wait(answer, Duration::from_secs(120)).await?;
+    }
+    let message = Box::new(revised(original, &plain, cut, wire_ranges, pointers));
+    let revision_ms = ask(&handle, |done| Command::Edit { thread, target_ms, message, done }).await?;
     super::revisions::note(&handle.store, &handle.own, revision_ms, msg_id);
-    let held = state.store.get_message(&buffer.id, msg_id).ok().flatten();
-    let (embeds, attachments) = held.map(|m| (m.embeds, m.attachments)).unwrap_or_default();
-    state.runtime.update_message(state, &buffer.id, msg_id, &plain, &embeds, &attachments);
+    let drawn = drawn_here(&plain, &styles, &mentioned);
+    let embeds: Vec<_> = embeds.into_iter().filter(|e| e.url.as_deref().is_some_and(|u| plain.contains(u))).collect();
+    super::inbox::redraw(state, &buffer.id, msg_id, &drawn.body, drawn.html.as_deref(), &embeds, &attachments);
     Ok(())
 }
 
@@ -575,19 +655,20 @@ pub fn mark_read(state: &AppState, buffer: &Buffer) -> Result<(), String> {
     if buffer.remote_id.as_deref() == Some(super::stories::REMOTE) {
         return stories_viewed(state, buffer);
     }
-    let (handle, _) = target(state, buffer)?;
+    // Not through `target`: a group the account has left is still read, and what is to disappear in it still does.
+    let handle = state.runtime.signal_handle(&buffer.account_id).ok_or("that Signal account is not connected")?;
     // Looking at a conversation is what starts the clock on what was waiting to disappear in it.
     super::expiry::started(&handle.store, &buffer.id);
     let rows = state.store.get_backlog(&buffer.id, i64::MAX, 100).map_err(|e| e.to_string())?;
     let mut by_sender: std::collections::HashMap<uuid::Uuid, Vec<u64>> = std::collections::HashMap::new();
-    {
-        let mut done = handle.memory.receipted.lock().unwrap_or_else(|e| e.into_inner());
-        for row in rows.iter().filter(|m| !m.is_own && m.kind == "chat") {
-            let Some((ts, author)) = ids::parse_message_id(&row.id) else { continue };
-            if done.insert(row.id.clone()) {
-                by_sender.entry(author).or_default().push(ts);
-            }
-        }
+    // Nobody to carry it (the connection just ended): nothing is marked as told.
+    if handle.commands.is_closed() {
+        return Ok(());
+    }
+    let conversation = buffer.remote_id.clone().unwrap_or_default();
+    let ids: Vec<String> = rows.iter().filter(|m| !m.is_own && m.kind == "chat" && ids::parse_message_id(&m.id).is_some()).map(|m| m.id.clone()).collect();
+    for (ts, author) in super::memory::newly_read(&handle.store, &conversation, ids).iter().filter_map(|id| ids::parse_message_id(id)) {
+        by_sender.entry(author).or_default().push(ts);
     }
     if by_sender.is_empty() {
         return Ok(());
@@ -600,7 +681,7 @@ pub fn mark_read(state: &AppState, buffer: &Buffer) -> Result<(), String> {
         }
     }
     let reads: Vec<(uuid::Uuid, u64)> = by_sender.into_iter().flat_map(|(sender, ts)| ts.into_iter().map(move |t| (sender, t))).collect();
-    let _ = handle.commands.send(Command::ReadSync { reads });
+    let _ = handle.commands.send(Command::ReadSync { conversation, reads });
     Ok(())
 }
 
@@ -609,17 +690,12 @@ pub fn mark_read(state: &AppState, buffer: &Buffer) -> Result<(), String> {
 fn stories_viewed(state: &AppState, buffer: &Buffer) -> Result<(), String> {
     let handle = state.runtime.signal_handle(&buffer.account_id).ok_or("that Signal account is not connected")?;
     let rows = state.store.get_backlog(&buffer.id, i64::MAX, 100).map_err(|e| e.to_string())?;
-    let mut views = Vec::new();
-    {
-        let mut done = handle.memory.receipted.lock().unwrap_or_else(|e| e.into_inner());
-        for row in rows.iter().filter(|m| !m.is_own && m.kind == "chat") {
-            if let Some((ts, author)) = ids::parse_message_id(&row.id) {
-                if done.insert(row.id.clone()) {
-                    views.push((author, ts));
-                }
-            }
-        }
+    if handle.commands.is_closed() {
+        return Ok(());
     }
+    let ids: Vec<String> = rows.iter().filter(|m| !m.is_own && m.kind == "chat" && ids::parse_message_id(&m.id).is_some()).map(|m| m.id.clone()).collect();
+    let views: Vec<(uuid::Uuid, u64)> =
+        super::memory::newly_read(&handle.store, super::stories::REMOTE, ids).iter().filter_map(|id| ids::parse_message_id(id)).map(|(ts, author)| (author, ts)).collect();
     if views.is_empty() {
         return Ok(());
     }
@@ -879,6 +955,7 @@ pub async fn create_group(state: &AppState, account_id: &str, title: &str, membe
         });
     }
     let members = ids;
+    super::manage::fits(1, members.len())?;
     let (done, answer) = oneshot::channel();
     handle.commands.send(Command::CreateGroup { title: title.to_string(), members, done }).map_err(|_| "that Signal account is not connected".to_string())?;
     let key = wait(answer, Duration::from_secs(120)).await?;
@@ -918,7 +995,7 @@ pub async fn set_timer(state: &AppState, buffer: &Buffer, seconds: u32) -> Resul
     // Said here as on the phone: nothing comes back to say it (seen on the first real account, where the phone showed
     // the change and moho did not).
     let ctx = super::people::Ctx::new(state, &buffer.account_id, handle.store.clone(), handle.own);
-    super::inbox::system(&ctx, buffer, &timer_line("You", seconds), at);
+    super::inbox::system_once(&ctx, buffer, &timer_line("You", seconds), &ids::line_id(at, &handle.own, 0), at);
     Ok(())
 }
 
@@ -1022,6 +1099,7 @@ pub async fn settings(state: &AppState, account_id: &str) -> Result<serde_json::
 /// Votes for option `choice` of the conversation's open poll.
 pub async fn vote(state: &AppState, buffer: &Buffer, choices: &[u32]) -> Result<(), String> {
     let (handle, thread) = target(state, buffer)?;
+    held_for_safety_number(state, buffer, &handle, &thread).await?;
     let poll_id = state.runtime.live_card(&buffer.id, "poll").and_then(|c| c["id"].as_str().map(String::from)).ok_or("there is no poll open here")?;
     let ctx = super::people::Ctx::new(state, &buffer.account_id, handle.store.clone(), handle.own);
     let (vote, poll) = super::polls::own_vote(&ctx, &poll_id, choices)?;
@@ -1051,15 +1129,12 @@ pub fn poll_of(question: &str, answers: &[String], multiple: bool) -> Result<pre
 
 /// Asks a poll in the conversation, drawn here on the poll card at once as it is on the other devices.
 pub async fn start_poll(state: &AppState, buffer: &Buffer, question: &str, answers: &[String], multiple: bool) -> Result<(), String> {
-    let (handle, thread) = target(state, buffer)?;
+    let (handle, thread) = to_speak_in(state, buffer).await?;
     let create = poll_of(question, answers, multiple)?;
-    let sent = create.clone();
+    let (sent, to) = (create.clone(), thread.clone());
     let at = ask(&handle, |done| Command::Poll { thread, create: sent, done }).await?;
-    let own = state.runtime.own_identity(&buffer.account_id).unwrap_or_else(|| "Me".to_string());
     let line = format!("[Poll: {}]", create.question.clone().unwrap_or_default());
-    state.runtime.record_message_at(
-        state, &buffer.account_id, &buffer.name, &buffer.kind, &own, &line, false, "chat", None, Some(ids::message_id(at, &handle.own)), false, None, Vec::new(), Vec::new(), Some(handle.own.to_string()), Some((at / 1000) as i64), None, None,
-    );
+    draw_sent(state, &handle, buffer, &to, at, &line, None, None, Vec::new(), Vec::new()).await;
     let ctx = super::people::Ctx::new(state, &buffer.account_id, handle.store.clone(), handle.own);
     super::polls::created(&ctx, buffer, &handle.own, at, &create);
     Ok(())
@@ -1169,11 +1244,8 @@ async fn story_of(handle: &Handle, text: &str, path: Option<&str>, replies: bool
 
 /// Posts a story to a group (the buffer is the group's conversation): words, or a picture or video with words under it.
 pub async fn post_story(state: &AppState, buffer: &Buffer, text: &str, path: Option<&str>, replies: bool) -> Result<(), String> {
-    let (handle, thread) = target(state, buffer)?;
-    let Thread::Group(key) = thread else { return Err("Stories are posted to a group here: My Story needs lists moho does not keep".to_string()) };
-    if let Ok(Some(group)) = presage::store::ContentsStore::group(&handle.store, key).await {
-        may_send(&group, &handle.own)?;
-    }
+    let (handle, thread) = to_speak_in(state, buffer).await?;
+    let Thread::Group(key) = thread else { return Err("A story from here goes to a group: post to My Story or a list from Stories".to_string()) };
     let story = story_of(&handle, text, path, replies).await?;
     let sent = story.clone();
     let at = ask(&handle, |done| Command::PostStory { key, story: Box::new(sent), done }).await?;
@@ -1204,7 +1276,7 @@ const BIGGEST_GIF: usize = 25 * 1024 * 1024;
 /// Sends a GIF from the window's picker the way Signal's clients do: the video itself, as an attachment marked GIF so
 /// it loops without sound, rather than a link to it. Fetched through the account's route.
 pub async fn gif(state: &AppState, buffer: &Buffer, url: &str) -> Result<(), String> {
-    let (handle, thread) = target(state, buffer)?;
+    let (handle, thread) = to_speak_in(state, buffer).await?;
     let parsed = url::Url::parse(url).map_err(|_| "that is not a GIF's address".to_string())?;
     if parsed.scheme() != "https" {
         return Err("that is not a GIF's address".to_string());
@@ -1238,7 +1310,6 @@ pub async fn gif(state: &AppState, buffer: &Buffer, url: &str) -> Result<(), Str
         pointer.flags = Some(pointer.flags.unwrap_or(0) | 8);
     }
     let at = ask(&handle, |done| Command::Send { thread: thread.clone(), body: String::new(), ranges: Vec::new(), quote: None, attachments: pointers.clone(), view_once: false, done }).await?;
-    let own = state.runtime.own_identity(&buffer.account_id).unwrap_or_else(|| "Me".to_string());
     let attachments = super::media::attachments_of(&buffer.account_id, &thread, &handle.own, at, &pointers);
     // The file is on hand: it goes into the cache where the attachment will be looked for, so it is not fetched back.
     if let Some(to) = attachments.first().and_then(|a| a.path.as_deref()).and_then(|p| p.strip_prefix("file://")) {
@@ -1247,10 +1318,7 @@ pub async fn gif(state: &AppState, buffer: &Buffer, url: &str) -> Result<(), Str
         }
         let _ = std::fs::write(to, &bytes);
     }
-    state.runtime.record_message_at(
-        state, &buffer.account_id, &buffer.name, &buffer.kind, &own, "", false, "chat", None, Some(ids::message_id(at, &handle.own)), false, None, Vec::new(), attachments,
-        Some(handle.own.to_string()), Some((at / 1000) as i64), None, None,
-    );
+    draw_sent(state, &handle, buffer, &thread, at, "", None, None, Vec::new(), attachments).await;
     Ok(())
 }
 
@@ -1286,10 +1354,11 @@ pub async fn stickers(state: &AppState, buffer: &Buffer) -> Result<serde_json::V
 
 /// Sends sticker `id` (`<pack id hex>:<number>`) from the picker.
 pub async fn sticker(state: &AppState, buffer: &Buffer, id: &str) -> Result<(), String> {
-    let (handle, thread) = target(state, buffer)?;
+    let (handle, thread) = to_speak_in(state, buffer).await?;
     let (pack, number) = id.split_once(':').ok_or("that is not a Signal sticker")?;
     let pack_id = ids::unhex(pack).ok_or("that is not a Signal sticker")?;
     let sticker_id: u32 = number.parse().map_err(|_| "that is not a Signal sticker".to_string())?;
+    let to = thread.clone();
     let at = ask(&handle, |done| Command::SendSticker { thread, pack_id, sticker_id, done }).await?;
     // Drawn from the picture the picker already wrote, as the account's own message.
     let path = crate::media_cache::dir(super::media::MEDIA).join("stickers").join(format!("{pack}-{sticker_id}.webp"));
@@ -1309,11 +1378,7 @@ pub async fn sticker(state: &AppState, buffer: &Buffer, id: &str) -> Result<(), 
         thumbnail_path: None,
         url: None,
     };
-    let own = state.runtime.own_identity(&buffer.account_id).unwrap_or_else(|| "Me".to_string());
-    state.runtime.record_message_at(
-        state, &buffer.account_id, &buffer.name, &buffer.kind, &own, "", false, "chat", None, Some(ids::message_id(at, &handle.own)), false, None, Vec::new(), vec![attachment],
-        Some(handle.own.to_string()), Some((at / 1000) as i64), None, None,
-    );
+    draw_sent(state, &handle, buffer, &to, at, "", None, None, Vec::new(), vec![attachment]).await;
     Ok(())
 }
 
@@ -1341,6 +1406,51 @@ pub async fn answer_request(state: &AppState, account_id: &str, id: &str, answer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_of_words_keeps_the_files_the_quote_and_the_timer_and_drops_a_card_whose_link_is_gone() {
+        use presage::proto::{data_message, AttachmentPointer, DataMessage};
+        let file = |kind: &str| AttachmentPointer { content_type: Some(kind.into()), ..Default::default() };
+        let card = |url: &str| presage::proto::Preview { url: Some(url.into()), ..Default::default() };
+        let original = DataMessage {
+            body: Some("see https://example.org/a and https://example.org/b".into()),
+            attachments: vec![file("image/png"), file(super::super::media::LONG_TEXT)],
+            preview: vec![card("https://example.org/a"), card("https://example.org/b")],
+            quote: Some(data_message::Quote { id: Some(7), ..Default::default() }),
+            expire_timer: Some(60),
+            expire_timer_version: Some(4),
+            ..Default::default()
+        };
+        let dm = revised(Some(&original), "see https://example.org/b", "see https://example.org/b".into(), Vec::new(), Vec::new());
+        assert_eq!(dm.attachments.iter().filter_map(|a| a.content_type.as_deref()).collect::<Vec<_>>(), ["image/png"], "the old long text is not sent again");
+        assert_eq!(dm.preview.iter().filter_map(|p| p.url.as_deref()).collect::<Vec<_>>(), ["https://example.org/b"]);
+        assert_eq!((dm.quote.and_then(|q| q.id), dm.expire_timer, dm.expire_timer_version), (Some(7), Some(60), Some(4)));
+        let bare = revised(None, "x", "x".into(), Vec::new(), vec![file(super::super::media::LONG_TEXT)]);
+        assert_eq!((bare.body.as_deref(), bare.attachments.len()), (Some("x"), 1));
+    }
+
+    #[test]
+    fn a_message_is_taken_back_from_everyone_for_a_day() {
+        let day = DELETABLE_FOR_MS;
+        assert!(may_delete(1000, 1000 + day, false).is_ok());
+        assert!(may_delete(1000, 1001 + day, false).unwrap_err().contains("a day"));
+        assert!(may_delete(1000, 1001 + day, true).is_ok(), "Note to Self");
+        assert!(may_delete(2000, 1000, false).is_ok(), "a clock behind the one it was sent by");
+    }
+
+    #[test]
+    fn a_message_is_changed_for_a_day_ten_times_and_only_if_it_has_words() {
+        use presage::proto::{data_message, DataMessage};
+        let day = 24 * 60 * 60 * 1000;
+        let words = DataMessage::default();
+        assert!(may_edit(Some(&words), 1000, 1000 + day, 9, false).is_ok());
+        assert!(may_edit(Some(&words), 1000, 1001 + day, 0, false).unwrap_err().contains("a day"));
+        assert!(may_edit(Some(&words), 1000, 1001 + day, 0, true).is_ok(), "Note to Self");
+        assert!(may_edit(Some(&words), 1000, 2000, 10, false).is_err());
+        let sticker = DataMessage { sticker: Some(data_message::Sticker::default()), ..Default::default() };
+        assert!(may_edit(Some(&sticker), 1000, 2000, 0, false).is_err());
+        assert!(may_edit(None, 1000, 2000, 0, false).is_ok());
+    }
 
     #[test]
     fn a_group_picture_is_only_a_picture() {

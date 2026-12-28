@@ -1445,7 +1445,22 @@ pub fn actions_json(a: &ChatRoleActions) -> Value {
     })
 }
 
-/// A role's permissions as the window sends them.
+/// What a role may do, as Steam last said or as it is asked now. A role Steam's answer leaves out
+/// is an error, not a role that may do nothing: shown as that, the next change would save it so.
+async fn role_powers(link: &Link, account_id: &str, group: u64, role: u64) -> Result<ChatRoleActions, String> {
+    if let Some(held) = with(account_id, |a| a.groups.get(&group).and_then(|g| g.role_actions.get(&role).cloned())) {
+        return Ok(held);
+    }
+    let got: GetRoleActionsResponse = command(link, "GetRoleActions", &GetRoleActionsRequest { chat_group_id: Some(group), role_id: Some(role) }).await?;
+    powers_in(got.actions, role)
+}
+
+fn powers_in(answer: Vec<ChatRoleActions>, role: u64) -> Result<ChatRoleActions, String> {
+    answer.into_iter().find(|a| a.role_id == Some(role)).ok_or_else(|| "Steam did not say what this role may do".to_string())
+}
+
+/// A role's permissions as the window sends them. The one it does not show is left unsaid here
+/// and kept as it was when they are saved.
 pub fn actions_of(role: u64, v: &Value) -> ChatRoleActions {
     let b = |k: &str| Some(v[k].as_bool().unwrap_or(false));
     ChatRoleActions {
@@ -1460,7 +1475,7 @@ pub fn actions_of(role: u64, v: &Value) -> ChatRoleActions {
         can_change_group_roles: b("roles"),
         can_change_user_roles: b("members"),
         can_mention_all: b("mentionAll"),
-        can_set_watching_broadcast: Some(false),
+        can_set_watching_broadcast: None,
     }
 }
 
@@ -1729,17 +1744,13 @@ async fn do_act(state: &AppState, account_id: &str, action: Action) -> Result<Va
             Ok(json!({}))
         }
         Action::RoleActions { group, role } => {
-            let held = with(account_id, |a| a.groups.get(&group).and_then(|g| g.role_actions.get(&role).cloned()));
-            let actions = match held {
-                Some(a) => a,
-                None => {
-                    let got: GetRoleActionsResponse = command(&link, "GetRoleActions", &GetRoleActionsRequest { chat_group_id: Some(group), role_id: Some(role) }).await?;
-                    got.actions.into_iter().find(|a| a.role_id == Some(role)).unwrap_or_default()
-                }
-            };
+            let actions = role_powers(&link, account_id, group, role).await?;
             Ok(actions_json(&actions))
         }
-        Action::SetRoleActions { group, role, actions } => {
+        Action::SetRoleActions { group, role, mut actions } => {
+            if actions.can_set_watching_broadcast.is_none() {
+                actions.can_set_watching_broadcast = role_powers(&link, account_id, group, role).await?.can_set_watching_broadcast.or(Some(false));
+            }
             let _: ReplaceRoleActionsResponse = command(&link, "ReplaceRoleActions", &ReplaceRoleActionsRequest { chat_group_id: Some(group), role_id: Some(role), actions: Some(actions.clone()) }).await?;
             with(account_id, |a| a.groups.get_mut(&group).map(|g| g.role_actions.insert(role, actions)));
             Ok(json!({}))
@@ -1808,7 +1819,7 @@ pub fn to_json(account_id: &str, group: Option<u64>) -> Value {
                     "name": g.name,
                     "tagline": g.tagline,
                     "owner": steamid::text_of(g.owner),
-                    
+                    "me": steamid::text_of(g.me),
                     "myRank": g.my_rank,
                     "myRankWord": rank_word(g.my_rank),
                     "mayModerate": g.may_moderate(),
@@ -2099,6 +2110,15 @@ mod tests {
         assert!(!g.may_assign_roles(), "not in a community group's chat");
         g.my_rank = RANK_OWNER;
         assert!(g.may_change_roles(), "the owner may do anything");
+    }
+
+    #[test]
+    fn a_role_steam_leaves_out_is_an_error_and_a_power_the_window_does_not_show_is_left_unsaid() {
+        let kicks = ChatRoleActions { role_id: Some(10), can_kick: Some(true), ..Default::default() };
+        assert_eq!(powers_in(vec![kicks.clone()], 10).unwrap().can_kick, Some(true));
+        assert!(powers_in(vec![kicks], 11).is_err());
+        let sent = actions_of(10, &json!({ "kick": true }));
+        assert_eq!((sent.can_kick, sent.can_ban, sent.can_set_watching_broadcast), (Some(true), Some(false), None));
     }
 
     #[test]

@@ -7,11 +7,17 @@
 
 use super::local;
 use super::store::{self, OnNewIdentity, SignalStore};
+use crate::state::AppState;
 use presage::Manager;
 
 /// Ends the device at Signal and deletes the account's store. Returns at once; the work is on a thread of its own.
-pub fn start(aci: String, routed: bool) {
+pub fn start(state: &AppState, aci: String, routed: bool) {
+    let account_id = format!("signal:{aci}");
+    // What was read from the storage service goes from memory too: linked again, the account would have been taken for up
+    // to date with settings its new store does not have.
+    super::storage::forget(&account_id);
     let path = store::path_for(&aci);
+    let state = state.clone();
     if !path.exists() {
         return;
     }
@@ -27,7 +33,10 @@ pub fn start(aci: String, routed: bool) {
             Ok(()) => tracing::info!("signal: this device was removed from the account"),
             Err(e) => tracing::info!("signal: could not remove this device from the account at Signal ({e}); it can be removed from the phone's linked devices"),
         }
-        store::delete_files(&path);
+        // Asking Signal can take a while (Tor), long enough to link the account again: that link's keys are not to go.
+        if state.accounts.get_signal(&account_id).is_none() {
+            store::delete_files(&path);
+        }
     });
     // Nobody waits for it; the thread ends with the work.
     drop(work);

@@ -27,7 +27,7 @@ pub fn send_message(state: &AppState, account_id: &str, sender: &Sender, target_
         let cmd = parts.next().unwrap_or("").to_lowercase();
         let arg = parts.next().unwrap_or("").trim();
         return match cmd.as_str() {
-            "join" => sender.send_join(arg).map_err(|e| anyhow!(e)),
+            "join" => super::join::join(state, account_id, sender, arg),
             "part" => sender.send_part(target_buffer).map_err(|e| anyhow!(e)),
             "me" => {
                 sender.send_action(target_buffer, arg)?;

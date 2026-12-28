@@ -61,6 +61,13 @@ impl GcError {
     pub fn is_signed_out(&self) -> bool {
         matches!(self, GcError::SignedOut) || matches!(self, GcError::Status { status: 401, .. })
     }
+
+    /// Whether a request about the account itself (who it is, what conversations it has) was refused for good. A 403
+    /// means that only there: for one conversation or one action it is a refusal of that and says nothing of the
+    /// session.
+    pub fn account_refused(&self) -> bool {
+        self.is_signed_out() || matches!(self, GcError::Status { status: 403, .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -122,7 +129,7 @@ impl Session {
 
     fn cookie_header(&self) -> String {
         let jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
-        jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+        jar.iter().filter(|(k, _)| !for_accounts_only(k)).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
     }
 
     /// A client for ordinary requests: they each finish within a minute.
@@ -312,6 +319,12 @@ pub fn parse_wiz(body: &str) -> Result<String, GcError> {
     data["SMqcke"].as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| GcError::Network("the Google Chat page carried no XSRF token".into()))
 }
 
+/// The sign-in page's own cookies, which a browser sends to accounts.google.com and nowhere else. They are kept for the
+/// page a call is held in, where Meet asks that host who is signed in; no request from here goes there.
+fn for_accounts_only(name: &str) -> bool {
+    matches!(name, "LSID" | "__Host-1PLSID" | "__Host-3PLSID")
+}
+
 /// Whether a URL is one of Google's own, which alone are sent the cookies. Not googleusercontent.com: what is fetched
 /// from there (avatars, attachments) goes without them.
 pub fn is_google(url: &str) -> bool {
@@ -352,6 +365,24 @@ mod tests {
         let out = r#"<script>window.WIZ_global_data = {"qwAQke":"AccountsSignInUi"};</script>"#;
         assert!(matches!(parse_wiz(out), Err(GcError::SignedOut)));
         assert!(parse_wiz("<html></html>").is_err());
+    }
+
+    #[test]
+    fn the_sign_in_pages_cookies_are_kept_and_not_sent() {
+        let jar = parse_cookies("SID=a; LSID=b; __Host-1PLSID=c; __Host-3PLSID=d");
+        let session = Session::new("googlechat:test", jar, "");
+        assert_eq!(session.cookies().len(), 4);
+        assert_eq!(session.headers("https://chat.google.com/u/0/api/x").get(COOKIE).unwrap(), "SID=a");
+    }
+
+    #[test]
+    fn a_403_ends_the_session_only_where_it_is_about_the_account() {
+        let refused = |status| GcError::Status { status, body: String::new() };
+        assert!(refused(401).is_signed_out() && GcError::SignedOut.is_signed_out());
+        assert!(!refused(403).is_signed_out(), "one conversation's refusal");
+        assert!(refused(403).account_refused() && refused(401).account_refused() && GcError::SignedOut.account_refused());
+        assert!(!refused(500).account_refused() && !refused(429).account_refused());
+        assert!(!GcError::Network("no route".into()).account_refused());
     }
 
     #[test]

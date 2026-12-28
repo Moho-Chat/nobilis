@@ -192,18 +192,18 @@ pub fn shows_online(effective: &str) -> bool {
 }
 
 /// Tells Telegram whether the account is online now, from what it is set to and whether the person is away.
-pub async fn apply_presence(state: &AppState, account_id: &str, handle: &Handle) {
+pub async fn apply_presence(state: &AppState, account_id: &str, handle: &Handle) -> Result<(), grammers_client::InvocationError> {
     let online = shows_online(&state.runtime.effective_status(state, account_id));
-    if let Err(e) = handle.client.invoke(&tl::functions::account::UpdateStatus { offline: !online }).await {
-        tracing::debug!("telegram[{account_id}]: saying the account is {}: {}", if online { "online" } else { "offline" }, explain(&e));
-    }
+    handle.client.invoke(&tl::functions::account::UpdateStatus { offline: !online }).await.map(drop).inspect_err(|e| {
+        tracing::debug!("telegram[{account_id}]: saying the account is {}: {}", if online { "online" } else { "offline" }, explain(e));
+    })
 }
 
 /// The same, from outside the connection (a status chosen, the person away or back): applied if it is connected.
 pub fn presence_changed(state: &AppState, account_id: &str) -> bool {
     let Some(handle) = state.runtime.telegram_handle(account_id) else { return false };
     let (state, account_id) = (state.clone(), account_id.to_string());
-    tokio::spawn(async move { apply_presence(&state, &account_id, &handle).await });
+    tokio::spawn(async move { drop(apply_presence(&state, &account_id, &handle).await) });
     true
 }
 

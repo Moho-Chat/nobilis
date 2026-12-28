@@ -47,6 +47,8 @@ pub struct Handle {
     pub ddp: tokio::sync::mpsc::UnboundedSender<String>,
     /// Unlocked E2EE keypair & per-room symmetric session keys.
     pub e2ee: Arc<Mutex<e2ee::E2eeState>>,
+    /// Conference calls ringing here or being placed from here.
+    pub calls: Arc<Mutex<calls::Calls>>,
 }
 
 impl Handle {

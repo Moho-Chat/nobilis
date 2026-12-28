@@ -187,6 +187,19 @@ pub(crate) fn extract_body(d: &Value) -> Option<String> {
                     continue;
                 }
             }
+            // A YouTube link is rarely posted in the form Discord files the
+            // embed under: a `youtu.be/ID?t=313&si=…` share link comes back
+            // with `url` = `watch?v=ID` and the /embed/ address as its video.
+            // The same video in the text is the same link.
+            if let Some(id) = embed["url"]
+                .as_str()
+                .or_else(|| embed["video"]["url"].as_str())
+                .and_then(crate::unfurl::youtube_id)
+            {
+                if content.split_whitespace().any(|w| crate::unfurl::youtube_id(w).as_deref() == Some(id.as_str())) {
+                    continue;
+                }
+            }
             // A GIF is drawn from its embed. Passing its media address on as
             // well would be the same picture twice, and was how a GIF whose
             // link was not in the text showed as a bare mp4 address.
@@ -1388,6 +1401,25 @@ mod embed_body_tests {
             }]
         });
         assert_eq!(extract_body(&msg).as_deref(), Some("https://www.youtube.com/watch?v=g1Sq1Nr58hM"));
+    }
+
+    /// A share link (`youtu.be`, a start time, a tracking parameter) does not
+    /// match the canonical watch URL Discord files the embed under, but it is
+    /// the same video and the /embed/ address must not be added beside it.
+    #[test]
+    fn a_youtube_share_link_is_the_same_video_as_its_embed() {
+        let msg = json!({
+            "content": "https://youtu.be/y5wETxT6rFc?t=313&is=Uld52-UIE_7d7Tpn",
+            "embeds": [{
+                "type": "video",
+                "url": "https://www.youtube.com/watch?v=y5wETxT6rFc",
+                "video": { "url": "https://www.youtube.com/embed/y5wETxT6rFc?start=313" }
+            }]
+        });
+        assert_eq!(
+            extract_body(&msg).as_deref(),
+            Some("https://youtu.be/y5wETxT6rFc?t=313&is=Uld52-UIE_7d7Tpn")
+        );
     }
 
     /// An embed nobody linked - Discord attaches these to its own system

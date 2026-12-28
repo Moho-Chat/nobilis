@@ -417,7 +417,7 @@ where
                 }
             },
             Type::PlaintextContent => {
-                tracing::warn!(?envelope, "Envelope with plaintext content.  This usually indicates a decryption retry.");
+                tracing::warn!(envelope = debug_envelope(&envelope), "Envelope with plaintext content.  This usually indicates a decryption retry.");
                 let source_service_id = source_service_id
                     .expect("prekey bundle format contains source_service_id");
                 // Unsealed envelope wrapping a PlaintextContent.
@@ -514,7 +514,7 @@ where
                 };
 
                 let needs_receipt = if source_service_id.is_some() {
-                    tracing::warn!(?envelope, "Received an unidentified delivery over an identified channel.  Marking needs_receipt=false");
+                    tracing::warn!(envelope = debug_envelope(&envelope), "Received an unidentified delivery over an identified channel.  Marking needs_receipt=false");
                     false
                 } else {
                     true
@@ -919,4 +919,20 @@ async fn sealed_sender_decrypt_with_validated_usmc(
         device_id: usmc.sender()?.sender_device_id()?,
         message,
     })
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn an_envelope_in_the_log_is_named_without_what_is_in_it() {
+        let envelope = Envelope {
+            content: Some(vec![211, 212, 213]),
+            ..Default::default()
+        };
+        let line = debug_envelope(&envelope);
+        assert!(line.contains("3 bytes"), "{line}");
+        assert!(!line.contains("211"), "{line}");
+    }
 }

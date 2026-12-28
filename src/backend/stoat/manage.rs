@@ -69,6 +69,18 @@ pub fn bits_of(names: &[String]) -> Result<u64> {
     Ok(bits)
 }
 
+/// The bits of a set that have no name here: a newer Stoat's. The window never sees them, so writing a set back must put
+/// them where they were, or a save of something else would quietly take them away.
+pub fn unnamed(bits: u64) -> u64 {
+    bits & !PERMISSIONS.iter().fold(0u64, |all, (_, bit, ..)| all | 1u64 << bit)
+}
+
+/// The allows and denies to write over `now` (Stoat's `{ "a", "d" }`): those named, and what `now` holds without a name.
+fn override_over(now: &Value, allow: &[String], deny: &[String]) -> Result<Value> {
+    let kept = |k: &str| unnamed(now[k].as_u64().unwrap_or(0));
+    Ok(json!({ "allow": bits_of(allow)? | kept("a"), "deny": bits_of(deny)? | kept("d") }))
+}
+
 fn names_in(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
 }
@@ -270,9 +282,10 @@ pub async fn reorder_roles(handle: &Handle, buffer: &Buffer, order: &[String]) -
 /// What a role allows and denies server-wide; with no role, what everybody is allowed.
 pub async fn set_role_permissions(handle: &Handle, buffer: &Buffer, role: Option<&str>, allow: &[String], deny: &[String]) -> Result<()> {
     let server = server_of(handle, buffer)?;
+    let now = handle.api.get(&format!("/servers/{}", server.id), &[]).await.map_err(fail)?;
     match role {
-        Some(role) => handle.api.put(&format!("/servers/{}/permissions/{role}", server.id), Some(&json!({ "permissions": { "allow": bits_of(allow)?, "deny": bits_of(deny)? } }))).await,
-        None => handle.api.put(&format!("/servers/{}/permissions/default", server.id), Some(&json!({ "permissions": bits_of(allow)? }))).await,
+        Some(role) => handle.api.put(&format!("/servers/{}/permissions/{role}", server.id), Some(&json!({ "permissions": override_over(&now["roles"][role]["permissions"], allow, deny)? }))).await,
+        None => handle.api.put(&format!("/servers/{}/permissions/default", server.id), Some(&json!({ "permissions": bits_of(allow)? | unnamed(now["default_permissions"].as_u64().unwrap_or(0)) }))).await,
     }
     .map(|_| ())
     .map_err(fail)
@@ -280,7 +293,8 @@ pub async fn set_role_permissions(handle: &Handle, buffer: &Buffer, role: Option
 
 /// What a role (or everybody) is allowed and denied in one channel.
 pub async fn set_channel_permissions(handle: &Handle, channel: &str, role: Option<&str>, allow: &[String], deny: &[String]) -> Result<()> {
-    let permissions = json!({ "allow": bits_of(allow)?, "deny": bits_of(deny)? });
+    let now = handle.api.get(&format!("/channels/{channel}"), &[]).await.map_err(fail)?;
+    let permissions = override_over(role.map_or(&now["default_permissions"], |r| &now["role_permissions"][r]), allow, deny)?;
     match role {
         Some(role) => handle.api.put(&format!("/channels/{channel}/permissions/{role}"), Some(&json!({ "permissions": permissions }))).await,
         None => handle.api.put(&format!("/channels/{channel}/permissions/default"), Some(&json!({ "permissions": permissions }))).await,
@@ -418,6 +432,16 @@ mod tests {
         assert_eq!(bits_of(&["SendMessage".into(), "ViewAuditLogs".into(), "ManageChannel".into()]).unwrap(), bits);
         assert!(bits_of(&["Fly".into()]).unwrap_err().to_string().contains("Fly"));
         assert_eq!(bits_of(&[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_permission_without_a_name_here_stays_when_the_others_are_written() {
+        let strange = 1u64 << 50;
+        assert_eq!(unnamed(strange | 1 << 22), strange);
+        let now = json!({ "a": strange | 1 << 22, "d": 1u64 << 5 });
+        assert_eq!(override_over(&now, &["React".into()], &[]).unwrap(), json!({ "allow": strange | 1 << 29, "deny": 1 << 5 }));
+        assert_eq!(override_over(&Value::Null, &[], &["React".into()]).unwrap(), json!({ "allow": 0, "deny": 1 << 29 }), "a role with nothing set yet");
+        assert!(override_over(&now, &["Fly".into()], &[]).is_err());
     }
 
     #[test]

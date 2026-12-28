@@ -29,6 +29,7 @@ pub mod connect;
 pub mod drafts;
 pub mod history;
 pub mod incoming;
+pub mod join;
 pub mod presence;
 pub mod who;
 pub mod send;

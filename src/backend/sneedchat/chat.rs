@@ -35,6 +35,43 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 pub(super) const RECONNECT_INITIAL: Duration = Duration::from_secs(3);
 pub(super) const RECONNECT_MAX: Duration = Duration::from_secs(60);
 
+/// How long a dropped connection may take to come back before its rooms say
+/// they are reconnecting. Most drops are the chat taking its session back
+/// (see [`SessionEnded`]) and are over in a few seconds, and a banner that
+/// flashes up and away every time says the connection is worse than it is.
+const LINK_GRACE: Duration = Duration::from_secs(10);
+
+/// A connection that ended its session after lasting at least this long is
+/// admitted again at once; one that keeps losing it sooner waits as any
+/// other failure does, so two clients taking the session from each other
+/// cannot spin.
+const SESSION_STABLE: Duration = Duration::from_secs(20);
+
+/// The chat ended this connection's *session* rather than the connection
+/// failing: close 4001, or 4003 `session_revoked`. The chat keeps one
+/// session per account, so another admission of the same account - a forum
+/// page open in a browser, whose chat dock admits itself - takes it from
+/// this one. Nothing is down: a new admission is all it takes, which is what
+/// the site's own client does on these codes.
+#[derive(Debug)]
+struct SessionEnded {
+    code: u16,
+    reason: String,
+}
+
+impl std::fmt::Display for SessionEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the chat ended the session ({}{}{})", self.code, if self.reason.is_empty() { "" } else { " " }, self.reason)
+    }
+}
+
+impl std::error::Error for SessionEnded {}
+
+/// Whether a close code is the chat ending the session (see [`SessionEnded`]).
+fn ends_session(code: u16) -> bool {
+    matches!(code, 4001 | 4003)
+}
+
 /// Refusals that mean "not now" rather than "no" - worth one more try.
 pub(super) const TRANSIENT: [&str; 3] = ["rate_limited", "unavailable", "internal_error"];
 
@@ -593,6 +630,8 @@ pub(super) async fn run_connection(state: &AppState, account_id: &str, session: 
     *chat.host.lock().unwrap() = host.to_string();
     let mut delay = RECONNECT_INITIAL;
     let mut first = true;
+    // The pending "reconnecting" check, given up with the connection.
+    let mut _grace: Option<AbortOnDrop> = None;
     loop {
         let started = std::time::Instant::now();
         let result = connect_once(state, account_id, &chat, session, host, first).await;
@@ -603,11 +642,17 @@ pub(super) async fn run_connection(state: &AppState, account_id: &str, session: 
         }
         // Whatever was waiting on this socket will not hear from it now.
         chat.waiters.lock().unwrap().clear();
-        if started.elapsed() > RECONNECT_MAX {
+        let lived = started.elapsed();
+        if lived > RECONNECT_MAX {
             delay = RECONNECT_INITIAL;
         }
+        let mut handed_off = false;
         match result {
             Ok(()) => tracing::info!("sneedchat[{account_id}]: chat connection closed"),
+            Err(e) if e.downcast_ref::<SessionEnded>().is_some() => {
+                handed_off = lived >= SESSION_STABLE;
+                tracing::info!("sneedchat[{account_id}]: {e:#} after {}s - admitting again", lived.as_secs());
+            }
             Err(e) => {
                 tracing::warn!("sneedchat[{account_id}]: chat connection: {e:#}");
                 if format!("{e:#}").contains("as a guest") {
@@ -617,13 +662,35 @@ pub(super) async fn run_connection(state: &AppState, account_id: &str, session: 
                 }
             }
         }
-        let buffers: Vec<String> = chat.rooms.lock().unwrap().values().map(|r| r.buffer.clone()).filter(|b| !b.is_empty()).collect();
-        for name in buffers {
-            let buffer_id = crate::model::buffer_id(account_id, &name);
-            state.runtime.set_buffer_link(state, &buffer_id, Some(crate::model::BufferLink::connecting()));
+        _grace = Some(say_reconnecting_unless_back(state, account_id, &chat));
+        if !handed_off {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(RECONNECT_MAX);
         }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(RECONNECT_MAX);
+    }
+}
+
+/// Marks each of the account's rooms as reconnecting if it has not been
+/// joined again within [`LINK_GRACE`]. A room's `joined` clears the mark, so
+/// a late check that finds a room still out says no more than the truth.
+fn say_reconnecting_unless_back(state: &AppState, account_id: &str, chat: &Arc<Chat>) -> AbortOnDrop {
+    let (state, account_id, chat) = (state.clone(), account_id.to_string(), chat.clone());
+    AbortOnDrop(tokio::spawn(async move {
+        tokio::time::sleep(LINK_GRACE).await;
+        let out: Vec<String> = chat.rooms.lock().unwrap().values().filter(|r| !r.joined && !r.buffer.is_empty()).map(|r| r.buffer.clone()).collect();
+        for name in out {
+            let buffer_id = crate::model::buffer_id(&account_id, &name);
+            state.runtime.set_buffer_link(&state, &buffer_id, Some(crate::model::BufferLink::connecting()));
+        }
+    }))
+}
+
+/// A task that ends when this is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -669,13 +736,7 @@ async fn connect_once(state: &AppState, account_id: &str, chat: &Arc<Chat>, sess
             }
         }
     });
-    struct Abort(tokio::task::JoinHandle<()>);
-    impl Drop for Abort {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _pinger = Abort(pinger);
+    let _pinger = AbortOnDrop(pinger);
 
     let ctx = Ctx { state, account_id, chat, session, http: &session.http, host, sender: &sender };
     loop {
@@ -689,6 +750,7 @@ async fn connect_once(state: &AppState, account_id: &str, chat: &Arc<Chat>, sess
                 let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue };
                 ctx.frame(&frame).await?;
             }
+            WsEvent::Closed(code, reason) if ends_session(code) => return Err(SessionEnded { code, reason }.into()),
             WsEvent::Closed(code, reason) => bail!("the chat closed the socket ({code}{}{reason})", if reason.is_empty() { "" } else { " " }),
             WsEvent::Open => {}
         }
@@ -1327,6 +1389,17 @@ impl Ctx<'_> {
                         }
                         spawn_file_resolve(state.clone(), self.http.clone(), self.host, buffer_id, message, rest_with_tags, tiles);
                     }
+                } else if !tiles.is_empty() && tiles.iter().all(|t| !t.pending) {
+                    // A message held from before, whose files were still processing when it
+                    // was last seen (the app was closed, or the chat's one `rendered` frame
+                    // was missed) and are ready now: fetch them, so it does not say
+                    // "Processing" for good.
+                    // ... or whose files could not be fetched when it first came: they show as names.
+                    let waiting = state.store.get_message(&buffer_id, &message).ok().flatten().is_some_and(|m| m.attachments.is_empty() || m.attachments.iter().any(|a| a.processing));
+                    if waiting {
+                        tracing::info!("sneedchat: {message} has files to fetch");
+                        spawn_file_resolve(state.clone(), self.http.clone(), self.host, buffer_id, message, rest_with_tags, tiles);
+                    }
                 }
             }
             "chat_message_revised" => {
@@ -1440,10 +1513,18 @@ fn side_room_name(members: &[Principal], me: &str, uuid: &str, title: Option<&st
 /// still processing: once none is, fetch them and attach them.
 fn pending_file_ready(state: &AppState, chat: &Arc<Chat>, http: &http::HttpClient, host: &str, buffer_id: &str, message: &str, html: &str) {
     let tiles = media::file_tiles(html);
-    if tiles.is_empty() || tiles.iter().any(|t| t.pending) {
+    if tiles.iter().any(|t| t.pending) {
+        return;
+    }
+    if tiles.is_empty() {
+        // The row no longer shows a file as processing, yet no tile can be read in it.
+        if chat.pending_files.lock().unwrap().contains_key(message) {
+            tracing::info!("sneedchat: {message} is no longer processing, but its row has no file tile: {}", html.chars().take(600).collect::<String>());
+        }
         return;
     }
     let Some(body) = chat.pending_files.lock().unwrap().remove(message) else { return };
+    tracing::info!("sneedchat: files of {message} are ready");
     spawn_file_resolve(state.clone(), http.clone(), host, buffer_id.to_string(), message.to_string(), body, tiles);
 }
 
@@ -1623,6 +1704,18 @@ mod tests {
         let mut pair = RoomState::default();
         pair.take_side_row(&json!({ "side_room_kind": "pair", "members": [{ "principal_uuid": "me", "display_name": "A" }, { "principal_uuid": "u2", "display_name": "B" }] }), "me");
         assert_eq!(pair.buffer_kind(), "dm");
+    }
+
+    #[test]
+    fn only_the_session_closes_are_taken_for_a_handoff() {
+        assert!(ends_session(4001));
+        assert!(ends_session(4003));
+        for code in [1000, 1001, 1006, 4004, 4008, 4009, 4010] {
+            assert!(!ends_session(code), "{code}");
+        }
+        let e: anyhow::Error = SessionEnded { code: 4003, reason: "session_revoked".into() }.into();
+        assert!(e.downcast_ref::<SessionEnded>().is_some());
+        assert_eq!(format!("{e:#}"), "the chat ended the session (4003 session_revoked)");
     }
 
     #[tokio::test]

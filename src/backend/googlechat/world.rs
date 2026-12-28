@@ -41,7 +41,7 @@ pub struct Conversation {
     pub guidelines: Option<String>,
     /// The people in a direct message or space (the account among them).
     pub members: Vec<String>,
-    /// Space managers (`ROLE_OWNER`).
+    /// Those who manage a space (see `manages`).
     pub owners: Vec<String>,
     pub unread: i64,
     pub sort_time: i64,
@@ -55,8 +55,8 @@ pub struct Conversation {
     pub emoji: Option<String>,
 }
 
-/// A participant known to be in an active Google Chat Huddle / Meet call.
-#[derive(Clone, Debug, serde::Serialize)]
+/// Somebody known to be in a call.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HuddleParticipant {
     pub user_id: String,
@@ -64,8 +64,8 @@ pub struct HuddleParticipant {
     pub avatar_url: Option<String>,
 }
 
-/// An active Google Chat Huddle (Meet-backed audio-first call) detected in a DM or Space.
-#[derive(Clone, Debug, serde::Serialize)]
+/// A call or huddle going on in a conversation (see calls.rs).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveHuddle {
     pub buffer_id: String,
@@ -77,6 +77,10 @@ pub struct ActiveHuddle {
     pub participants: Vec<HuddleParticipant>,
     pub started_at: i64,
     pub active: bool,
+    /// `"huddle"` or `"call"`.
+    pub kind: &'static str,
+    /// Whether Google says it goes on, rather than only where a meeting is.
+    pub stated: bool,
 }
 
 #[derive(Default)]
@@ -98,6 +102,8 @@ pub struct World {
     pub pending_invites: Vec<String>,
     /// Active Huddles / Meet calls keyed by conversation `Group`.
     pub huddles: HashMap<Group, ActiveHuddle>,
+    /// Direct messages whose call rings now, with the call's address.
+    pub ringing: HashMap<Group, String>,
     /// The buffer whose member list is currently open.
     pub watched: Option<String>,
 }
@@ -187,6 +193,11 @@ impl World {
         }
         entry.bot = user.user_id.as_ref().is_some_and(|u| u.r#type() == pb::UserType::Bot);
     }
+}
+
+/// Whether a role in a space is one of those that manage it. Workspace has a manager beside the owner.
+pub fn manages(role: pb::MembershipRole) -> bool {
+    matches!(role, pb::MembershipRole::RoleOwner | pb::MembershipRole::RoleManager)
 }
 
 /// The last few characters of an id, for a name that is not known.

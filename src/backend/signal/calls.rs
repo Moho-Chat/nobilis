@@ -60,7 +60,7 @@ fn say_missed(state: &AppState, ring: &Ring, call_id: u64) {
     let Some(buffer) = state.runtime.get_buffer(&ring.buffer_id) else { return };
     let id = format!("call-{call_id}-{}", Event::NotAccepted as i32);
     state.runtime.record_message_at(
-        state, &ring.account_id, &buffer.name, &buffer.kind, "Signal", &format!("{words}. Calls are answered in Signal on your phone"), false, "system", None, Some(id), false, None, Vec::new(), Vec::new(), None, Some((ring.started_ms / 1000) as i64), None, None,
+        state, &ring.account_id, &buffer.name, &buffer.kind, "Signal", &words, false, "system", None, Some(id), false, None, Vec::new(), Vec::new(), None, Some((ring.started_ms / 1000) as i64), None, None,
     );
 }
 

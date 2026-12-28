@@ -36,6 +36,9 @@
 //! - `gifs` - saved GIFs and the GIF search
 //! - `stickers` - the account's sticker packs, and sending one
 //! - `people` - a person met in a group: a conversation with them, blocking, who reacted; forwarding and reporting
+//! - `voicechat` - a group's voice chat: joining, video, screen sharing
+//! - `calls` - a call with one person: its key, the encryption of its signaling, its stages (nothing here connects)
+//! - `calls_flow` - the same with Telegram: calling, ringing, picking up, hanging up
 //! - `peers` - a conversation as a buffer: its name, its kind, its heading in the list
 //! - `messages` - a message as moho's, with its entities as html
 //!
@@ -55,6 +58,8 @@
 pub mod account;
 pub mod admin;
 pub mod bots;
+pub mod calls;
+pub mod calls_flow;
 pub mod chats;
 pub mod connect;
 pub mod dialogs;
@@ -81,6 +86,7 @@ pub mod reactions;
 pub mod search;
 pub mod secret;
 pub mod secret_flow;
+mod secret_tl;
 pub mod send;
 pub mod stickers;
 pub mod threads;

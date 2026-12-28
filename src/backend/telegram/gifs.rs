@@ -161,7 +161,7 @@ pub async fn send(state: &AppState, buffer: &Buffer, id: &str) -> Result<(), Str
     let doc = known().lock().unwrap_or_else(|e| e.into_inner()).get(&(handle.own.user_id, id)).cloned().ok_or_else(|| "That GIF is no longer listed: open the picker again".to_string())?;
     let media = wrapper(&doc).to_raw_input_media();
     // In a topic of a group the GIF answers the topic's first message, which is how it is sent there.
-    let reply = super::topics::topic_of_buffer(buffer);
+    let reply = super::topics::topic_to_name(buffer);
     let sent = handle.client.send_message(peer, InputMessage::new().media(tl::enums::InputMedia::Document(media)).reply_to(reply)).await.map_err(|e| explain(&e))?;
     messages::record(state, &buffer.account_id, &handle.own, &sent);
     Ok(())

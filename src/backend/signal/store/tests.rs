@@ -417,6 +417,12 @@ async fn contacts_are_listed_in_inbox_order_and_keep_their_verification_through_
     s.update_expire_timer(&Thread::Contact(aci(1)), 3600, 5).await?;
     s.update_expire_timer(&Thread::Contact(aci(1)), 60, 4).await?;
     assert_eq!(s.expire_timer(&Thread::Contact(aci(1))).await?, Some((3600, 5)));
+    // Nobody in the address book: kept all the same, newest version first.
+    let unknown = Thread::Contact(aci(77));
+    assert_eq!(s.expire_timer(&unknown).await?, None);
+    s.update_expire_timer(&unknown, 30, 2).await?;
+    s.update_expire_timer(&unknown, 60, 1).await?;
+    assert_eq!(s.expire_timer(&unknown).await?, Some((30, 2)));
     Ok(())
 }
 

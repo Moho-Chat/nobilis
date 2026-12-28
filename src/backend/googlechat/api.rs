@@ -1,7 +1,7 @@
 //! The RPCs: binary protobuf POSTed to `/u/0/api/<name>`, answered in binary protobuf (or that in base64, which the
 //! server sometimes chooses).
 //!
-//! A 401 is first taken to mean the XSRF token went stale: the page is asked for a fresh one and the request made once
+//! A 401 or a 403 is first taken to mean the XSRF token went stale: the page is asked for a fresh one and the request made once
 //! more. Only a second refusal, or the page itself saying nobody is signed in, ends the session.
 //!
 //! Requests that make something - a message, a conversation - are not repeated after a server error, since the first
@@ -48,7 +48,7 @@ impl Api {
     pub async fn call<Req: prost::Message, Resp: prost::Message + Default>(&self, endpoint: &str, request: &Req, idempotent: bool) -> Result<Resp, GcError> {
         let token = self.session.ensure_xsrf().await?;
         match self.call_once(endpoint, request, &token, idempotent).await {
-            Err(GcError::Status { status: 401, .. }) => {
+            Err(GcError::Status { status: 401 | 403, .. }) => {
                 let fresh = self.session.refresh_xsrf(Some(&token)).await?;
                 self.call_once(endpoint, request, &fresh, idempotent).await
             }

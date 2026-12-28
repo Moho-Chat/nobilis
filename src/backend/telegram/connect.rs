@@ -28,6 +28,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// Ends the account's session at Telegram, so removing it here does not leave a session in the account's list of
 /// devices, and takes the saved session away. Best effort: the saved one is gone either way.
 pub async fn sign_out(state: &AppState, config: &TelegramAccountConfig) {
+    super::secret_flow::forget(&config.account_id(), config.user_id).await;
     let path = session::path_for(config.user_id);
     if let Ok(session) = FileSession::open(path.clone()) {
         let session = Arc::new(session);
@@ -87,6 +88,7 @@ pub fn spawn(state: AppState, config: TelegramAccountConfig) {
         let account_id = account_id.clone();
         let state = state.clone();
         async move {
+            super::secret_flow::resume(&state, &account_id, config.user_id).await;
             run_with_retry(&state, &account_id).await;
             state.runtime.remove_task_handle(&account_id);
         }
@@ -168,6 +170,7 @@ async fn stay(state: &AppState, config: &TelegramAccountConfig, account_id: &str
             if let Err(e) = super::folders::sync(&state, &account_id, &handle).await {
                 tracing::warn!("telegram[{account_id}]: reading the folders: {e:#}");
             }
+            super::secret_flow::connected(&state, &account_id, &handle).await;
         }
     });
 
@@ -178,7 +181,16 @@ async fn stay(state: &AppState, config: &TelegramAccountConfig, account_id: &str
     let mut presence = tokio::time::interval(super::account::ONLINE_EVERY);
     loop {
         tokio::select! {
-            _ = presence.tick() => super::account::apply_presence(state, account_id, &handle).await,
+            _ = presence.tick() => {
+                // Said every so often, so it is also where a session ended from another device is found out: Telegram
+                // stops sending updates then, and says nothing.
+                if let Err(e) = super::account::apply_presence(state, account_id, &handle).await {
+                    if let ending @ Ending::SignInAgain(_) = classify(&e) {
+                        let _ = stream.sync_update_state().await;
+                        return Ok(ending);
+                    }
+                }
+            }
             _ = save.tick() => {
                 if let Err(e) = link.session.save_if_dirty() {
                     tracing::warn!("telegram[{account_id}]: saving the session: {e:#}");
@@ -225,7 +237,12 @@ async fn handle_update(state: &AppState, account_id: &str, handle: &Handle, upda
                 let buffer = super::topics::buffer_of_message(state, account_id, &peer, &inner.raw);
                 let body = messages::body_of(&message);
                 let attachments = buffer.remote_id.as_deref().map(|remote| super::media::attachments_of(handle.own.user_id, remote, &message)).unwrap_or_default();
-                state.runtime.update_message(state, &buffer.id, &message.id().to_string(), &body, &[], &attachments);
+                let id = message.id().to_string();
+                let cards = buffer.remote_id.as_deref().map(|remote| super::media::embeds_of(handle.own.user_id, remote, &message)).unwrap_or_default();
+                // The card goes with the link: one that was edited out takes it along.
+                if messages::revise(state, &buffer.id, &id, &body, messages::html_of(inner), Some(&attachments), inner.edit_hide()) || !cards.is_empty() {
+                    messages::show_cards(state, &buffer.id, &id, &cards);
+                }
                 // A bot changes or removes its buttons by editing the message they are under.
                 super::keyboards::note(state, &buffer.id, &message.id().to_string(), &inner.raw, true);
             }

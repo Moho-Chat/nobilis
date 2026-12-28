@@ -1,0 +1,36 @@
+{
+  "backup": "EsTvLmFdrLxN1xk83K1N2PwMhcNQHhmbM7A2eBVRBMukstH2",
+  "backup_version": "7",
+  "bob_device": [
+    true,
+    true
+  ],
+  "bob_said": "before the upgrade [Verified]",
+  "bob_verified": true,
+  "curve": "oazK4x38ywvC49Yyp5UvAXtm5gCB5bUJFPvKowl0/hs",
+  "ed": "mTbdGs+1WlmQO3XHHeq+gV+8T1M82eTCGWM1p+iTrjg",
+  "keys": [
+    true,
+    true,
+    true
+  ],
+  "master": "k5jCZgbupx5+sWStnETmYVJe2YFhjcYPRm73IaC1+ZI",
+  "own_verified": true,
+  "phone_cross_signed": true,
+  "phone_verified": true,
+  "room_keys": 2,
+  "event": {
+    "content": {
+      "algorithm": "m.megolm.v1.aes-sha2",
+      "ciphertext": "AwgAEoABlcOKExk3/KXY7UnFjRWrkrgdscETy6eTRdGx7dWEvhMI49IdQOfva+Nl9imtmmmELUxmTqDRh0AFA2tOdgiUL/BDP2y9z14riCMRbdYAY4501CTaTww/+5PW61UVinP49Ig0MOyy0LY3d9+Nkz70OPcr3pizjX2Xe04m45/+cX4wpQ8+PxyIeficvQNWUPJCjXX/6qwQU99OWcUOjgX11UkgQE0SkVDKY8N5a4+jH7Y+i8N4p9QUr9KG4JJxT9YIPx33ROMvcwk",
+      "device_id": "BOBPC",
+      "sender_key": "aE2OYKpCqhMl0GY9prHDc2hUONEQu5T1XU4erKGTCF4",
+      "session_id": "kNOxS1KpxRRRVPkW9IxocU7DLUnRd0FyJZDTX3xzDus"
+    },
+    "event_id": "$before-the-upgrade",
+    "origin_server_ts": 1766000000000,
+    "room_id": "!room:example.org",
+    "sender": "@bob:example.org",
+    "type": "m.room.encrypted"
+  }
+}

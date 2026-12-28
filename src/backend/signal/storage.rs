@@ -9,7 +9,7 @@
 
 use super::ids;
 use super::store::SignalStore;
-use presage::libsignal_service::proto::{account_record, contact_record, manifest_record, storage_record, AccountRecord, ContactRecord, GroupV2Record, StorageRecord};
+use presage::libsignal_service::proto::{account_record, manifest_record, storage_record, AccountRecord, ContactRecord, GroupV2Record, StorageRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -497,6 +497,7 @@ impl Kept {
     }
 
     /// The pinned position of a conversation, if it is pinned.
+    #[cfg(test)]
     pub fn pin_index(&self, remote: &str) -> Option<usize> {
         self.pinned.iter().position(|p| p == remote)
     }
@@ -550,6 +551,7 @@ pub fn amend(account_id: &str, store: &SignalStore, remote: &str, change: impl F
     keep(account_id, store, kept)
 }
 
+/// Forgets what is remembered for an account, so it is read from its file again.
 pub fn forget(account_id: &str) {
     cache().lock().unwrap_or_else(|e| e.into_inner()).remove(account_id);
 }
@@ -719,12 +721,6 @@ async fn arrived(ctx: &super::people::Ctx<'_>, handle: &super::Handle, kept: &Ke
 /// The time now in ms, for asking whether something is muted.
 pub fn now_ms() -> u64 {
     super::commands::now_ms()
-}
-
-/// Whether a contact record names a person who is verified, for the person card. Unused fields of the record stay
-/// the library's.
-pub fn identity_verified(record: &ContactRecord) -> bool {
-    record.identity_state() == contact_record::IdentityState::Verified
 }
 
 #[cfg(test)]

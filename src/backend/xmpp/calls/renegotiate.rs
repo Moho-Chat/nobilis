@@ -63,9 +63,16 @@ pub fn inherit_transport(sdp: &mut Sdp) {
     }
 }
 
+/// The part in the encrypted connection an answer takes, `active` or `passive`.
+pub fn settled(answer: &Sdp) -> Option<&str> {
+    answer.media.iter().filter(|m| m.port != 0).filter_map(|m| m.setup.as_deref()).find(|s| matches!(*s, "active" | "passive"))
+}
+
 /// The answer to our offer, as the window takes it: one section for each of the offer's, in its order. A section the call had is
 /// the other end's as it was, used in the way the offer asks; a new one is what it accepted; one it did not accept is turned down.
-pub fn answer(offer: &Sdp, remote: &Sdp, accepted: &Sdp) -> Sdp {
+/// `their_setup` is the part it has in the encrypted connection: a section it offered itself says that either would do, which a
+/// browser does not take for an answer.
+pub fn answer(offer: &Sdp, remote: &Sdp, accepted: &Sdp, their_setup: Option<&str>) -> Sdp {
     let mut out = Sdp { session_id: remote.session_id.clone(), groups: Vec::new(), msid_semantic: remote.msid_semantic.clone(), media: Vec::new() };
     for o in &offer.media {
         let section = match (remote.media.iter().find(|m| m.mid == o.mid), accepted.media.iter().find(|m| m.mid == o.mid)) {
@@ -76,6 +83,11 @@ pub fn answer(offer: &Sdp, remote: &Sdp, accepted: &Sdp) -> Sdp {
         out.media.push(section);
     }
     inherit_transport(&mut out);
+    if let Some(theirs) = their_setup {
+        for m in out.media.iter_mut().filter(|m| m.port != 0) {
+            m.setup = Some(theirs.to_string());
+        }
+    }
     let live: Vec<String> = out.media.iter().filter(|m| m.port != 0).map(|m| m.mid.clone()).collect();
     out.groups = offer.groups.iter().map(|(s, mids)| (s.clone(), mids.iter().filter(|m| live.contains(m)).cloned().collect())).collect();
     out
@@ -139,14 +151,29 @@ mod tests {
         let mut accepted = parse(SAMPLE);
         accepted.media.remove(0);
         accepted.media[0].direction = "recvonly".into();
-        let a = answer(&offer, &remote, &accepted);
+        let a = answer(&offer, &remote, &accepted, None);
         assert_eq!(a.media.iter().map(|m| (m.mid.as_str(), m.port, m.direction.as_str())).collect::<Vec<_>>(), vec![("0", 9, "sendrecv"), ("1", 9, "recvonly")]);
         assert_eq!(a.groups, vec![("BUNDLE".to_string(), vec!["0".to_string(), "1".to_string()])]);
         // Not taken: turned down, so the browser does not wait for a section that will not come.
-        let none = answer(&offer, &remote, &Sdp::default());
+        let none = answer(&offer, &remote, &Sdp::default(), None);
         assert_eq!(none.media[1].port, 0);
         assert_eq!(none.groups, vec![("BUNDLE".to_string(), vec!["0".to_string()])]);
         assert!(super::super::sdp::write(&none).contains("m=video 0 "));
+    }
+
+    #[test]
+    fn an_answer_names_the_part_the_other_end_has_in_the_connection() {
+        let mut first = audio_only();
+        first.media[0].setup = Some("active".into());
+        assert_eq!(settled(&first), Some("active"));
+        assert_eq!(settled(&audio_only()), None, "an offer leaves it open");
+        // They added the picture themselves, with an offer's `actpass`; our own change is answered from that.
+        let mut added = parse(SAMPLE);
+        added.media.remove(0);
+        let remote = with_added(&first, added);
+        assert_eq!(remote.media[1].setup.as_deref(), Some("actpass"));
+        let a = answer(&parse(SAMPLE), &remote, &Sdp::default(), settled(&first));
+        assert!(a.media.iter().all(|m| m.setup.as_deref() == Some("active")));
     }
 
     #[test]
@@ -154,7 +181,7 @@ mod tests {
         let remote = audio_only();
         let mut offer = audio_only();
         offer.media[0].direction = "sendonly".into();
-        assert_eq!(answer(&offer, &remote, &Sdp::default()).media[0].direction, "recvonly");
+        assert_eq!(answer(&offer, &remote, &Sdp::default(), None).media[0].direction, "recvonly");
         assert_eq!((mirror("recvonly"), mirror("inactive"), mirror("sendrecv")), ("sendonly", "inactive", "sendrecv"));
     }
 

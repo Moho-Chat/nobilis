@@ -84,7 +84,7 @@ pub async fn send(state: &AppState, buffer: &Buffer, body: &str, reply_to: Optio
     if super::secret_flow::is_secret(buffer) {
         return super::secret_flow::send_text(state, buffer, body, reply_to).await;
     }
-    if let Some(topic) = super::topics::topic_of_buffer(buffer) {
+    if let Some(topic) = super::topics::topic_to_name(buffer) {
         return send_in_topic(state, buffer, body, reply_to, topic).await;
     }
     let input = input_for(body)?;
@@ -168,8 +168,9 @@ pub async fn edit(state: &AppState, buffer: &Buffer, msg_id: &str, body: &str) -
     let input = input_for(body)?;
     let (handle, peer) = peer_for(state, buffer).await?;
     handle.client.edit_message(peer, id, input).await.map_err(|e| explain(&e))?;
-    let (text, _) = markup::parse(body);
-    state.runtime.update_message(state, &buffer.id, msg_id, &text, &[], &[]);
+    let (text, entities) = markup::parse(body);
+    let html = messages::entities_html(&text, &entities).filter(|h| !h.is_empty());
+    messages::revise(state, &buffer.id, msg_id, &text, html, None, false);
     Ok(())
 }
 
@@ -260,6 +261,17 @@ pub fn sort_of(name: &str) -> Sort {
     }
 }
 
+/// Telegram's limit on a picture sent as one. A larger one is sent as a file, which it takes.
+const PHOTO_MAX: u64 = 10 * 1024 * 1024;
+
+/// The same, for a file of this size.
+fn sort_with(name: &str, size: u64) -> Sort {
+    match sort_of(name) {
+        Sort::Photo if size > PHOTO_MAX => Sort::Other,
+        sort => sort,
+    }
+}
+
 async fn upload(client: &grammers_client::Client, path: &str, base: u64, total: u64, report: &(dyn Fn(u64, u64) + Send + Sync)) -> Result<(Uploaded, String), String> {
     let file = tokio::fs::File::open(path).await.map_err(|e| format!("could not read {path}: {e}"))?;
     let size = file.metadata().await.map_err(|e| e.to_string())?.len();
@@ -294,7 +306,7 @@ pub async fn send_files(state: &AppState, buffer: &Buffer, caption: &str, files:
     }
     let (handle, peer) = peer_for(state, buffer).await?;
     // In a topic, a message with nothing to answer answers the topic's first message, which is how it is sent there.
-    let reply = reply_to.and_then(|id| id.parse::<i32>().ok()).or_else(|| super::topics::topic_of_buffer(buffer));
+    let reply = reply_to.and_then(|id| id.parse::<i32>().ok()).or_else(|| super::topics::topic_to_name(buffer));
     let total: u64 = files.iter().filter_map(|(p, _)| std::fs::metadata(p).ok().map(|m| m.len())).sum();
     if let Some(p) = progress {
         p.at(Phase::Preparing, total as usize, "Telegram");
@@ -308,8 +320,9 @@ pub async fn send_files(state: &AppState, buffer: &Buffer, caption: &str, files:
     let mut base = 0u64;
     for (path, spoiler) in files {
         let (up, name) = upload(&handle.client, path, base, total, &report).await?;
-        base += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        uploaded.push((up, sort_of(&name), *spoiler));
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        base += size;
+        uploaded.push((up, sort_with(&name, size), *spoiler));
     }
     if let Some(p) = progress {
         p.at(Phase::Waiting, total as usize, "Telegram");
@@ -349,15 +362,14 @@ pub async fn send_files(state: &AppState, buffer: &Buffer, caption: &str, files:
 
 /// Sends a recording as a voice message (an Ogg file of Opus, which is what the recorder writes).
 pub async fn send_voice(state: &AppState, buffer: &Buffer, path: &std::path::Path, duration_secs: f64) -> Result<(), String> {
-    // In a secret chat a recording goes as an encrypted file.
     if super::secret_flow::is_secret(buffer) {
-        return super::secret_flow::send_files(state, buffer, "", &[(path.to_string_lossy().to_string(), false)], None).await;
+        return super::secret_flow::send_voice(state, buffer, path, duration_secs).await;
     }
     let (handle, peer) = peer_for(state, buffer).await?;
     let none = |_: u64, _: u64| {};
     let (up, _) = upload(&handle.client, &path.to_string_lossy(), 0, 0, &none).await?;
     let voice = grammers_client::media::InputAudio::new(up).voice(true).duration(std::time::Duration::from_secs_f64(duration_secs.max(0.0))).mime_type("audio/ogg");
-    let sent = handle.client.send_message(peer, InputMessage::new().media(voice)).await.map_err(|e| explain(&e))?;
+    let sent = handle.client.send_message(peer, InputMessage::new().media(voice).reply_to(super::topics::topic_to_name(buffer))).await.map_err(|e| explain(&e))?;
     messages::record(state, &buffer.account_id, &handle.own, &sent);
     Ok(())
 }
@@ -386,6 +398,9 @@ mod tests {
         assert_eq!(sort_of("clip.mp4"), Sort::Video);
         assert_eq!(sort_of("report.pdf"), Sort::Other);
         assert_eq!(sort_of("noextension"), Sort::Other);
+        assert_eq!(sort_with("Holiday.JPG", PHOTO_MAX), Sort::Photo);
+        assert_eq!(sort_with("Holiday.JPG", PHOTO_MAX + 1), Sort::Other, "too large for a picture");
+        assert_eq!(sort_with("clip.mp4", PHOTO_MAX + 1), Sort::Video);
         // A GIF is sent as a file so Telegram keeps it moving.
         assert_eq!(sort_of("cat.gif"), Sort::Other);
     }

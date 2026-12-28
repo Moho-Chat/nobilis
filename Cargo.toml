@@ -1,6 +1,6 @@
 [package]
 name = "nobilis"
-version = "1.6.5"
+version = "1.7.0"
 edition = "2021"
 description = "Chat daemon: IRC, Discord, Sneedchat and Matrix behind one unified JSON model over a Unix socket"
 license = "GPL-3.0-or-later"
@@ -18,7 +18,7 @@ socket2 = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs", "signal", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 toml = "0.8"
 fs2 = "0.4"
 tracing = "0.1"
@@ -79,6 +79,8 @@ grammers-session = { version = "=0.11.0", default-features = false, features = [
 # Secret chats: the DH check and AES-IGE grammers itself uses, the big numbers for the key, MD5 for a file key's fingerprint.
 grammers-crypto = "=0.11.0"
 num-bigint = "0.5"
+# AES-256-CTR, which encrypts a call's signaling (backend/telegram/calls.rs): the version aes-gcm already brings.
+ctr = "0.9"
 md5 = "0.8"
 
 # Signal backend (linked secondary device): presage is Whisperfish's client library over libsignal-service-rs and Signal's
@@ -105,8 +107,8 @@ sasl = "0.5"
 rustls-native-certs = "0.8"
 
 # Sneedchat backend (SneedChat over embedded Tor)
-arti-client = { version = "0.47", default-features = false, features = ["tokio", "rustls", "onion-service-client"] }
-tor-rtcompat = { version = "0.47", features = ["tokio", "rustls"] }
+arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "onion-service-client"] }
+tor-rtcompat = { version = "0.49", features = ["tokio", "rustls"] }
 tokio-socks = "0.5"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
@@ -139,23 +141,25 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # Element distributes them - see backend/matrix/crypto.rs.
 # `qrcode` is what lets a verification be done by scanning rather than by
 # reading emoji aloud - the method Element offers first and most people use.
-matrix-sdk-crypto = { version = "=0.19.1", features = ["experimental-send-custom-to-device", "qrcode"] }
-# Pinned to exactly what matrix-sdk-crypto 0.19 resolves to, for the same
+matrix-sdk-crypto = { version = "=0.20.1", features = ["experimental-send-custom-to-device", "qrcode"] }
+# Pinned to exactly what matrix-sdk-crypto 0.20 resolves to, for the same
 # reason the ruma crates below are: this is where its own response types live
 # - the verification state a decrypted message carries among them - and a
 # version skew here is a type mismatch rather than a missing feature.
-matrix-sdk-common = "=0.19.1"
-matrix-sdk-sqlite = { version = "=0.19.1", default-features = false, features = ["crypto-store", "bundled"] }
-# Pinned exactly to whatever matrix-sdk-crypto 0.19.1 itself resolves to
+matrix-sdk-common = "=0.20.1"
+matrix-sdk-sqlite = { version = "=0.20.1", default-features = false, features = ["crypto-store", "bundled"] }
+# Pinned exactly to whatever matrix-sdk-crypto 0.20.1 itself resolves to
 # (confirmed via `cargo tree -p matrix-sdk-crypto`) - OlmMachine's public
 # API takes ruma-common types (UserId/RoomId/DeviceId) and wraps
 # ruma-client-api request structs directly, and Cargo will happily
 # resolve two incompatible ruma-common versions side by side without
 # erroring until the specific call sites that mix them - i.e. everywhere.
-ruma-common = "=0.20.0"
-ruma-client-api = "=0.25.0"
-ruma-events = "=0.35.0"
+ruma-common = "=0.21.0"
+ruma-client-api = "=0.26.0"
+ruma-events = "=0.36.0"
 js_int = "=0.2.2"
+# The format matrix-sdk-sqlite keeps an identity in; read once at opening, see crypto.rs `drop_malformed_identities`.
+rmp-serde = "1.3"
 # Discord voice is this crate's own connection (backend/discord/voiceconn.rs):
 # cpal for the sound devices, opus2 for the codec. Songbird carried calls until
 # they needed video, which it never asks Discord for.
@@ -194,30 +198,12 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
-# Tor's certificate validation hangs on Windows without this.
-#
-# saturating-time 0.5.0 (as 0.4.0 did) finds a type's limit by halving a step until the
-# arithmetic fails, and only shrinks that step when it sees None. On Windows a
-# SystemTime is a FILETIME with 100ns granularity, so subtracting 1ns returns
-# Some(unchanged) rather than None - the None branch becomes unreachable at
-# step==1ns and the search spins on one core forever. Measured: the consensus
-# downloads, tor-cert goes to check the authority certificates, and the
-# bootstrap never advances past 15% while burning 96% of a core.
-#
-# The patch treats "succeeded but did not move" as having found the limit,
-# which it has. Reported upstream; drop this once a release carries the fix.
 [patch.crates-io]
-saturating-time = { path = "vendor/saturating-time" }
 # DAVE (Discord voice): davey, newest 0.2.0 included, still asks for openmls 0.8 / openmls_rust_crypto 0.5, whose hpke-rs 0.6
 # pins libcrux-sha3 0.0.8 (RUSTSEC-2026-0207, -0208) and libcrux-secrets 0.0.5 (RUSTSEC-2026-0212). The copy in vendor/davey
 # is davey 0.1.5 moved to openmls 0.9 / openmls_rust_crypto 0.6 (hpke-rs 0.7), with the one source change that needs: see
 # vendor/davey/PATCHED.md.
 davey = { path = "vendor/davey" }
-# ruma-identifiers-validation 0.12.1 (under ruma 0.17, which matrix-sdk 0.19 pins) panics on a Matrix content URI whose
-# server name is 250+ bytes and on a key ID whose colon is past byte 255 (RUSTSEC-2026-0588, -0589; fixed upstream only in
-# 0.13 / 0.14, which ruma 0.18 and matrix-sdk 0.20 bring). Both inputs come from a homeserver; see
-# vendor/ruma-identifiers-validation/PATCHED.md.
-ruma-identifiers-validation = { path = "vendor/ruma-identifiers-validation" }
 # libsignal builds against Signal's own curve25519-dalek (extra functions it calls); a patch is global, so every other
 # crate here that uses dalek (Tor, Matrix) gets the fork too - same version number, checked by the build.
 curve25519-dalek = { git = "https://github.com/signalapp/curve25519-dalek", tag = "signal-curve25519-4.1.3" }
@@ -233,6 +219,8 @@ presage = { path = "vendor/presage" }
 
 [dev-dependencies]
 tempfile = "3"
+# The live probes choose what they log by module; the daemon itself does not filter this way.
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # The SIMD layer under sonora (136 lines of unsafe, no scalar-only feature,
 # #255): the tests in apm.rs run every kernel on every backend this CPU has
 # against the scalar one. Same line as sonora's own, so it is the same crate.

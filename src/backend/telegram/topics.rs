@@ -29,7 +29,19 @@ pub fn remote_of(group_remote: &str, topic: i32) -> String {
 
 /// The topic a conversation is, when it is one.
 pub fn topic_of_buffer(buffer: &Buffer) -> Option<i32> {
-    buffer.remote_id.as_deref()?.split_once(':')?.1.parse().ok()
+    topic_in(buffer.remote_id.as_deref()?)
+}
+
+/// The topic in a conversation's remote id: a group's number, then the topic's. A secret chat's id has a colon as
+/// well, and no group.
+fn topic_in(remote: &str) -> Option<i32> {
+    let (group, topic) = remote.split_once(':')?;
+    group.starts_with('-').then(|| topic.parse().ok())?
+}
+
+/// The topic something sent in a conversation has to name. General is where a message goes that names none.
+pub fn topic_to_name(buffer: &Buffer) -> Option<i32> {
+    topic_of_buffer(buffer).filter(|t| *t != GENERAL)
 }
 
 fn header_topic(header: &tl::enums::MessageReplyHeader) -> Option<i32> {
@@ -119,6 +131,12 @@ pub fn buffer_of_message(state: &AppState, account_id: &str, peer: &Peer, raw: &
     }
 }
 
+/// Whether the group is known to have a topic of this number.
+pub fn known(state: &AppState, account_id: &str, group_remote: &str, topic: i32) -> bool {
+    let remote = remote_of(group_remote, topic);
+    state.runtime.list_buffers().iter().any(|b| b.account_id == account_id && b.remote_id.as_deref() == Some(remote.as_str()))
+}
+
 /// The conversation that holds a message, given only its group's `remote_id`: the group's own, or - in a group with
 /// topics - the topic it was said in.
 pub fn holding(state: &AppState, account_id: &str, remote: &str, msg_id: i32) -> Option<Buffer> {
@@ -182,6 +200,12 @@ pub async fn sync(state: &AppState, account_id: &str, handle: &Handle, peer: &Pe
         let (unread, mentions) = counts(topic);
         state.runtime.set_buffer_unread(state, &buffer.id, unread, mentions);
         tops().lock().unwrap_or_else(|e| e.into_inner()).insert(buffer.id.clone(), topic.top_message);
+        // A topic with a mute of its own; one without goes by its group's.
+        let tl::enums::PeerNotifySettings::Settings(own) = &topic.notify_settings;
+        if own.mute_until.is_some() {
+            let level = super::notify::level_of(super::notify::silent(&topic.notify_settings, now));
+            state.runtime.set_notify_level(state, &buffer.id, level, level);
+        }
         count += 1;
     }
     Ok(count)
@@ -222,6 +246,13 @@ mod tests {
         assert_eq!(remote_of("-1001234", 45), "-1001234:45");
         assert_eq!(display_name("Chasm", " Support "), "Chasm/#Support");
         assert_eq!(peers::peer_id_of("-1001234:45"), peers::peer_id_of("-1001234"));
+    }
+
+    #[test]
+    fn only_a_groups_topic_is_one() {
+        assert_eq!(topic_in("-1001234:45"), Some(45));
+        assert_eq!(topic_in("-1001234"), None);
+        assert_eq!(topic_in("secret:77"), None, "a secret chat closed as a topic would only be hidden");
     }
 
     #[test]

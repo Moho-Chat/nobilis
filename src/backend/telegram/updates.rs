@@ -66,9 +66,13 @@ pub fn raw(state: &AppState, account_id: &str, handle: &Handle, update: &tl::enu
     use tl::enums::Update as U;
     // Secret chats' own: handled in order by their worker.
     super::secret_flow::update(state, account_id, handle, update);
+    // Calls with one person: in order too, by a worker of their own.
+    super::calls_flow::update(state, account_id, handle, update);
     // Voice chats': passed up to the window, which holds the call.
     super::voicechat::update(state, account_id, update);
     match update {
+        U::WebPage(u) => super::messages::page_ready(state, account_id, handle, &u.webpage),
+        U::ChannelWebPage(u) => super::messages::page_ready(state, account_id, handle, &u.webpage),
         U::UserTyping(u) if is_typing(&u.action) => {
             if let (Some(buffer), Some(name)) = (buffer_of(state, account_id, &u.user_id.to_string()), who(handle, u.user_id)) {
                 say_typing(state, account_id, &buffer, name);

@@ -125,7 +125,9 @@ async fn flow(state: AppState, login_id: String, mut stop: oneshot::Receiver<()>
             };
             tracing::info!("signal: linked as device {} (history offered: {})", config.device_id, linked.history_offered);
             // The store is the account's now, under its own name; the account is written after the keys are safe.
-            store::relocate(&path, &store::path_for(&config.aci)).context("saving the account's keys")?;
+            take_over(&path, &store::path_for(&config.aci)).context("saving the account's keys")?;
+            // Read afresh into the new store, not remembered from an earlier link.
+            super::storage::forget(&config.account_id());
             let saved = state.accounts.add_signal(config)?;
             let _ = std::fs::remove_file(qr_path(&login_id));
             Ok(Some(saved))
@@ -136,6 +138,26 @@ async fn flow(state: AppState, login_id: String, mut stop: oneshot::Receiver<()>
             other.map(|_| None)
         }
     }
+}
+
+/// Gives a link's store its account's name. Linked again, the account's old store goes with keys that are no use any
+/// more, but not what it knew of messages still to disappear: those are in the scrollback yet, and without it they
+/// stayed there for good.
+fn take_over(link: &std::path::Path, account: &std::path::Path) -> store::Result<()> {
+    if account.exists() {
+        match SignalStore::open(account, OnNewIdentity::Trust).and_then(|old| old.expiry_all()) {
+            Ok(waiting) if !waiting.is_empty() => {
+                let new = SignalStore::open(link, OnNewIdentity::Trust)?;
+                for expiry in &waiting {
+                    new.expiry_add(expiry)?;
+                }
+                new.checkpoint()?;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("signal: what was to disappear was not carried over from the earlier link: {e}"),
+        }
+    }
+    store::relocate(link, account)
 }
 
 /// Shows a code, waits for it to be scanned, and shows a new one when it is not. `None` when stopped.
@@ -213,5 +235,28 @@ async fn linking(state: &AppState, login_id: &str, path: &std::path::Path, stop:
             }
             _ = &mut *stop => return Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linking_again_keeps_what_was_still_to_disappear() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, account) = (dir.path().join("link-1.db"), dir.path().join("account.db"));
+        let row = store::Expiry { buffer_id: "b".into(), msg_id: "5-x".into(), thread_remote: "p:x".into(), sent_ms: 5, seconds: 60, deadline: Some(65) };
+        {
+            let old = SignalStore::open(&account, OnNewIdentity::Trust).unwrap();
+            old.expiry_add(&row).unwrap();
+            old.set_blob("old", b"1").unwrap();
+            SignalStore::open(&link, OnNewIdentity::Trust).unwrap().set_blob("new", b"1").unwrap();
+        }
+        take_over(&link, &account).unwrap();
+        let now = SignalStore::open(&account, OnNewIdentity::Trust).unwrap();
+        assert_eq!(now.expiry_all().unwrap(), [row]);
+        assert!(now.blob("new").unwrap().is_some() && now.blob("old").unwrap().is_none(), "the new link's store, not the old");
+        assert!(!link.exists());
     }
 }

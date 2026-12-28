@@ -87,6 +87,18 @@ fn wire_role(admin: bool) -> i32 {
     }
 }
 
+/// The most people a group holds, the invited ones among them. Signal's clients read this from the server's settings
+/// (`global.groupsv2.groupSizeHardLimit`) and take 1001 when it says nothing, which is what the server has.
+const GROUP_SIZE: usize = 1001;
+
+/// Whether a group of `size` can take `more` people, in words when it cannot.
+pub fn fits(size: usize, more: usize) -> Result<(), String> {
+    if size + more > GROUP_SIZE {
+        return Err(format!("A Signal group holds at most {GROUP_SIZE} people"));
+    }
+    Ok(())
+}
+
 /// Whether the account may make this edit at all, in words when it may not: Signal's server would refuse it, and a
 /// refusal in a person's words is better than one in the server's.
 pub fn allowed(group: &Group, own: &Aci, edit: &Edit) -> Result<(), String> {
@@ -99,6 +111,7 @@ pub fn allowed(group: &Group, own: &Aci, edit: &Edit) -> Result<(), String> {
     match edit {
         Edit::Rename(_) | Edit::Describe(_) | Edit::Picture(_) | Edit::Timer(_) if attributes_by_admins && !admin => Err("Only an admin can change this group's details".to_string()),
         Edit::Add(_) if members_by_admins && !admin => Err("Only an admin can add people to this group".to_string()),
+        Edit::Add(who) => fits(group.members.len() + group.pending_members.len(), who.len()),
         Edit::Remove(_) | Edit::Ban(_) | Edit::Unban(_) | Edit::Admin(..) | Edit::Approve(..) | Edit::Link(_) | Edit::ResetLink | Edit::DetailsRights(_) | Edit::AddRights(_) | Edit::AnnouncementsOnly(_) if !admin => {
             Err("Only an admin can do that".to_string())
         }
@@ -126,6 +139,23 @@ pub fn allowed(group: &Group, own: &Aci, edit: &Edit) -> Result<(), String> {
         Edit::Unban(who) if !group.banned.iter().any(|b| b.uuid == *who) => Err("That person is not banned".to_string()),
         _ => Ok(()),
     }
+}
+
+/// The id an invitation was sent to: a person's account, or (invited by number) their number's id. The server finds the
+/// invitation by it.
+pub fn invited_as(group: &Group, who: &Uuid) -> presage::libsignal_service::protocol::ServiceId {
+    let by_number = group.pending_members.iter().any(|p| p.uuid == *who && p.service_id_type == presage::model::ServiceIdType::PhoneNumberIdentity);
+    if by_number {
+        presage::libsignal_service::protocol::Pni::from(*who).into()
+    } else {
+        Aci::from(*who).into()
+    }
+}
+
+/// The change that turns down the account's own invitation, sent to `who` (its ACI or its PNI).
+pub fn decline(operations: &GroupOperations, group: &Group, who: &Uuid) -> Result<Actions, String> {
+    let gone = operations.build_remove_pending_member_action(invited_as(group, who)).map_err(|e| format!("the change could not be made: {e:?}"))?;
+    Ok(Actions { delete_members_pending_profile_key: vec![gone], ..Default::default() })
 }
 
 /// The change's actions. `credentials` are the members' presentations for `Edit::Add` (made by `commands`).
@@ -167,7 +197,7 @@ pub fn actions(operations: &GroupOperations, group: &Group, own: &Aci, edit: &Ed
                 change.delete_members_pending_admin_approval.push(actions::DeleteMemberPendingAdminApprovalAction { deleted_user_id: operations.encrypt_aci(aci).map_err(fail)? });
             }
             if group.pending_members.iter().any(|p| p.uuid == *who) {
-                change.delete_members_pending_profile_key.push(operations.build_remove_pending_member_action(aci.into()).map_err(fail)?);
+                change.delete_members_pending_profile_key.push(operations.build_remove_pending_member_action(invited_as(group, who)).map_err(fail)?);
             }
             let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
             let banned = presage::libsignal_service::proto::MemberBanned { user_id: operations.encrypt_service_id(aci.into()).map_err(fail)?, timestamp: at };
@@ -180,7 +210,7 @@ pub fn actions(operations: &GroupOperations, group: &Group, own: &Aci, edit: &Ed
             change.delete_members_banned.push(actions::DeleteMemberBannedAction { deleted_user_id: operations.encrypt_service_id(id).map_err(fail)? });
         }
         Edit::Admin(who, admin) => change.modify_member_roles.push(actions::ModifyMemberRoleAction { user_id: operations.encrypt_aci(Aci::from(*who)).map_err(fail)?, role: wire_role(*admin) }),
-        Edit::Uninvite(who) => change.delete_members_pending_profile_key.push(operations.build_remove_pending_member_action(Aci::from(*who).into()).map_err(fail)?),
+        Edit::Uninvite(who) => change.delete_members_pending_profile_key.push(operations.build_remove_pending_member_action(invited_as(group, who)).map_err(fail)?),
         Edit::Approve(who, true) => change.promote_members_pending_admin_approval.push(actions::PromoteMemberPendingAdminApprovalAction { user_id: operations.encrypt_aci(Aci::from(*who)).map_err(fail)?, role: wire_role(false) }),
         Edit::Approve(who, false) => change.delete_members_pending_admin_approval.push(actions::DeleteMemberPendingAdminApprovalAction { deleted_user_id: operations.encrypt_aci(Aci::from(*who)).map_err(fail)? }),
         Edit::Link(link) => {
@@ -258,6 +288,9 @@ mod tests {
         assert!(allowed(&g, &aci(2), &Edit::Leave).is_ok());
         assert!(allowed(&group(vec![member(1, true)]), &aci(1), &Edit::Leave).is_ok(), "alone, the last admin may go");
         assert!(allowed(&g, &aci(1), &Edit::Rename("  ".into())).is_err());
+        let people = |n: usize| Edit::Add(vec![(Uuid::from(aci(9)), true); n]);
+        assert!(allowed(&g, &aci(1), &people(999)).is_ok());
+        assert!(allowed(&g, &aci(1), &people(1000)).unwrap_err().contains("1001"), "more than a group holds");
     }
 
     #[test]

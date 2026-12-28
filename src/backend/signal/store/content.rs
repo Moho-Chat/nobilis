@@ -9,7 +9,8 @@ use super::data::{
 use super::{Result, SignalStore, SignalStoreError};
 use presage::{
     libsignal_service::{
-        content::Metadata,
+        content::{ContentBody, Metadata},
+        groups_v2::Timer,
         prelude::{phonenumber, Content, ProfileKey, Uuid},
         protocol::ServiceId,
         zkgroup::GroupMasterKeyBytes,
@@ -30,6 +31,10 @@ type Limit = (Option<i64>, Option<i64>);
 
 /// How a stored conversation is keyed: its group's master key, or the other person's id - one of the two.
 type ThreadKey = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+fn timer_key(id: &ServiceId) -> String {
+    format!("timer:{}", id.service_id_string())
+}
 
 /// The id of the row that stands for a conversation, if it has one yet.
 fn thread_id(conn: &Connection, thread: &Thread) -> Result<Option<i64>> {
@@ -56,18 +61,36 @@ impl SignalStore {
             .unwrap_or(false)
     }
 
-    /// The people the account has a one-to-one conversation with that still holds a message (the account itself among
-    /// them, for Note to Self). Signal keeps no list of conversations on its server; this is what there is of one.
+    /// The people the account has a one-to-one conversation with that still holds something said (the account itself
+    /// among them, for Note to Self). Signal keeps no list of conversations on its server; this is what there is of one.
     pub fn people_with_messages(&self) -> Result<Vec<uuid::Uuid>> {
         self.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT t.recipient_id FROM threads t
-                 WHERE t.recipient_id IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM thread_messages m WHERE m.thread_id = t.id)",
-            )?;
-            let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
-            Ok(rows.filter_map(|r| r.ok()).filter_map(|bytes| uuid::Uuid::from_slice(&bytes).ok()).collect())
+            let mut people = conn.prepare("SELECT id, recipient_id FROM threads WHERE recipient_id IS NOT NULL")?;
+            let mut messages = conn.prepare(&format!("SELECT {MESSAGE_COLUMNS} FROM thread_messages WHERE thread_id = ?1 ORDER BY ts DESC"))?;
+            let threads = people.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut out = Vec::new();
+            for (id, who) in threads {
+                let Ok(who) = uuid::Uuid::from_slice(&who) else { continue };
+                let mut rows = messages.query([id])?;
+                while let Some(row) = rows.next()? {
+                    // One that cannot be read counts: it was something once.
+                    if message_from_row(row).map(|m| says_something(&m)).unwrap_or(true) {
+                        out.push(who);
+                        break;
+                    }
+                }
+            }
+            Ok(out)
         })
+    }
+}
+
+/// Whether a kept message is one of a conversation rather than news passed through it: a receipt, a profile key, a word of
+/// a group's change sent to somebody no longer in it.
+fn says_something(content: &Content) -> bool {
+    match &content.body {
+        ContentBody::ReceiptMessage(_) | ContentBody::NullMessage(_) => false,
+        _ => crate::backend::signal::media::data_message_of(content).is_none_or(|dm| dm.group_v2.is_none() && dm.flags.unwrap_or(0) & 4 == 0),
     }
 }
 
@@ -153,6 +176,11 @@ impl ContentsStore for SignalStore {
     }
 
     async fn save_message(&self, thread: &Thread, Content { metadata, body }: Content) -> Result<()> {
+        // The library hands receipts over to be kept like messages. Kept, everybody in a group who sent one had a
+        // conversation of their own opened for it at the next start.
+        if matches!(body, ContentBody::ReceiptMessage(_)) {
+            return Ok(());
+        }
         let Metadata {
             sender,
             destination,
@@ -256,6 +284,45 @@ impl ContentsStore for SignalStore {
             Some((Some(master_key), None)) => Ok(master_key.try_into().ok().map(Thread::Group)),
             Some((None, Some(recipient))) => Ok(Some(Thread::Contact(ServiceId::Aci(uuid_from_blob(&recipient)?.into())))),
             Some(_) => Err(SignalStoreError::InvalidFormat),
+        }
+    }
+
+    /// The library keeps a person's timer with their contact, and loses that of anybody who has none: Note to Self, and
+    /// whoever the phone's address book does not have. Theirs is kept beside it.
+    async fn expire_timer(&self, thread: &Thread) -> Result<Option<(u32, u32)>> {
+        match thread {
+            Thread::Contact(id) => {
+                let contact = self.contact_by_id(id).await?.map(|c| (c.expire_timer, c.expire_timer_version));
+                let beside = self.blob(&timer_key(id))?.and_then(|b| serde_json::from_slice::<(u32, u32)>(&b).ok());
+                Ok(contact.into_iter().chain(beside).max_by_key(|(_, version)| *version))
+            }
+            Thread::Group(key) => Ok(self.group(*key).await?.and_then(|g| g.disappearing_messages_timer).map(|t| (t.duration, 1))),
+        }
+    }
+
+    async fn update_expire_timer(&mut self, thread: &Thread, timer: u32, version: u32) -> Result<()> {
+        match thread {
+            Thread::Contact(id) => {
+                // An older version is news that was overtaken.
+                if self.expire_timer(thread).await?.is_some_and(|(_, known)| version <= known) {
+                    return Ok(());
+                }
+                match self.contact_by_id(id).await? {
+                    Some(mut contact) => {
+                        contact.expire_timer = timer;
+                        contact.expire_timer_version = version;
+                        self.save_contact(&contact).await
+                    }
+                    None => self.set_blob(&timer_key(id), &serde_json::to_vec(&(timer, version))?),
+                }
+            }
+            Thread::Group(key) => {
+                if let Some(mut group) = self.group(*key).await? {
+                    group.disappearing_messages_timer = (timer > 0).then_some(Timer { duration: timer });
+                    self.save_group(*key, group).await?;
+                }
+                Ok(())
+            }
         }
     }
 

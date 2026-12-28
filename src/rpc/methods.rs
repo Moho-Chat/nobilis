@@ -589,6 +589,8 @@ pub async fn dispatch(
                 // sound goes through (#251) - bundled in a release, the
                 // system's own where one was installed when this was built.
                 "opus": opus2::version(),
+                // Where its log is kept (see logfile.rs), if a frontend has named a file.
+                "logFile": crate::logfile::path().map(|p| p.display().to_string()),
             })),
             None,
         ),
@@ -1124,7 +1126,7 @@ pub async fn dispatch(
                         // A Google session is the browser's: nothing is ended at Google, the cookies are just forgotten.
                         state.runtime.clear_googlechat_handle(id);
                         if let Some(config) = signal_account {
-                            backend::signal::unlink::start(config.aci, config.use_tor || crate::net::route::router().tunnel_all());
+                            backend::signal::unlink::start(state, config.aci, config.use_tor || crate::net::route::router().tunnel_all());
                         }
                         backend::xmpp::transport::forget_refused(id);
                         if let Some(config) = telegram_account {
@@ -1522,7 +1524,7 @@ pub async fn dispatch(
             }
             match state.runtime.irc_sender(id) {
                 None => (None, Some("join failed (account not connected?)".to_string())),
-                Some(sender) => match sender.send_join(name) {
+                Some(sender) => match backend::irc::join::join(state, id, &sender, name) {
                     Ok(()) => (Some(ok_node()), None),
                     Err(e) => (None, Some(format!("{e:#}"))),
                 },
@@ -3632,6 +3634,14 @@ pub async fn dispatch(
             }
         }
 
+        // Whether a call may be made for an account, and why not: its media would go around Tor or a proxy. Without an
+        // account the question is whether everything is routed. For a call the daemon has no part in (a Google Meet
+        // link, which main holds in a hidden page), so that it is refused here as every other is.
+        "callsAllowed" => {
+            let why = crate::net::route::router().call_refusal(p_str_opt(params, "accountId").unwrap_or(""));
+            (Some(serde_json::json!({ "allowed": why.is_none(), "reason": why })), None)
+        }
+
         // What is ringing right now. The daemon outlives any one window, so a
         // client that opens mid-call has missed the event that announced it
         // and would otherwise show nothing while the phone is still going.
@@ -3652,6 +3662,8 @@ pub async fn dispatch(
                 .chain(state.runtime.all_mattermost_handles().into_iter().flat_map(|h| backend::mattermost::calls::ringing(state, &h)))
                 .chain(state.runtime.all_fluxer_handles().into_iter().flat_map(|h| backend::fluxer::voice::ringing(state, &h)))
                 .chain(state.runtime.all_slack_handles().into_iter().flat_map(|h| backend::slack::huddles::ringing(state, &h)))
+                .chain(state.runtime.all_rocketchat_handles().into_iter().flat_map(|h| backend::rocketchat::calls::ringing(state, &h)))
+                .chain(state.runtime.all_googlechat_handles().into_iter().flat_map(|h| backend::googlechat::calls::ringing(state, &h)))
                 .collect();
             (Some(Value::Array(calls)), None)
         }
@@ -5276,10 +5288,14 @@ pub async fn dispatch(
                         Err(e) => (None, Some(format!("{e:#}"))),
                     },
                 },
-                Some(buffer) if buffer.account_id.starts_with("signal:") => match backend::signal::send::delete(state, &buffer, msg_id).await {
-                    Ok(()) => (Some(ok_node()), None),
-                    Err(e) => (None, Some(e)),
-                },
+                Some(buffer) if buffer.account_id.starts_with("signal:") => {
+                    // For everyone unless the window says it is only to be removed from this computer.
+                    let everyone = params.get("forEveryone").and_then(|v| v.as_bool()).unwrap_or(true);
+                    match backend::signal::send::delete(state, &buffer, msg_id, everyone).await {
+                        Ok(()) => (Some(ok_node()), None),
+                        Err(e) => (None, Some(e)),
+                    }
+                }
                 Some(buffer) if buffer.account_id.starts_with("telegram:") => {
                     // For everyone unless the window says it is only to be removed from this account's view.
                     let everyone = params.get("forEveryone").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -5571,6 +5587,21 @@ pub async fn dispatch(
                 (Some(ok_node()), None)
             }
         }
+
+        // Where to keep the log as well as printing it - the frontend's cache
+        // directory, named on every connect, so a daemon some earlier window
+        // started (whose pipes went with it) still leaves its lines somewhere.
+        "setLogFile" => match params.get("path").and_then(|p| p.as_str()).filter(|p| !p.is_empty()) {
+            None => (None, Some("path must be a non-empty string".to_string())),
+            Some(path) if !std::path::Path::new(path).is_absolute() => (None, Some("path must be absolute".to_string())),
+            Some(path) => match crate::logfile::set(std::path::Path::new(path)) {
+                Ok(()) => {
+                    tracing::info!("logging to {path}");
+                    (Some(ok_node()), None)
+                }
+                Err(e) => (None, Some(format!("cannot write the log to {path}: {e}"))),
+            },
+        },
 
         // The daemon-wide network settings: what routed means (moho's own Tor
         // or a SOCKS5 proxy of one's own), and whether everything is routed.
@@ -6633,6 +6664,7 @@ pub async fn dispatch(
                     "manage" => manage::run(state, &handle, &need_buffer()?, p_str(params, "do", ""), params).await?,
                     "openTeams" => manage::open_teams(&handle).await?,
                     "browse" => manage::browse(&handle, &team, p_str(params, "term", "")).await?,
+                    "joinChannel" => serde_json::json!({ "bufferId": manage::join_listed(state, &handle, p_str(params, "channelId", "")).await? }),
                     "createChannel" => serde_json::json!({ "bufferId": manage::create_channel(state, &handle, &team, p_str(params, "name", ""), p_bool(params, "private", false), p_str(params, "purpose", "")).await? }),
                     "leaveTeam" => {
                         manage::leave_team(state, &handle, &team).await?;
@@ -7681,6 +7713,10 @@ pub async fn dispatch(
         }
         // What an edited message said before, oldest first, with when each was replaced. Any service.
         "signalStickerPackFromMessage" => match backend::signal::sticker_packs::install_from_message(state, p_str(params, "bufferId", ""), p_str(params, "messageId", "")).await {
+            Ok(()) => (Some(ok_node()), None),
+            Err(e) => (None, Some(e)),
+        },
+        "signalSendAgain" => match backend::signal::missed::send_again(state, p_str(params, "bufferId", ""), p_str(params, "messageId", "")).await {
             Ok(()) => (Some(ok_node()), None),
             Err(e) => (None, Some(e)),
         },
@@ -9341,8 +9377,45 @@ pub async fn dispatch(
             }
         }
 
+        // A call with one person on Telegram: placing it, picking up, hanging up, what the two apps say to connect the
+        // media, and a rating. What each `op` takes, and the event of the same name, are in
+        // backend/telegram/calls_flow.rs.
+        "telegramCall" => {
+            use backend::telegram::calls_flow as call;
+            let op = p_str(params, "op", "");
+            let done = if matches!(op, "info" | "start") {
+                let Some(buffer) = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)).filter(|b| b.account_id.starts_with("telegram:")) else {
+                    return (None, Some(format!("telegramCall \"{op}\" requires a Telegram \"bufferId\"")));
+                };
+                match op {
+                    "info" => call::info(state, &buffer).await,
+                    _ => call::start(state, &buffer, params.get("video").and_then(|v| v.as_bool()).unwrap_or(false)).await,
+                }
+            } else {
+                let account_id = p_str(params, "accountId", "");
+                if !account_id.starts_with("telegram:") {
+                    return (None, Some(format!("telegramCall \"{op}\" requires a Telegram \"accountId\"")));
+                }
+                let id = p_str(params, "callId", "");
+                match op {
+                    "current" => Ok(call::current(account_id).await),
+                    "answer" => call::answer(state, account_id, id).await,
+                    "hangup" => call::hang_up(state, account_id, id, p_str(params, "reason", "") == "disconnect").await.map(|()| ok_node()),
+                    "signal" => call::signal(account_id, id, params.get("message").unwrap_or(&Value::Null)).await.map(|()| ok_node()),
+                    "connected" => call::connected(state, account_id, id).await.map(|()| ok_node()),
+                    "rate" => call::rate(state, account_id, id, params.get("rating").and_then(|v| v.as_i64()).unwrap_or(0), p_str(params, "comment", "")).await.map(|()| ok_node()),
+                    other => Err(format!("telegramCall has no \"{other}\"")),
+                }
+            };
+            match done {
+                Ok(answer) => (Some(answer), None),
+                Err(e) => (None, Some(e)),
+            }
+        }
+
         // A group's or channel's voice chat: what it is like, starting it, joining with the window's offer, leaving,
-        // muting, ending, and who is in it. See backend/telegram/voicechat.rs.
+        // muting, ending, who is in it, saying whether the camera is on (`video`: "stopped", "paused",
+        // "screenPaused"), and sharing a screen (`present`, `stopPresenting`). See backend/telegram/voicechat.rs.
         "telegramVoice" => {
             let Some(buffer) = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)).filter(|b| b.account_id.starts_with("telegram:")) else {
                 return (None, Some("telegramVoice requires a Telegram \"bufferId\"".to_string()));
@@ -9358,6 +9431,12 @@ pub async fn dispatch(
                 "mute" => voice::mute(state, &buffer, call, flag("muted"), p_str_opt(params, "userId")).await.map(|()| ok_node()),
                 "end" => voice::end(state, &buffer, call).await.map(|()| ok_node()),
                 "participants" => voice::participants(state, &buffer, call).await,
+                "video" => {
+                    let said = |k: &str| params.get(k).and_then(|v| v.as_bool());
+                    voice::show(state, &buffer, call, said("stopped"), said("paused"), said("screenPaused")).await.map(|()| ok_node())
+                }
+                "present" => voice::present(state, &buffer, call, p_str(params, "params", "")).await,
+                "stopPresenting" => voice::stop_presenting(state, &buffer, call).await.map(|()| ok_node()),
                 other => Err(format!("telegramVoice has no \"{other}\"")),
             };
             match done {

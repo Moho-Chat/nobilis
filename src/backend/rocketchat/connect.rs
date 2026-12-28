@@ -9,7 +9,7 @@
 //!    (`rooms-changed`, `subscriptions-changed`, `notification`, `otr`, `webrtc`, `e2ekeyRequest`,
 //!    `message`, `video-conference`), `stream-notify-logged` (`user-status`, `Users:NameChanged`,
 //!    `updateEmojiCustom`, `roles-change`), and per-room `stream-notify-room` (`typing`, `deleteMessage`,
-//!    `deleteMessageBulk`).
+//!    `deleteMessageBulk`, `videoconf`).
 //! 6. Keepalive via DDP `ping`/`pong`, exponential backoff on transient disconnect, clean stop on 401/403.
 
 use super::api::{Api, ApiError};
@@ -63,7 +63,11 @@ async fn run_with_retry(state: &AppState, account_id: &str) {
             return;
         };
         let started = Instant::now();
-        let detail = match run_once(state, &config, account_id).await {
+        let outcome = run_once(state, &config, account_id).await;
+        if let Some(handle) = state.runtime.rocketchat_handle(account_id) {
+            super::calls::disconnected(state, &handle);
+        }
+        let detail = match outcome {
             Ok(Ending::AuthFailed(why)) => {
                 tracing::info!("rocketchat[{account_id}]: stopped: {why}");
                 state.runtime.clear_rocketchat_handle(account_id);
@@ -194,6 +198,7 @@ async fn run_once(
         world: world.clone(),
         ddp: ddp_tx.clone(),
         e2ee: e2ee.clone(),
+        calls: Default::default(),
     };
 
     // Start DDP handshake
@@ -261,6 +266,7 @@ async fn run_once(
                         let passphrase = config.e2ee_passphrase.clone();
                         let default_status = config.default_status.clone();
                         tokio::spawn(async move {
+                            super::calls::learn_provider(&bg_handle).await;
                             let _ = super::media::sync_custom_emoji(&bg_state, &bg_handle).await;
                             if bg_handle.server.e2ee_enabled {
                                 if let Some(pass) = passphrase.filter(|p| !p.is_empty()) {
@@ -329,7 +335,7 @@ pub fn subscribe_room(handle: &Handle, room_id: &str) {
             return;
         }
     }
-    for suffix in ["typing", "user-activity", "deleteMessage", "deleteMessageBulk"] {
+    for suffix in ["typing", "user-activity", "deleteMessage", "deleteMessageBulk", "videoconf"] {
         let id = ddp::next_id("rsub");
         let _ = handle.ddp.send(ddp::sub_frame(
             &id,

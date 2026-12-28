@@ -66,6 +66,16 @@ pub struct ServerInfo {
     pub otr_enabled: bool,
     pub katex_enabled: bool,
     pub webrtc_enabled: bool,
+    /// The server rings for direct calls itself and holds them in a window of its own (see `calls.rs`).
+    pub conference_window: bool,
+    /// Which rooms conference calls are turned on for. A server without these settings has them on.
+    pub calls_in_dms: bool,
+    pub calls_in_channels: bool,
+    pub calls_in_groups: bool,
+    pub calls_in_teams: bool,
+    pub calls_in_livechat: bool,
+    /// Matrix calls are on, without which a federated room has none.
+    pub federated_calls: bool,
     pub livechat_enabled: bool,
     pub message_allow_editing: bool,
     pub message_allow_deleting: bool,
@@ -93,6 +103,13 @@ impl Default for ServerInfo {
             otr_enabled: false,
             katex_enabled: false,
             webrtc_enabled: false,
+            conference_window: false,
+            calls_in_dms: true,
+            calls_in_channels: true,
+            calls_in_groups: true,
+            calls_in_teams: true,
+            calls_in_livechat: true,
+            federated_calls: false,
             livechat_enabled: false,
             message_allow_editing: true,
             message_allow_deleting: true,
@@ -153,6 +170,13 @@ pub fn parse_server_info(server_url: &str, info_json: &Value, settings_json: &Va
                         out.webrtc_enabled = true;
                     }
                 }
+                "VideoConf_Conference_Window_Enabled" => out.conference_window = val.as_bool().unwrap_or(false),
+                "VideoConf_Enable_DMs" => out.calls_in_dms = val.as_bool().unwrap_or(true),
+                "VideoConf_Enable_Channels" => out.calls_in_channels = val.as_bool().unwrap_or(true),
+                "VideoConf_Enable_Groups" => out.calls_in_groups = val.as_bool().unwrap_or(true),
+                "VideoConf_Enable_Teams" => out.calls_in_teams = val.as_bool().unwrap_or(true),
+                "Omnichannel_call_provider" => out.calls_in_livechat = val.as_str().is_none_or(|p| p == "default-provider"),
+                "Federation_Service_MatrixRTC_Enabled" => out.federated_calls = val.as_bool().unwrap_or(false),
                 "Livechat_enabled" => out.livechat_enabled = val.as_bool().unwrap_or(false),
                 "Message_AllowEditing" => out.message_allow_editing = val.as_bool().unwrap_or(true),
                 "Message_AllowDeleting" => out.message_allow_deleting = val.as_bool().unwrap_or(true),

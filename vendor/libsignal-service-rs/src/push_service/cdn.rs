@@ -228,7 +228,7 @@ impl PushService {
             .parse()?)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, resumable_url))]
     async fn get_attachment_resume_info_cdn2(
         &mut self,
         resumable_url: &Url,
@@ -291,7 +291,7 @@ impl PushService {
         }
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, resumable_url, headers))]
     async fn get_attachment_resume_info_cdn3(
         &mut self,
         resumable_url: &Url,
@@ -335,7 +335,7 @@ impl PushService {
     /// Upload attachment
     ///
     /// Returns attachment ID and the attachment digest
-    #[tracing::instrument(skip(self, headers, content))]
+    #[tracing::instrument(skip(self, resumable_url, headers, content))]
     pub(crate) async fn upload_attachment_v4(
         &mut self,
         cdn_id: u32,
@@ -405,7 +405,7 @@ impl PushService {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, content))]
+    #[tracing::instrument(skip(self, resumable_url, content))]
     async fn upload_to_cdn2(
         &mut self,
         resumable_url: &Url,
@@ -443,7 +443,7 @@ impl PushService {
         })
     }
 
-    #[tracing::instrument(skip(self, content))]
+    #[tracing::instrument(skip(self, resumable_url, headers, content))]
     async fn upload_to_cdn3(
         &mut self,
         resumable_url: &Url,

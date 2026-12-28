@@ -160,6 +160,13 @@ async fn flow(state: &AppState, login_id: &str, api_id: i32, api_hash: &str, met
         None => scanned(state, login_id, &mut link, api_id, api_hash, &mut rx).await,
     };
     let user = match outcome {
+        // The form was closed as Telegram said yes: the session nobody asked for any more is ended there too.
+        Ok(Some(_)) if rx.is_closed() => {
+            let _ = link.client.sign_out().await;
+            link.close().await;
+            session.delete();
+            return Ok(None);
+        }
         Ok(Some(user)) => user,
         other => {
             link.close().await;
@@ -179,6 +186,14 @@ async fn flow(state: &AppState, login_id: &str, api_id: i32, api_hash: &str, met
         ..Default::default()
     };
     // The session is this account's now: under its own name, and written before the connection that made it closes.
+    // An earlier connection of the same account is stopped first, or its next save would put the old session back; and
+    // its secret chats belong to the sign-in this one replaces.
+    let account_id = config.account_id();
+    if state.accounts.get_telegram(&account_id).is_some() {
+        state.runtime.reset_connection(&account_id);
+        state.runtime.clear_telegram_handle(&account_id);
+        super::secret_flow::forget(&account_id, config.user_id).await;
+    }
     session.move_to(session::path_for(config.user_id)).context("saving the session")?;
     link.close().await;
     let saved = state.accounts.add_telegram(config)?;

@@ -851,37 +851,56 @@ pub(super) struct FileTile {
     /// picture converted): its row carries a placeholder with no address, and
     /// is re-rendered when the file is ready.
     pub pending: bool,
+    /// The box the site reserves for a file it is still processing: the
+    /// `width` and `height` of the tile's placeholder `<svg>`, which is the
+    /// size the finished file takes in the site's own page.
+    pub size: Option<(u32, u32)>,
+}
+
+/// The size a pending tile's placeholder box declares, if it declares a sane one.
+fn pending_box(html: &str, after: usize) -> Option<(u32, u32)> {
+    // Only this tile's own box: stop where the tile closes.
+    let tile = &html[after..];
+    let tile = &tile[..tile.find("</span></span>").map(|e| e + 7).unwrap_or(tile.len())];
+    let at = tile.find("<svg")?;
+    let tag = &tile[at..at + tile[at..].find('>')?];
+    let dim = |name: &str| protocol::attr(tag, name)?.trim().parse::<u32>().ok().filter(|v| (1..=8192).contains(v));
+    Some((dim("width")?, dim("height")?))
 }
 
 /// Every hosted-file tile in a rendered row, in order - the finished ones
-/// (`<a class="bbcode-file" href=...>`) and the ones still processing
-/// (`<span class="bbcode-file bbcode-file-pending">`, which has no address).
+/// (an element with the `bbcode-file` class and an `href`) and the ones still
+/// processing (the same with `bbcode-file-pending`, which has no address).
+///
+/// A tile is found by its `data-attachment-uuid`, and read by its class list as
+/// a list: a finished row may carry more classes than the one it was first
+/// drawn with, and be any element, so neither is matched by the exact text of
+/// a tag.
 pub(super) fn file_tiles(html: &str) -> Vec<FileTile> {
-    const DONE: &str = "<a class=\"bbcode-file\"";
-    const PENDING: &str = "<span class=\"bbcode-file bbcode-file-pending\"";
+    const KEY: &str = "data-attachment-uuid=\"";
     let mut out = Vec::new();
     let mut from = 0;
-    loop {
-        let done = html[from..].find(DONE).map(|a| (from + a, false));
-        let pending = html[from..].find(PENDING).map(|a| (from + a, true));
-        let (start, is_pending) = match (done, pending) {
-            (Some(d), Some(p)) => if d.0 <= p.0 { d } else { p },
-            (Some(d), None) => d,
-            (None, Some(p)) => p,
-            (None, None) => break,
-        };
-        let Some(end) = html[start..].find('>') else { break };
-        let tag = &html[start..start + end];
-        from = start + end;
+    while let Some(at) = html[from..].find(KEY) {
+        let at = from + at;
+        from = at + KEY.len();
+        let Some(start) = html[..at].rfind('<') else { continue };
+        let Some(end) = html[at..].find('>').map(|e| at + e) else { break };
+        let tag = &html[start..end];
+        let classes = protocol::attr(tag, "class").unwrap_or_default();
+        if !classes.split_ascii_whitespace().any(|c| c == "bbcode-file") {
+            continue;
+        }
+        let pending = classes.split_ascii_whitespace().any(|c| c == "bbcode-file-pending");
         let Some(uuid) = protocol::attr(tag, "data-attachment-uuid") else { continue };
-        let href = if is_pending { Some(String::new()) } else { protocol::attr(tag, "href") };
+        let href = if pending { Some(String::new()) } else { protocol::attr(tag, "href") };
         let Some(href) = href else { continue };
         out.push(FileTile {
             uuid: uuid.to_ascii_lowercase(),
             label: protocol::attr(tag, "title").map(|t| protocol::unescape_html(&t)).unwrap_or_default(),
             kind: protocol::attr(tag, "data-file-kind").unwrap_or_else(|| "file".into()),
             href: protocol::unescape_html(&href),
-            pending: is_pending,
+            pending,
+            size: if pending { pending_box(html, end) } else { None },
         });
     }
     out
@@ -933,8 +952,10 @@ pub(super) fn file_tags_with_progress(body: &str, tiles: &[FileTile]) -> String 
 }
 
 /// What stands in a message for a file the chat is still processing: the box
-/// the finished one will fill, at the size the site gives it (a video is a
-/// 16:9 player, a picture its 160 px tile), saying so.
+/// the finished one will fill, saying so. The size is the one the site's own
+/// placeholder declares - what it reserves in its page, so the row does not
+/// move when the file arrives - and, where it declares none, the size it
+/// usually gives (a video is a 16:9 player, a picture its 160 px tile).
 pub(super) fn processing_placeholder(tile: &FileTile) -> crate::model::Attachment {
     let (kind, width, height) = match tile.kind.as_str() {
         "video" => ("video", 560, 315),
@@ -942,6 +963,7 @@ pub(super) fn processing_placeholder(tile: &FileTile) -> crate::model::Attachmen
         "image" => ("image", 160, 160),
         _ => ("file", 560, 52),
     };
+    let (width, height) = tile.size.unwrap_or((width, height));
     crate::model::Attachment {
         kind: kind.to_string(),
         filename: Some(tile.label.clone()),
@@ -950,6 +972,14 @@ pub(super) fn processing_placeholder(tile: &FileTile) -> crate::model::Attachmen
         processing: true,
         ..Default::default()
     }
+}
+
+/// The pixel size of a picture on disk, read from its header.
+async fn image_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    let size = imagesize::blob_size(&bytes).ok()?;
+    let (w, h) = (u32::try_from(size.width).ok()?, u32::try_from(size.height).ok()?);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// The file extension a label ends in, lower-cased, if it looks like one.
@@ -963,16 +993,52 @@ fn label_extension(label: &str) -> Option<String> {
 /// Like `spawn_attachment_resolve`, its own task: the message is shown at once
 /// with the files' names, and gets its attachments a moment later. A file that
 /// cannot be fetched stays as its name, which is the honest thing to show.
+/// How long one fetch of a hosted file may take: a video of tens of megabytes over Tor
+/// runs to minutes.
+const FILE_FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: &str, buffer_id: String, msg_id: String, body: String, tiles: Vec<FileTile>) {
     if tiles.is_empty() {
         return;
     }
     let host = host.to_string();
     tokio::spawn(async move {
+        for (attempt, pause) in std::iter::once(None).chain(FILE_ASK_AGAIN.iter().copied().map(Some)).enumerate() {
+            if let Some(pause) = pause {
+                tokio::time::sleep(pause).await;
+                // Gone, or given its files by something else in the meantime (a replay of it).
+                match state.store.get_message(&buffer_id, &msg_id) {
+                    Ok(Some(m)) if m.attachments.iter().filter(|a| !a.processing).count() < tiles.len() => {}
+                    _ => return,
+                }
+                tracing::info!("sneedchat: asking again for the files of {msg_id} (attempt {})", attempt + 1);
+            }
+            if !resolve_files(&state, &http, &host, &buffer_id, &msg_id, &body, &tiles).await {
+                return;
+            }
+        }
+    });
+}
+
+/// When a file that could not be fetched is asked for again: a file the site has just
+/// finished converting is not always on the uploads host yet, and a fetch can be dropped
+/// on its way.
+const FILE_ASK_AGAIN: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(5 * 60),
+    std::time::Duration::from_secs(15 * 60),
+];
+
+/// One go at a message's files (see `spawn_file_resolve`): whether some file that
+/// could be fetched later was not.
+async fn resolve_files(state: &AppState, http: &http::HttpClient, host: &str, buffer_id: &str, msg_id: &str, body: &str, tiles: &[FileTile]) -> bool {
+    {
         let dir = attachment_cache_dir();
         let mut attachments = Vec::new();
         let mut kept = std::collections::HashSet::new();
-        for tile in &tiles {
+        // Fetched, but not what it said it was: asking again would bring the same.
+        let mut refused = std::collections::HashSet::new();
+        for tile in tiles {
             // Not there yet: its place is held, and its row is re-rendered when
             // it is, which runs this again.
             if tile.pending || tile.href.is_empty() {
@@ -999,7 +1065,23 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
             }
             if local.is_none() {
                 let url = format!("https://{host}{}", tile.href);
-                match tokio::time::timeout(std::time::Duration::from_secs(90), http.get_bytes(&url)).await {
+                // The uploads host now and then drops a request (as it does an avatar's):
+                // a file is asked for again a couple of times before it is given up on.
+                let mut fetched = tokio::time::timeout(FILE_FETCH_LIMIT, http.get_file_bytes(&url)).await;
+                for pause in [3u64, 10] {
+                    let worth_asking_again = match &fetched {
+                        Ok(Ok((status, _))) => *status == 429 || (500..600).contains(status),
+                        // A dropped request, but not one that ran out of time.
+                        Ok(Err(e)) => !format!("{e:#}").contains("timed out"),
+                        Err(_) => false,
+                    };
+                    if !worth_asking_again {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+                    fetched = tokio::time::timeout(FILE_FETCH_LIMIT, http.get_file_bytes(&url)).await;
+                }
+                match fetched {
                     Ok(Ok((status, bytes))) if is_content(status) && !bytes.is_empty() => {
                         // What the bytes are, not what the label says: the chat's
                         // own file is checked the way any attachment is, for
@@ -1008,6 +1090,7 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
                         let ext = match kind {
                             "image" | "video" if !is_attachment_media(&bytes) => {
                                 tracing::info!("sneedchat: file {} was not the media it claimed", tile.uuid);
+                                refused.insert(tile.uuid.clone());
                                 continue;
                             }
                             "image" | "video" => sniff_image_ext(&bytes).map(str::to_string).or(ext).unwrap_or_else(|| "bin".into()),
@@ -1019,25 +1102,36 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
                         }
                     }
                     Ok(Ok((status, _))) => tracing::info!("sneedchat: file {} answered HTTP {status}", tile.uuid),
-                    Ok(Err(e)) => tracing::info!("sneedchat: fetching file {}: {e}", tile.uuid),
+                    Ok(Err(e)) => tracing::info!("sneedchat: fetching file {}: {e:#}", tile.uuid),
                     Err(_) => tracing::info!("sneedchat: file {} fetch timed out", tile.uuid),
                 }
             }
             let Some(path) = local else { continue };
             kept.insert(tile.uuid.clone());
+            // A picture's own size, so the row can hold its place before the
+            // picture is decoded, as it held the placeholder's.
+            let dims = if kind == "image" { image_size(&path).await } else { None };
             attachments.push(crate::model::Attachment {
                 kind: kind.to_string(),
                 filename: Some(tile.label.clone()),
                 path: Some(format!("file://{}", path.display())),
+                width: dims.map(|d| d.0),
+                height: dims.map(|d| d.1),
                 ..Default::default()
             });
         }
+        let missed = tiles.iter().any(|t| !t.pending && !t.href.is_empty() && !kept.contains(&t.uuid) && !refused.contains(&t.uuid));
         if attachments.is_empty() {
-            return;
+            // Nothing could be fetched. If the message still holds a placeholder for
+            // these files, it goes: it would say "Processing" for good.
+            let held = state.store.get_message(buffer_id, msg_id).ok().flatten().is_some_and(|m| m.attachments.iter().any(|a| a.processing));
+            if !held {
+                return missed;
+            }
         }
         // The names of what is now attached leave the text; any that could not
         // be fetched stay in it.
-        let text = replace_file_tags(&body, |id, label| {
+        let text = replace_file_tags(body, |id, label| {
             let id = id.to_ascii_lowercase();
             // Fetched, or still coming (its placeholder says so): no text.
             if kept.contains(&id) || tiles.iter().any(|t| t.pending && t.uuid == id) {
@@ -1047,13 +1141,14 @@ pub(super) fn spawn_file_resolve(state: AppState, http: http::HttpClient, host: 
             }
         });
         let text = text.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-        state.runtime.update_message_body_only(&state, &buffer_id, &msg_id, text.trim());
-        if let Err(e) = state.store.update_message_attachments(&buffer_id, &msg_id, &attachments) {
+        state.runtime.update_message_body_only(state, buffer_id, msg_id, text.trim());
+        if let Err(e) = state.store.update_message_attachments(buffer_id, msg_id, &attachments) {
             tracing::debug!("sneedchat: recording files for {msg_id}: {e}");
-            return;
+            return false;
         }
         state.events.emit("messageUpdated", serde_json::json!({ "bufferId": buffer_id, "id": msg_id, "edited": false, "attachments": attachments }));
-    });
+        missed
+    }
 }
 
 /// A link to a file the chat hosts, found in a message from somewhere else.
@@ -1159,7 +1254,7 @@ pub(crate) fn hosted_links_later(state: &AppState, account_id: &str, buffer_id: 
                 // A picture is at /view and a video at /video; whichever answers with media is what it is.
                 for view in ["view", "video"] {
                     let url = format!("https://{host}/chat/files/{}/{view}", link.token);
-                    let Ok(Ok((status, bytes))) = tokio::time::timeout(std::time::Duration::from_secs(90), http.get_bytes(&url)).await else {
+                    let Ok(Ok((status, bytes))) = tokio::time::timeout(FILE_FETCH_LIMIT, http.get_file_bytes(&url)).await else {
                         continue;
                     };
                     if !is_content(status) || !is_attachment_media(&bytes) {
@@ -1188,7 +1283,12 @@ pub(crate) fn hosted_links_later(state: &AppState, account_id: &str, buffer_id: 
             }
         }
         if attachments.is_empty() {
-            return;
+            // Nothing could be fetched. If the message still holds a placeholder for
+            // these files, it goes: it would say "Processing" for good.
+            let held = state.store.get_message(&buffer_id, &msg_id).ok().flatten().is_some_and(|m| m.attachments.iter().any(|a| a.processing));
+            if !held {
+                return;
+            }
         }
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         state.runtime.update_message_body_only(&state, &buffer_id, &msg_id, &text);
@@ -1659,6 +1759,22 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_tile_is_read_whatever_else_its_classes_and_element_say() {
+        let row = r#"<div class="chat-body"><div data-file-kind="video" class="bbcode-file bbcode-file-ready" data-attachment-uuid="01A286E3-525F-76C5-834B-C3E86CC41C9E" title="a &amp; b.mp4" href="/chat/files/x.sig/video"><img width="560" height="315" src="/chat/files/x/poster"></div> <span class="bbcode-file-name">not a tile</span></div>"#;
+        let tiles = file_tiles(row);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].uuid, "01a286e3-525f-76c5-834b-c3e86cc41c9e");
+        assert_eq!((tiles[0].kind.as_str(), tiles[0].label.as_str(), tiles[0].pending), ("video", "a & b.mp4", false));
+        assert_eq!(tiles[0].href, "/chat/files/x.sig/video");
+        // The same tile with extra classes while it is still processing.
+        let held = r#"<span class="bbcode-file bbcode-file-pending extra" data-attachment-uuid="01a286e3-525f-76c5-834b-c3e86cc41c9e" data-file-kind="video"><svg class="bbcode-file-box" width="560" height="315"></svg></span>"#;
+        let tiles = file_tiles(held);
+        assert_eq!(tiles.len(), 1);
+        assert!(tiles[0].pending);
+        assert_eq!(tiles[0].size, Some((560, 315)));
+    }
+
+    #[test]
     fn a_file_still_processing_is_a_tile_without_an_address() {
         let row = r#"<div class="chat-body"><span class="bbcode-file bbcode-file-pending" title="motihoppe.webm" data-attachment-uuid="01a1f9e0-9c3e-72c6-ac3c-ce844e50f937" data-file-kind="video"><svg class="bbcode-file-box" width="560" height="315" viewBox="0 0 560 315" aria-hidden="true"></svg><span class="bbcode-file-name">Processing: motihoppe.webm</span></span> <a class="bbcode-file" title="a.png" data-attachment-uuid="01a1f9da-f862-76ba-96aa-cd33035ff4b0" data-file-kind="image" href="/chat/files/x.sig/view"></a></div>"#;
         let tiles = file_tiles(row);
@@ -1671,6 +1787,20 @@ mod tests {
         let held = processing_placeholder(&tiles[0]);
         assert!(held.processing);
         assert_eq!((held.kind.as_str(), held.width, held.height), ("video", Some(560), Some(315)));
+    }
+
+    #[test]
+    fn a_processing_picture_holds_the_size_the_site_reserves_for_it() {
+        let row = r#"<div class="chat-body"><span class="bbcode-file bbcode-file-pending" title="big.png" data-attachment-uuid="01a1f9e0-9c3e-72c6-ac3c-ce844e50f937" data-file-kind="image"><svg class="bbcode-file-box" width="1280" height="720" viewBox="0 0 1280 720" aria-hidden="true"></svg><span class="bbcode-file-name">Processing: big.png</span></span> <span class="bbcode-file bbcode-file-pending" title="plain.png" data-attachment-uuid="01a1f9e0-9c3e-72c6-ac3c-ce844e50f938" data-file-kind="image"><span class="bbcode-file-name">Processing: plain.png</span></span></div>"#;
+        let tiles = file_tiles(row);
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles[0].size, Some((1280, 720)));
+        let held = processing_placeholder(&tiles[0]);
+        assert_eq!((held.width, held.height), (Some(1280), Some(720)));
+        // No box declared (or one belonging to the next tile): the usual size.
+        assert_eq!(tiles[1].size, None);
+        let held = processing_placeholder(&tiles[1]);
+        assert_eq!((held.width, held.height), (Some(160), Some(160)));
     }
 
     #[test]

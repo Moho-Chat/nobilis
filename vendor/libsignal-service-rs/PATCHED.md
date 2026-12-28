@@ -40,5 +40,9 @@ What is changed, and nothing else:
   the link's entropy and handle); the `usernames` crate is re-exported and `websocket::usernames` is public.
 - Call links (`websocket/call_links.rs`): `call_link_auth_credentials` (the `callLinkAuthCredentials` the group
   credential request also answers) and `create_call_link_credential` (`POST /v1/call-link/create-auth`).
+- `src/messagepipe.rs`: an envelope comes with an `Acknowledgement`, to be given once it has been dealt with. Upstream
+  acknowledges it as it is read off the socket, so one that was being handled when the program ended was lost.
+- Log lines name an envelope or an upload without its content, its address or its headers (`cipher.rs`, `cdn.rs`,
+  `sender.rs`; the same in presage's `registered.rs`): two warnings printed a whole envelope at the default level.
 
 Drop this copy when upstream takes a way to set the client's proxy and user agent.

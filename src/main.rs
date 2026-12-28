@@ -14,6 +14,7 @@ mod gifs;
 mod highlights;
 mod ignores;
 mod ipc;
+mod logfile;
 mod media_cache;
 mod model;
 mod notify;
@@ -47,6 +48,8 @@ use store::Store;
 struct Options {
     data_dir: PathBuf,
     socket_path: Option<PathBuf>,
+    /// Where to keep the log as well as printing it (see logfile.rs).
+    log_file: Option<PathBuf>,
 }
 
 /// Where this daemon keeps accounts, keys and its lock.
@@ -73,6 +76,7 @@ pub fn default_data_dir() -> PathBuf {
 fn parse_args() -> Options {
     let mut data_dir = default_data_dir();
     let mut socket_path = None;
+    let mut log_file = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -87,11 +91,16 @@ fn parse_args() -> Options {
                     socket_path = Some(PathBuf::from(v));
                 }
             }
+            "--log-file" => {
+                if let Some(v) = args.next() {
+                    log_file = Some(PathBuf::from(v));
+                }
+            }
             other => eprintln!("nobilis: ignoring unrecognized argument {other:?}"),
         }
     }
 
-    Options { data_dir, socket_path }
+    Options { data_dir, socket_path, log_file }
 }
 
 /// Cuts every buffer back to the cap, and gives the space back.
@@ -186,17 +195,31 @@ fn init_logging() {
     // pipe into moho.log - the file a bug report attaches - where the escape
     // codes are noise wrapped around every line.
     use std::io::IsTerminal;
-    tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_ansi(std::io::stdout().is_terminal())
-        // A line that cannot be written is dropped, and nothing else. The
-        // daemon outlives the window that started it, and takes that window's
-        // pipes with it as dead ends: tracing-subscriber's default reports
-        // the failed write with `eprintln!`, which panics when stderr is gone
-        // too, so every task died at its first log line - which for a
-        // connection is the moment it drops, before it can reconnect.
-        .log_internal_errors(false)
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::LevelFilter::from_level(level))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(std::io::stdout().is_terminal())
+                // A line that cannot be written is dropped, and nothing else. The
+                // daemon outlives the window that started it, and takes that window's
+                // pipes with it as dead ends: tracing-subscriber's default reports
+                // the failed write with `eprintln!`, which panics when stderr is gone
+                // too, so every task died at its first log line - which for a
+                // connection is the moment it drops, before it can reconnect.
+                .log_internal_errors(false),
+        )
+        // The same lines in the log file, once a frontend has named one.
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(logfile::make_writer).log_internal_errors(false))
         .init();
+
+    // A panic is the line most worth having, and stderr is the dead pipe above.
+    let printed = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture());
+        printed(info);
+    }));
 }
 
 
@@ -312,6 +335,12 @@ fn startup_banner() -> String {
 }
 
 async fn run() -> Result<()> {
+    let opts = parse_args();
+    if let Some(path) = &opts.log_file {
+        if let Err(e) = logfile::set(path) {
+            eprintln!("nobilis: cannot write the log to {}: {e}", path.display());
+        }
+    }
     init_logging();
     tracing::info!("{}", startup_banner());
     trim_the_heap_periodically();
@@ -323,7 +352,6 @@ async fn run() -> Result<()> {
     // the first TLS handshake of the process. Pin one explicitly, once.
     crate::tls::install_ring_default();
 
-    let opts = parse_args();
     // There is deliberately no migration from the directories this daemon used
     // when it was called `chatd` and lived in the moho repository. Both halves
     // of it named a path the *client* now owns - `~/.config/moho` is Electron's
@@ -453,6 +481,8 @@ async fn run() -> Result<()> {
         }
     }
     for cfg in state.accounts.all_signal() {
+        // An account that is not to connect still has messages due to disappear.
+        backend::signal::expiry::watch(&state);
         if !state.accounts.is_disconnected(&cfg.account_id()) {
             backend::signal::spawn(state.clone(), cfg);
         }

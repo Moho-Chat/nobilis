@@ -15,8 +15,15 @@ use presage::{
 
 type Library = Manager<SignalStore, Registered>;
 
+/// The time in milliseconds, never the same twice: a message is known by its author and its time, so two said in one
+/// millisecond would be one message.
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    static LAST: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // A clock set back is followed; only a tie is stepped over.
+    *last = if *last >= now && *last - now < 1000 { *last + 1 } else { now };
+    *last
 }
 
 /// What a failed send means, in words a person can use.
@@ -79,13 +86,7 @@ async fn deliver(state: &AppState, account_id: &str, manager: &mut Library, thre
             tracing::info!("signal[{account_id}]: a group message missed {} member(s)", failed.len());
             let own = uuid::Uuid::from(manager.registration_data().service_ids.aci());
             let ctx = super::people::Ctx::new(state, account_id, manager.store().clone(), own);
-            let buffer = super::people::buffer_for(&ctx, thread).await;
-            let mut missed = Vec::new();
-            for (who, error) in failed {
-                let name = super::people::person(&ctx, &ids::uuid_of(&who)).await;
-                missed.push(format!("{name} ({})", explain(&PresageError::MessageSenderError(Box::new(error))).to_lowercase()));
-            }
-            super::inbox::system(&ctx, &buffer, &format!("Not delivered to {}", missed.join(", ")), at + 1);
+            super::missed::say(&ctx, thread, at, &reasons(failed)).await;
             Ok(())
         }
         other => other.map_err(|e| {
@@ -95,8 +96,28 @@ async fn deliver(state: &AppState, account_id: &str, manager: &mut Library, thre
     }
 }
 
+/// Who a send did not reach, each with why in words.
+fn reasons(failed: Vec<(ServiceId, presage::libsignal_service::prelude::MessageSenderError)>) -> Vec<(uuid::Uuid, String)> {
+    failed.into_iter().map(|(who, error)| (ids::uuid_of(&who), explain(&PresageError::MessageSenderError(Box::new(error))))).collect()
+}
+
 fn finish(done: super::Done, result: Result<(), String>, at: u64) {
     let _ = done.send(result.map(|()| at));
+}
+
+/// As `finish`, for something that is to be drawn. The window waits so long and no longer: a message Signal took after
+/// that was told as failed, and is drawn here from the library's copy, since nobody is left to draw it.
+async fn finish_said(state: &AppState, account_id: &str, manager: &Library, thread: &Thread, done: super::Done, result: Result<(), String>, at: u64) {
+    if done.send(result.map(|()| at)) != Err(Ok(at)) {
+        return;
+    }
+    let own = uuid::Uuid::from(manager.registration_data().service_ids.aci());
+    let ctx = super::people::Ctx::new(state, account_id, manager.store().clone(), own);
+    if let Some(content) = super::media::stored_content(manager.store(), thread, at).await {
+        if let Some(dm) = super::media::data_message_of(&content) {
+            super::inbox::data_message(&ctx, thread, own, at, dm).await;
+        }
+    }
 }
 
 pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Command) {
@@ -104,13 +125,18 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
     let handle = handle.clone();
     let state = state.clone();
     let mut manager = manager.clone();
+    let turn = command.said_in().map(|(thread, _)| handle.memory.turn(&ids::remote_id(thread)));
     tokio::task::spawn_local(async move {
+        // What is said in one conversation goes out one at a time, in order.
+        let _turn = match turn {
+            Some(turn) => Some(turn.lock_owned().await),
+            None => None,
+        };
+        // Given up on while it waited: the person was told it did not go, so it does not.
+        if command.said_in().is_some_and(|(_, done)| done.is_closed()) {
+            return;
+        }
         match command {
-            Command::RefreshContacts => {
-                if let Err(e) = manager.request_contacts().await {
-                    tracing::warn!("signal[{account_id}]: asking the phone for its contacts: {e}");
-                }
-            }
             Command::Devices { done } => {
                 let this = manager.registration_data().device_id.unwrap_or(0);
                 let result = manager.devices().await.map_err(|e| explain(&e)).map(|list| {
@@ -170,8 +196,9 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
                     tracing::debug!("signal[{account_id}]: a receipt was not sent: {e}");
                 }
             }
-            Command::ReadSync { reads } => {
+            Command::ReadSync { conversation, reads } => {
                 let at = now_ms();
+                let named: Vec<String> = reads.iter().map(|(sender, ts)| ids::message_id(*ts, sender)).collect();
                 let read = reads
                     .into_iter()
                     .map(|(sender, timestamp)| sync_message::Read { sender_aci: Some(sender.to_string()), timestamp: Some(timestamp), sender_aci_binary: Some(sender.as_bytes().to_vec()) })
@@ -180,6 +207,7 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
                 let sync = SyncMessage { read, ..Default::default() };
                 if let Err(e) = manager.send_message(own, sync, at).await {
                     tracing::debug!("signal[{account_id}]: the read state was not shared with the other devices: {e}");
+                    super::memory::forget_read(manager.store(), &conversation, &named);
                 }
             }
             Command::Typing { thread, started } => {
@@ -236,7 +264,7 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
                 let is_view_once = view_once.then_some(true);
                 let dm = DataMessage { body: Some(body).filter(|b| !b.is_empty()), body_ranges: ranges, quote, attachments, is_view_once, timestamp: Some(at), ..Default::default() };
                 let result = deliver(&state, &account_id, &mut manager, &thread, dm, at).await;
-                finish(done, result, at);
+                finish_said(&state, &account_id, &manager, &thread, done, result, at).await;
             }
             Command::React { thread, target_ms, target_author, emoji, remove, done } => {
                 let at = now_ms();
@@ -287,7 +315,7 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
                     deliver(&state, &account_id, &mut manager, &thread, dm, at).await
                 }
                 .await;
-                finish(done, result.map_err(|e: String| e), at);
+                finish_said(&state, &account_id, &manager, &thread, done, result.map_err(|e: String| e), at).await;
             }
             Command::StoryAnswer { thread, context, body, emoji, done } => {
                 let at = now_ms();
@@ -300,7 +328,7 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
                 });
                 let dm = DataMessage { body, reaction, story_context: Some(context), timestamp: Some(at), ..Default::default() };
                 let result = deliver(&state, &account_id, &mut manager, &thread, dm, at).await;
-                finish(done, result, at);
+                finish_said(&state, &account_id, &manager, &thread, done, result, at).await;
             }
             Command::Vote { thread, vote, done } => {
                 let at = now_ms();
@@ -319,7 +347,7 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
                 let at = now_ms();
                 let dm = DataMessage { poll_create: Some(create), timestamp: Some(at), ..Default::default() };
                 let result = deliver(&state, &account_id, &mut manager, &thread, dm, at).await;
-                finish(done, result, at);
+                finish_said(&state, &account_id, &manager, &thread, done, result, at).await;
             }
             Command::SetProfile { given, family, about, emoji, picture, done } => {
                 use presage::libsignal_service::profile_name::ProfileName;
@@ -511,20 +539,33 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
                     }
                     Thread::Group(key) => sync_message::MessageRequestResponse { thread_aci: None, thread_aci_binary: None, group_id: Some(group_identifier(key)), r#type: Some(answer.response_type() as i32) },
                 };
+                // A group asks for more than a word to the other devices: its server is told the account joins, or does not.
+                if let Thread::Group(key) = &thread {
+                    if let Err(e) = answer_group(&state, &account_id, &mut manager, *key, answer).await {
+                        let _ = done.send(Err(e));
+                        return;
+                    }
+                }
                 let sync = SyncMessage { content: Some(sync_message::Content::MessageRequestResponse(response)), ..Default::default() };
                 let mut result = manager.send_message(own, sync, at).await.map_err(|e| explain(&e));
                 // Accepting a person shares the account's profile with them, as Signal's clients do: the library puts the
                 // profile key on the message.
                 if result.is_ok() && answer == super::requests::Answer::Accept {
                     if let Thread::Contact(id) = &thread {
-                        let dm = DataMessage { flags: Some(4), timestamp: Some(at + 1), ..Default::default() };
-                        result = manager.send_message(*id, dm, at + 1).await.map_err(|e| explain(&e));
+                        let at = now_ms();
+                        let dm = DataMessage { flags: Some(4), timestamp: Some(at), ..Default::default() };
+                        result = manager.send_message(*id, dm, at).await.map_err(|e| explain(&e));
                     }
                 }
                 if result.is_ok() {
                     let own_aci = uuid::Uuid::from(manager.registration_data().service_ids.aci());
                     let ctx = super::people::Ctx::new(&state, &account_id, manager.store().clone(), own_aci);
                     super::requests::apply(&ctx, &thread, answer).await;
+                    if let (Thread::Group(key), super::requests::Answer::Accept) = (&thread, answer) {
+                        super::people::buffer_for(&ctx, &thread).await;
+                        super::groups::publish_members(&ctx, key).await;
+                        super::groups::show_avatar(&ctx, &manager, key).await;
+                    }
                 }
                 let _ = done.send(result);
             }
@@ -560,6 +601,8 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
                 let viewed = views.iter().map(|(sender, ts)| sync_message::Viewed { sender_aci: Some(sender.to_string()), timestamp: Some(*ts), sender_aci_binary: Some(sender.as_bytes().to_vec()) }).collect();
                 if let Err(e) = manager.send_message(own, SyncMessage { viewed, ..Default::default() }, now_ms()).await {
                     tracing::debug!("signal[{account_id}]: the other devices were not told stories were viewed: {e}");
+                    let named: Vec<String> = views.iter().map(|(sender, ts)| ids::message_id(*ts, sender)).collect();
+                    super::memory::forget_read(manager.store(), super::stories::REMOTE, &named);
                 }
                 if receipt {
                     let mut by_author: std::collections::HashMap<uuid::Uuid, Vec<u64>> = std::collections::HashMap::new();
@@ -699,7 +742,7 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
                 let at = now_ms();
                 let dm = DataMessage { contact: vec![*card], timestamp: Some(at), ..Default::default() };
                 let result = deliver(&state, &account_id, &mut manager, &thread, dm, at).await;
-                finish(done, result, at);
+                finish_said(&state, &account_id, &manager, &thread, done, result, at).await;
             }
             Command::CallEventSync { remote, call_id, at_ms, video, incoming, accepted } => {
                 use presage::proto::sync_message::call_event::{Direction, Event, Type};
@@ -803,10 +846,13 @@ pub fn run(state: &AppState, handle: &Handle, manager: &Library, command: Comman
                     }
                 }
             }
-            Command::Edit { thread, target_ms, body, ranges, done } => {
+            Command::SendAgain { line, done } => {
+                let _ = done.send(send_again(&state, &account_id, &mut manager, &line).await);
+            }
+            Command::Edit { thread, target_ms, mut message, done } => {
                 let at = now_ms();
-                let dm = DataMessage { body: Some(body), body_ranges: ranges, timestamp: Some(at), ..Default::default() };
-                let edit = EditMessage { target_sent_timestamp: Some(target_ms), data_message: Some(dm) };
+                message.timestamp = Some(at);
+                let edit = EditMessage { target_sent_timestamp: Some(target_ms), data_message: Some(*message) };
                 let result = deliver(&state, &account_id, &mut manager, &thread, edit, at).await;
                 finish(done, result, at);
             }
@@ -827,6 +873,59 @@ fn number_found(found: Vec<Option<ServiceId>>) -> Result<Option<uuid::Uuid>, Str
         return Err("That number is on Signal, but its owner chose not to be found by it: ask them for their username".to_string());
     }
     Ok(None)
+}
+
+/// What answering a group's request does at the group server: an invitation is accepted (the account becomes a member) or
+/// turned down; a group the account was put straight into is left when it is not wanted. Without this the phone and moho
+/// said "accepted" while the group still had the account down as invited, and everything sent to it was refused.
+async fn answer_group(state: &AppState, account_id: &str, manager: &mut Library, key: [u8; 32], answer: super::requests::Answer) -> Result<(), String> {
+    use super::requests::Answer;
+    use presage::store::ContentsStore;
+    let own = uuid::Uuid::from(manager.registration_data().service_ids.aci());
+    let ctx = super::people::Ctx::new(state, account_id, manager.store().clone(), own);
+    let invitation = super::requests::invitation(&ctx, &key).await;
+    match (answer, invitation) {
+        (Answer::Accept, Some(invitation)) => manager.accept_group_invitation(key, invitation.by_number, now_ms()).await.map(|_| ()).map_err(|e| explain(&e)),
+        (Answer::Delete | Answer::Block, Some(invitation)) => {
+            manager.change_group(key, |operations, group| super::manage::decline(operations, group, &invitation.invited), now_ms()).await.map(|_| ()).map_err(|e| explain(&e))
+        }
+        (Answer::Accept, None) => Ok(()),
+        (Answer::Delete | Answer::Block, None) => {
+            let member = manager.store().group(key).await.ok().flatten().is_some_and(|g| g.is_member(&own.into())) && !manager.store().has_left(&key);
+            if member {
+                edit_group(manager, key, super::manage::Edit::Leave).await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Sends a group message once more to those it missed who are still in the group.
+async fn send_again(state: &AppState, account_id: &str, manager: &mut Library, line: &str) -> Result<(), String> {
+    use presage::store::ContentsStore;
+    let store = manager.store().clone();
+    let missed = super::missed::load(&store, line).ok_or("Everybody has that message already")?;
+    let Some(thread @ Thread::Group(key)) = ids::parse_remote_id(&missed.conversation) else { return Err("that is not a group".to_string()) };
+    if store.has_left(&key) {
+        return Err("You are no longer in this group".to_string());
+    }
+    let content = super::media::stored_content(&store, &thread, missed.sent_ms).await.ok_or("That message is no longer kept here, so it cannot be sent again")?;
+    let body = super::missed::body_of(content)?;
+    let group = store.group(key).await.ok().flatten().ok_or("That group is not known to this account")?;
+    let people: Vec<presage::libsignal_service::protocol::Aci> = missed.people.iter().map(|who| (*who).into()).filter(|aci| group.is_member(aci)).collect();
+    let own = uuid::Uuid::from(manager.registration_data().service_ids.aci());
+    let ctx = super::people::Ctx::new(state, account_id, store, own);
+    if people.is_empty() {
+        super::missed::settle(&ctx, line, &missed, &[]).await;
+        return Ok(());
+    }
+    // Under the time it was first sent at: it is that message, not another.
+    match manager.send_to_people(&people, body, missed.sent_ms, &[]).await {
+        Ok(()) => super::missed::settle(&ctx, line, &missed, &[]).await,
+        Err(PresageError::PartialGroupSend(failed)) => super::missed::settle(&ctx, line, &missed, &reasons(failed)).await,
+        Err(e) => return Err(explain(&e)),
+    }
+    Ok(())
 }
 
 /// Makes one change to a group, after checking it is one the account may make.
@@ -877,31 +976,51 @@ pub fn group_identifier(master_key: &[u8; 32]) -> Vec<u8> {
     GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key)).get_group_identifier().to_vec()
 }
 
-/// The service id of a person's thread, for the places that want one.
-pub fn recipient(thread: &Thread) -> Option<ServiceId> {
-    match thread {
-        Thread::Contact(id) => Some(*id),
-        Thread::Group(_) => None,
-    }
-}
-
-/// The quote a reply to message `id` carries: who said it and what, as the daemon holds it.
-pub fn quote_of(state: &AppState, signal: &super::store::SignalStore, buffer_id: &str, id: &str) -> Option<data_message::Quote> {
+/// The quote a reply to message `id` carries: who said it and what, as the daemon holds it, and what kind of file it had,
+/// so a reply to a picture without words does not quote nothing.
+pub async fn quote_of(state: &AppState, signal: &super::store::SignalStore, thread: &Thread, buffer_id: &str, id: &str) -> Option<data_message::Quote> {
     let (ts, author) = ids::parse_message_id(id)?;
     let held = state.store.get_message(buffer_id, id).ok().flatten();
+    let kept = super::media::stored_content(signal, thread, ts).await.filter(|c| ids::uuid_of(&c.metadata.sender) == author);
+    let attachments = kept.as_ref().and_then(super::media::data_message_of).filter(|dm| !dm.is_view_once.unwrap_or(false)).map(|dm| quoted_files(&dm.attachments)).unwrap_or_default();
     Some(data_message::Quote {
         // An edited message is quoted by its newest revision, as Signal's clients name it.
         id: Some(super::revisions::latest_ms(signal, id, ts)),
         author_aci: Some(author.to_string()),
         author_aci_binary: Some(author.as_bytes().to_vec()),
         text: held.map(|m| m.body),
+        attachments,
         ..Default::default()
     })
+}
+
+/// The files of a quoted message, by name and kind only (a small picture of each is what Signal's clients may add).
+fn quoted_files(files: &[presage::proto::AttachmentPointer]) -> Vec<data_message::quote::QuotedAttachment> {
+    files
+        .iter()
+        .filter(|p| p.content_type.as_deref() != Some(super::media::LONG_TEXT))
+        .map(|p| data_message::quote::QuotedAttachment { content_type: p.content_type.clone(), file_name: p.file_name.clone(), thumbnail: None })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_two_messages_are_said_at_the_same_time() {
+        let mut said: Vec<u64> = (0..200).map(|_| now_ms()).collect();
+        assert!(said.windows(2).all(|w| w[0] < w[1]), "{said:?}");
+        said.dedup();
+        assert_eq!(said.len(), 200);
+    }
+
+    #[test]
+    fn a_quote_names_the_files_it_answers_and_not_the_long_text() {
+        let file = |kind: &str| presage::proto::AttachmentPointer { content_type: Some(kind.into()), ..Default::default() };
+        let quoted = quoted_files(&[file("image/png"), file(super::super::media::LONG_TEXT)]);
+        assert_eq!(quoted.iter().map(|q| q.content_type.as_deref().unwrap()).collect::<Vec<_>>(), ["image/png"]);
+    }
 
     #[test]
     fn a_number_lookup_tells_somebody_from_somebody_hidden_from_nobody() {

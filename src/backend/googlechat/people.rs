@@ -95,7 +95,7 @@ pub async fn refresh_members(state: &AppState, handle: &Handle, buffer: &Buffer)
         if !member_ids.contains(&id) {
             member_ids.push(id.clone());
         }
-        if m.membership_role() == pb::MembershipRole::RoleOwner {
+        if world::manages(m.membership_role()) {
             owners.push(id);
         }
     }
@@ -113,6 +113,9 @@ pub async fn refresh_members(state: &AppState, handle: &Handle, buffer: &Buffer)
     if let Some(desc) = &description {
         state.runtime.set_buffer_topic(state, &buffer.id, desc);
     }
+
+    let own_id = handle.world().own_id.clone();
+    super::space_settings::apply_posting(state, buffer, resp.group.as_ref(), owners.contains(&own_id));
 
     let mut renamed = false;
     let unknown: Vec<String> = {
@@ -435,6 +438,27 @@ pub async fn apply_status(handle: &Handle, status: &str, text: Option<&str>) -> 
         handle.api.set_custom_status(t, None, None).await.map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// A status's own words and its emoji. Google sends the emoji in either of two fields.
+pub fn custom_status_parts(status: &pb::CustomStatus) -> (String, String) {
+    let emoji = match status.emoji.as_ref().and_then(|e| e.content.as_ref()) {
+        Some(pb::emoji::Content::Unicode(u)) if !u.is_empty() => u.as_str(),
+        _ => status.status_emoji(),
+    };
+    (status.status_text().trim().to_string(), emoji.trim().to_string())
+}
+
+/// This account's status as Google has it now, for the settings page: what was set there or on another device.
+pub async fn own_status(handle: &Handle) -> Result<Value, String> {
+    let response = handle.api.self_user_status().await.map_err(|e| e.to_string())?;
+    Ok(own_status_json(&response.user_status.unwrap_or_default()))
+}
+
+fn own_status_json(status: &pb::UserStatus) -> Value {
+    let (text, emoji) = status.custom_status.as_ref().map(custom_status_parts).unwrap_or_default();
+    let dnd = status.dnd_settings.as_ref().is_some_and(|d| d.dnd_state() == pb::dnd_settings::DndStateState::Dnd);
+    json!({ "text": text, "emoji": emoji, "dnd": dnd })
 }
 
 /// Sets custom status text + optional emoji + optional duration in seconds (empty clears it).
@@ -972,80 +996,18 @@ pub async fn search_messages(handle: &Handle, raw_query: &str, scope_buffer: Opt
     Ok(out)
 }
 
-/// Lists all active Huddles / Meet calls detected on this Google Chat account.
-pub fn list_huddles(handle: &Handle) -> Vec<world::ActiveHuddle> {
-    handle.world().huddles.values().filter(|h| h.active).cloned().collect()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Starts a Huddle / Meet call in a DM or Space, posts the call annotation, marks it active, and returns it.
-pub async fn start_huddle(state: &AppState, handle: &Handle, buffer: &Buffer) -> Result<world::ActiveHuddle, String> {
-    let group = buffer.remote_id.as_deref().and_then(Group::from_remote_id).ok_or("not a Google Chat conversation")?;
-    let url = create_meet_link(state, handle, buffer).await?;
-    if let Some(huddle) = handle.world().huddles.get(&group).cloned() {
-        return Ok(huddle);
-    }
-    let meeting_url = url.ok_or_else(|| "Google Chat did not return a Meet/Huddle URL".to_string())?;
-    let meeting_code = meeting_url
-        .split('/')
-        .next_back()
-        .unwrap_or("")
-        .split('?')
-        .next()
-        .unwrap_or("")
-        .to_string();
-    let huddle = {
-        let mut world = handle.world();
-        let own_id = world.own_id.clone();
-        let own_name = if !world.own_name.is_empty() { world.own_name.clone() } else { world.name_of(&own_id) };
-        let own_avatar = world.people.get(&own_id).and_then(|p| p.avatar.clone());
-        let h = world::ActiveHuddle {
-            buffer_id: buffer.id.clone(),
-            message_id: String::new(),
-            meeting_url,
-            meeting_code,
-            starter_id: own_id.clone(),
-            starter_name: own_name.clone(),
-            participants: vec![world::HuddleParticipant {
-                user_id: own_id,
-                name: own_name,
-                avatar_url: own_avatar,
-            }],
-            started_at: chrono::Utc::now().timestamp(),
-            active: true,
+    #[test]
+    fn the_settings_page_is_told_the_status_google_holds() {
+        let status = pb::UserStatus {
+            dnd_settings: Some(pb::DndSettings { dnd_state: Some(pb::dnd_settings::DndStateState::Dnd as i32), ..Default::default() }),
+            custom_status: Some(pb::CustomStatus { status_text: Some("At lunch".into()), emoji: Some(pb::Emoji { content: Some(pb::emoji::Content::Unicode("🥪".into())) }), ..Default::default() }),
+            ..Default::default()
         };
-        world.huddles.insert(group, h.clone());
-        h
-    };
-    state.events.emit("googlechatHuddle", json!({ "bufferId": buffer.id, "huddle": huddle }));
-    Ok(huddle)
-}
-
-/// Records the signed-in user as joined in the conversation's active Huddle and returns it.
-pub fn join_huddle(state: &AppState, handle: &Handle, buffer: &Buffer) -> Result<world::ActiveHuddle, String> {
-    let group = buffer.remote_id.as_deref().and_then(Group::from_remote_id).ok_or("not a Google Chat conversation")?;
-    let huddle = {
-        let mut world = handle.world();
-        let own_id = world.own_id.clone();
-        let own_name = if !world.own_name.is_empty() { world.own_name.clone() } else { world.name_of(&own_id) };
-        let own_avatar = world.people.get(&own_id).and_then(|p| p.avatar.clone());
-        let h = world.huddles.get_mut(&group).ok_or("no active Huddle in this conversation")?;
-        if !own_id.is_empty() && !h.participants.iter().any(|p| p.user_id == own_id) {
-            h.participants.push(world::HuddleParticipant {
-                user_id: own_id,
-                name: own_name,
-                avatar_url: own_avatar,
-            });
-        }
-        h.clone()
-    };
-    state.events.emit("googlechatHuddle", json!({ "bufferId": buffer.id, "huddle": huddle }));
-    Ok(huddle)
-}
-
-/// Dismisses / clears an active Huddle banner for a conversation.
-pub fn dismiss_huddle(state: &AppState, handle: &Handle, buffer: &Buffer) -> Result<(), String> {
-    let group = buffer.remote_id.as_deref().and_then(Group::from_remote_id).ok_or("not a Google Chat conversation")?;
-    handle.world().huddles.remove(&group);
-    state.events.emit("googlechatHuddle", json!({ "bufferId": buffer.id, "huddle": Value::Null }));
-    Ok(())
+        assert_eq!(own_status_json(&status), json!({ "text": "At lunch", "emoji": "🥪", "dnd": true }));
+        assert_eq!(own_status_json(&pb::UserStatus::default()), json!({ "text": "", "emoji": "", "dnd": false }));
+    }
 }

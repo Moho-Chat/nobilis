@@ -774,15 +774,16 @@ pub struct Runtime {
     /// which message to delete, if the redacted id isn't in this map at
     /// all - see handle_timeline_event's redaction branch).
     matrix_reaction_targets: Mutex<HashMap<String, ReactionEvent>>,
-    /// Matrix-specific: verification id (generated - see backend/matrix/
-    /// verification.rs's start_verification) -> in-progress SAS
-    /// verification state. One at a time per account for v1 - a second
-    /// start_verification replaces/cancels any existing entry for that
-    /// account (see start_verification's own doc comment). Keyed by a
-    /// generated id rather than matrix-sdk-crypto's own flow_id so the
-    /// frontend never needs to know that shape, same reasoning as
-    /// matrixLoginStatus's loginId.
-    matrix_verifications: Mutex<HashMap<String, crate::backend::matrix::verification::ActiveVerification>>,
+    /// Matrix-specific: (account id, flow id) -> in-progress verification.
+    /// One at a time per account - a second start_verification cancels any
+    /// existing entry for that account (see start_verification's own doc
+    /// comment).
+    ///
+    /// The account is part of the key because the flow id is chosen by the
+    /// other end: two accounts here can hold the same one (each other's
+    /// verification, in a room they share), and keyed by the id alone the
+    /// second replaced the first.
+    matrix_verifications: Mutex<HashMap<(String, String), crate::backend::matrix::verification::ActiveVerification>>,
     /// Matrix-specific: account ids that currently have server-side key
     /// backup enabled - a synchronous cache of what's really tracked
     /// inside each account's `BackupMachine` (async-only to query), same
@@ -946,6 +947,8 @@ pub struct Runtime {
     irc_isupport: Mutex<HashMap<String, HashMap<String, String>>>,
     /// Channel buffers whose roster has been asked for on this connection.
     irc_rostered: Mutex<std::collections::HashSet<String>>,
+    /// The keys of channels gone into this run, by account and channel: the server asks for them again after a reconnect.
+    irc_keys: Mutex<HashMap<(String, String), String>>,
     /// account -> the room catalogue last read off the site.
     ///
     /// Cached because reading it costs a Tor round trip and a proof-of-work
@@ -1254,6 +1257,7 @@ impl Runtime {
             matrix_server_facts: Mutex::new(HashMap::new()),
             irc_isupport: Mutex::new(HashMap::new()),
             irc_rostered: Mutex::new(std::collections::HashSet::new()),
+            irc_keys: Mutex::new(HashMap::new()),
             discord_mutes: Mutex::new(HashMap::new()),
             irc_splits: Mutex::new(HashMap::new()),
             irc_whois: Mutex::new(HashMap::new()),
@@ -3068,48 +3072,35 @@ impl Runtime {
             .filter(|n| !n.is_empty())
     }
 
-    pub fn insert_matrix_verification(&self, id: &str, v: crate::backend::matrix::verification::ActiveVerification) {
-        self.matrix_verifications.lock().unwrap().insert(id.to_string(), v);
+    pub fn insert_matrix_verification(&self, account_id: &str, id: &str, v: crate::backend::matrix::verification::ActiveVerification) {
+        self.matrix_verifications.lock().unwrap().insert((account_id.to_string(), id.to_string()), v);
     }
 
-    pub fn get_matrix_verification(&self, id: &str) -> Option<crate::backend::matrix::verification::ActiveVerification> {
-        self.matrix_verifications.lock().unwrap().get(id).cloned()
+    pub fn get_matrix_verification(&self, account_id: &str, id: &str) -> Option<crate::backend::matrix::verification::ActiveVerification> {
+        self.matrix_verifications.lock().unwrap().get(&(account_id.to_string(), id.to_string())).cloned()
     }
 
-    pub fn update_matrix_verification(&self, id: &str, v: crate::backend::matrix::verification::ActiveVerification) {
-        self.matrix_verifications.lock().unwrap().insert(id.to_string(), v);
+    /// Changes one that is still there, in place.
+    ///
+    /// Not "write this copy back": the sync loop and the window's calls both work on a verification with awaits in the
+    /// middle, and writing a whole copy back undid what the other had stored meanwhile - or brought back one that had
+    /// just been cancelled.
+    pub fn modify_matrix_verification(&self, account_id: &str, id: &str, change: impl FnOnce(&mut crate::backend::matrix::verification::ActiveVerification)) {
+        if let Some(v) = self.matrix_verifications.lock().unwrap().get_mut(&(account_id.to_string(), id.to_string())) {
+            change(v);
+        }
     }
 
-    pub fn remove_matrix_verification(&self, id: &str) {
-        self.matrix_verifications.lock().unwrap().remove(id);
+    pub fn remove_matrix_verification(&self, account_id: &str, id: &str) {
+        self.matrix_verifications.lock().unwrap().remove(&(account_id.to_string(), id.to_string()));
     }
 
-    /// Every verification id currently tracked for one account - used both
-    /// to enforce "one at a time per account" (start_verification cancels
-    /// these first) and by the sync loop's per-account tick to know which
-    /// entries to poll.
+    /// Every verification tracked for one account - used both to enforce
+    /// "one at a time per account" (start_verification cancels these first)
+    /// and by the sync loop's per-account tick to know which entries to poll,
+    /// and which incoming requests it has already surfaced.
     pub fn matrix_verification_ids_for_account(&self, account_id: &str) -> Vec<String> {
-        self.matrix_verifications
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, v)| v.account_id == account_id)
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    /// Every flow_id already known/tracked for this account - lets the
-    /// sync loop's incoming-request scan (get_verification_requests) tell
-    /// "an incoming request we don't know about yet" apart from ones
-    /// already surfaced, without a separate reverse index.
-    pub fn matrix_known_flow_ids(&self, account_id: &str) -> std::collections::HashSet<String> {
-        self.matrix_verifications
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|v| v.account_id == account_id)
-            .map(|v| v.flow_id.clone())
-            .collect()
+        self.matrix_verifications.lock().unwrap().keys().filter(|(account, _)| account == account_id).map(|(_, id)| id.clone()).collect()
     }
 
     pub fn mark_matrix_backup_enabled(&self, account_id: &str) {
@@ -4418,6 +4409,40 @@ impl Runtime {
         self.irc_rostered.lock().unwrap().insert(buffer_id.to_string())
     }
 
+    /// The channels this account was in when its connection ended. Leaving one, or being kicked, takes its conversation
+    /// away, so what is still open was not left. Not those only put back from the last run: nobody has been in them yet.
+    pub fn irc_open_channels(&self, account_id: &str) -> Vec<(String, Option<String>)> {
+        // One table after the other: restore_layout holds the first two at once.
+        let mut open: Vec<(String, String)> = self
+            .buffers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|b| b.account_id == account_id && b.kind == "channel")
+            .map(|b| (b.id.clone(), b.name.clone()))
+            .collect();
+        {
+            let restored = self.restored_buffers.lock().unwrap();
+            open.retain(|(id, _)| !restored.contains_key(id));
+        }
+        open.sort();
+        let keys = self.irc_keys.lock().unwrap();
+        open.into_iter()
+            .map(|(_, name)| {
+                let key = keys.get(&(account_id.to_string(), name.to_lowercase())).cloned();
+                (name, key)
+            })
+            .collect()
+    }
+
+    /// Keeps the keys a JOIN was sent with; the first key is the first channel's.
+    pub fn remember_irc_keys(&self, account_id: &str, channels: &str, keys: &str) {
+        let mut known = self.irc_keys.lock().unwrap();
+        for (channel, key) in channels.split(',').zip(keys.split(',')) {
+            known.insert((account_id.to_string(), channel.to_lowercase()), key.to_string());
+        }
+    }
+
     /// Records the tokens a server advertises in RPL_ISUPPORT.
     ///
     /// Kept separately from capabilities because they are a different
@@ -4760,6 +4785,11 @@ impl Runtime {
 
     pub fn slack_handle(&self, account_id: &str) -> Option<crate::backend::slack::Handle> {
         self.slack_handles.lock().unwrap().get(account_id).cloned()
+    }
+
+    /// Every connected Google Chat account.
+    pub fn all_googlechat_handles(&self) -> Vec<crate::backend::googlechat::Handle> {
+        self.googlechat_handles.lock().unwrap().values().cloned().collect()
     }
 
     pub fn set_googlechat_handle(&self, account_id: &str, handle: crate::backend::googlechat::Handle) {
@@ -6224,7 +6254,7 @@ impl Runtime {
             matrix_call_members, matrix_stickers, matrix_rooms,
             account_status, account_status_text, discord_voice_self, irc_transports,
             discord_gateway_senders, matrix_machines, matrix_reaction_targets,
-            matrix_verifications, matrix_ignored, matrix_verification_peers,
+            matrix_ignored, matrix_verification_peers,
             matrix_push_rules, irc_away, kick_pins,
             matrix_server_facts, irc_isupport, sneedchat_rooms,
             discord_premium, notify_held,
@@ -6238,9 +6268,9 @@ impl Runtime {
             discord_voice_names, discord_voice_avatars, discord_forum_tags, matrix_member_avatars,
             matrix_room_avatars, matrix_room_topics, matrix_power_levels, matrix_pinned,
             matrix_room_members, matrix_read_receipts,
-            irc_whois, discord_mutes, matrix_presence,
+            irc_whois, irc_keys, discord_mutes, matrix_presence,
             matrix_own_reactions, irc_splits, matrix_widgets,
-            matrix_directs, discord_stage_topics,
+            matrix_directs, discord_stage_topics, matrix_verifications,
         );
         sweep_set!(
             discord_history_inflight, matrix_encrypted_rooms, matrix_backup_enabled,

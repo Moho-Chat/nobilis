@@ -209,8 +209,8 @@ pub async fn load(state: &AppState, handle: &Handle) {
     people::load_statuses(state, handle).await;
     super::emoji::load(state, handle).await;
     if handle.server.has_calls() {
-        let (state, handle) = (state.clone(), handle.clone());
-        tokio::spawn(async move { calls::load(&state, &handle).await });
+        // Waited for: what is said of calls meanwhile comes after this, instead of being written over by it.
+        calls::load(state, handle).await;
     }
     tracing::info!("mattermost[{account_id}]: {} teams, {} conversations", teams.len(), channels.len());
 }

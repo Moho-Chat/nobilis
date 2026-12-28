@@ -30,8 +30,8 @@ pub struct User {
     pub gender: ::core::option::Option<::prost::alloc::string::String>,
     /// optional DYNProtoUserAccountState user_account_state = 11;
     /// optional DYNProtoUserProfileVisibility user_profile_visibility = 15;
-    /// optional DYNProtoOrganizationInfo organization_info = 12;
-    ///
+    #[prost(message, optional, tag = "12")]
+    pub organization_info: ::core::option::Option<OrganizationInfo>,
     /// repeated DYNProtoPhoneNumber phone_number = 14;
     #[prost(message, optional, tag = "13")]
     pub block_relationship: ::core::option::Option<UserBlockRelationship>,
@@ -2387,7 +2387,7 @@ pub struct Annotation {
     pub server_invalidated: ::core::option::Option<bool>,
     #[prost(
         oneof = "annotation::Metadata",
-        tags = "5, 8, 15, 4, 6, 7, 10, 11, 12, 14, 17"
+        tags = "5, 8, 15, 4, 6, 7, 10, 11, 12, 14, 16, 17"
     )]
     pub metadata: ::core::option::Option<annotation::Metadata>,
 }
@@ -2457,7 +2457,8 @@ pub mod annotation {
         VideoCallMetadata(super::VideoCallMetadata),
         #[prost(message, tag = "14")]
         RoomUpdated(super::RoomUpdatedMetadata),
-        /// DYNProtoGsuiteIntegrationMetadata gsuite_integration_metadata = 16;
+        #[prost(message, tag = "16")]
+        GsuiteIntegrationMetadata(super::GsuiteIntegrationMetadata),
         /// Seen live 2026-11-27 on a "history turned off" system message (annotation type 19).
         ///
         /// DYNProtoBabelPlaceholderMetadata babel_placeholder_metadata = 18
@@ -2551,10 +2552,11 @@ pub struct Group {
     pub is_flat: ::core::option::Option<bool>,
     #[prost(bool, optional, tag = "18")]
     pub interop_enabled: ::core::option::Option<bool>,
-    /// optional DYNProtoGroupGuestAccessSettings group_guest_access_settings = 20;
-    /// optional DYNProtoOrganizationInfo organization_info = 21;
     #[prost(int64, optional, tag = "19")]
     pub retention_duration_seconds: ::core::option::Option<i64>,
+    /// optional DYNProtoGroupGuestAccessSettings group_guest_access_settings = 20;
+    #[prost(message, optional, tag = "21")]
+    pub organization_info: ::core::option::Option<OrganizationInfo>,
     #[prost(enumeration = "group::GroupType", optional, tag = "22")]
     pub group_type: ::core::option::Option<i32>,
     #[prost(message, optional, tag = "23")]
@@ -2565,7 +2567,8 @@ pub struct Group {
     #[prost(string, optional, tag = "28")]
     pub avatar_url: ::core::option::Option<::prost::alloc::string::String>,
     /// optional DYNProtoGroupIntegrationSettings group_integration_settings = 36;
-    /// repeated ?? space_integration_payloads = 29;
+    #[prost(message, repeated, tag = "29")]
+    pub space_integration_payloads: ::prost::alloc::vec::Vec<SpaceIntegrationPayload>,
     /// optional DYNProtoAvatarInfo avatar_info = 30;
     #[prost(enumeration = "SharedAttributeCheckerGroupType", optional, tag = "33")]
     pub attribute_checker_group_type: ::core::option::Option<i32>,
@@ -2583,6 +2586,8 @@ pub struct Group {
     pub typing_indicators_enabled: ::core::option::Option<bool>,
     #[prost(bool, optional, tag = "44")]
     pub flat_threads_enabled: ::core::option::Option<bool>,
+    #[prost(message, optional, tag = "48")]
+    pub space_permissions: ::core::option::Option<SpacePermissions>,
     #[prost(oneof = "group::ThreadedModel", tags = "26, 27")]
     pub threaded_model: ::core::option::Option<group::ThreadedModel>,
 }
@@ -5020,6 +5025,265 @@ pub mod meeting_space {
         pub cse_enabled: ::core::option::Option<bool>,
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MeetMetadata {
+    #[prost(string, optional, tag = "1")]
+    pub meeting_code: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "2")]
+    pub meeting_url: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(enumeration = "MeetingType", optional, tag = "3")]
+    pub meeting_type: ::core::option::Option<i32>,
+    #[prost(string, optional, tag = "4")]
+    pub conference_name: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CallMetadata {
+    #[prost(message, optional, tag = "1")]
+    pub meet_metadata: ::core::option::Option<MeetMetadata>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CallAnnotationData {
+    #[prost(message, optional, tag = "1")]
+    pub call_metadata: ::core::option::Option<CallMetadata>,
+    #[prost(enumeration = "call_annotation_data::CallStatus", optional, tag = "2")]
+    pub call_status: ::core::option::Option<i32>,
+    #[prost(message, optional, tag = "3")]
+    pub call_ended_timestamp: ::core::option::Option<Timestamp>,
+    /// optional CalendarEventAnnotationData calendar_event_annotation_data = 5;
+    #[prost(message, optional, tag = "4")]
+    pub participant_list_revision_timestamp: ::core::option::Option<Timestamp>,
+}
+/// Nested message and enum types in `CallAnnotationData`.
+pub mod call_annotation_data {
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum CallStatus {
+        Unspecified = 0,
+        CallStarted = 1,
+        CallMissed = 2,
+        CallEnded = 3,
+    }
+    impl CallStatus {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "CALL_STATUS_UNSPECIFIED",
+                Self::CallStarted => "CALL_STARTED",
+                Self::CallMissed => "CALL_MISSED",
+                Self::CallEnded => "CALL_ENDED",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "CALL_STATUS_UNSPECIFIED" => Some(Self::Unspecified),
+                "CALL_STARTED" => Some(Self::CallStarted),
+                "CALL_MISSED" => Some(Self::CallMissed),
+                "CALL_ENDED" => Some(Self::CallEnded),
+                _ => None,
+            }
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GsuiteIntegrationMetadata {
+    #[prost(enumeration = "GsuiteIntegrationClientType", optional, tag = "1")]
+    pub client_type: ::core::option::Option<i32>,
+    /// optional TasksAnnotationData tasks_data = 3;
+    /// optional CalendarEventAnnotationData calendar_event_data = 4;
+    /// repeated string indexable_texts = 5;
+    ///
+    /// optional AssistantAnnotationData assistant_data = 7;
+    /// optional ActivityFeedAnnotationData activity_feed_data = 8;
+    #[prost(message, optional, tag = "6")]
+    pub call_data: ::core::option::Option<CallAnnotationData>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CallSpaceIntegrationPayload {
+    #[prost(message, optional, tag = "1")]
+    pub call_metadata: ::core::option::Option<CallMetadata>,
+    #[prost(
+        enumeration = "call_space_integration_payload::CallStatus",
+        optional,
+        tag = "2"
+    )]
+    pub call_status: ::core::option::Option<i32>,
+    #[prost(message, optional, tag = "3")]
+    pub participant_list_revision_timestamp: ::core::option::Option<Timestamp>,
+}
+/// Nested message and enum types in `CallSpaceIntegrationPayload`.
+pub mod call_space_integration_payload {
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum CallStatus {
+        Unspecified = 0,
+        CallStarted = 1,
+        CallMissed = 2,
+        CallEnded = 3,
+    }
+    impl CallStatus {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "CALL_STATUS_UNSPECIFIED",
+                Self::CallStarted => "CALL_STARTED",
+                Self::CallMissed => "CALL_MISSED",
+                Self::CallEnded => "CALL_ENDED",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "CALL_STATUS_UNSPECIFIED" => Some(Self::Unspecified),
+                "CALL_STARTED" => Some(Self::CallStarted),
+                "CALL_MISSED" => Some(Self::CallMissed),
+                "CALL_ENDED" => Some(Self::CallEnded),
+                _ => None,
+            }
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SpaceIntegrationPayload {
+    #[prost(enumeration = "space_integration_payload::PayloadType", optional, tag = "1")]
+    pub r#type: ::core::option::Option<i32>,
+    #[prost(int64, optional, tag = "2")]
+    pub project_number: ::core::option::Option<i64>,
+    /// oneof {
+    /// optional TasksSpaceIntegrationPayload tasks_integration_payload = 101;
+    /// optional SharedDriveSpaceIntegrationPayload shared_drive_integration_payload = 102;
+    /// optional ActivityFeedSpaceIntegrationPayload activity_feed_integration_payload = 103;
+    /// optional ShortcutSpaceIntegrationPayload shortcut_integration_payload = 104;
+    ///
+    /// optional WorkflowSpaceIntegrationPayload workflow_integration_payload = 106;
+    /// }
+    #[prost(message, optional, tag = "105")]
+    pub call_integration_payload: ::core::option::Option<CallSpaceIntegrationPayload>,
+}
+/// Nested message and enum types in `SpaceIntegrationPayload`.
+pub mod space_integration_payload {
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum PayloadType {
+        Unspecified = 0,
+        Tasks = 1,
+        SharedDrive = 2,
+        ActivityFeed = 3,
+        Shortcut = 4,
+        Call = 5,
+        Workflows = 6,
+    }
+    impl PayloadType {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "UNSPECIFIED",
+                Self::Tasks => "TASKS",
+                Self::SharedDrive => "SHARED_DRIVE",
+                Self::ActivityFeed => "ACTIVITY_FEED",
+                Self::Shortcut => "SHORTCUT",
+                Self::Call => "CALL",
+                Self::Workflows => "WORKFLOWS",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "UNSPECIFIED" => Some(Self::Unspecified),
+                "TASKS" => Some(Self::Tasks),
+                "SHARED_DRIVE" => Some(Self::SharedDrive),
+                "ACTIVITY_FEED" => Some(Self::ActivityFeed),
+                "SHORTCUT" => Some(Self::Shortcut),
+                "CALL" => Some(Self::Call),
+                "WORKFLOWS" => Some(Self::Workflows),
+                _ => None,
+            }
+        }
+    }
+}
+/// Whose a space or a person is: a consumer account's, or a Google Workspace customer's. Same source.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OrganizationInfo {
+    #[prost(message, optional, tag = "1")]
+    pub consumer_info: ::core::option::Option<organization_info::ConsumerInfo>,
+    #[prost(message, optional, tag = "2")]
+    pub customer_info: ::core::option::Option<organization_info::CustomerInfo>,
+}
+/// Nested message and enum types in `OrganizationInfo`.
+pub mod organization_info {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct ConsumerInfo {}
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct CustomerId {
+        #[prost(string, optional, tag = "1")]
+        pub customer_id: ::core::option::Option<::prost::alloc::string::String>,
+    }
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct CustomerInfo {
+        #[prost(message, optional, tag = "1")]
+        pub customer_id: ::core::option::Option<CustomerId>,
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RolePermission {
+    #[prost(bool, optional, tag = "1")]
+    pub owners_allowed: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "2")]
+    pub members_allowed: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "3")]
+    pub invitees_allowed: ::core::option::Option<bool>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SpacePermission {
+    #[prost(enumeration = "SpacePermissionType", optional, tag = "1")]
+    pub space_permission_type: ::core::option::Option<i32>,
+    #[prost(message, optional, tag = "2")]
+    pub role_permission: ::core::option::Option<RolePermission>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpacePermissions {
+    #[prost(message, repeated, tag = "1")]
+    pub space_permission: ::prost::alloc::vec::Vec<SpacePermission>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct VideoCallMetadata {
     #[prost(message, optional, tag = "1")]
@@ -5938,7 +6202,8 @@ pub struct WorldItemLite {
     #[prost(message, optional, tag = "7")]
     pub group_lite: ::core::option::Option<world_item_lite::GroupLite>,
     /// optional GroupGuestAccessSettings group_guest_access_settings = 10;
-    /// optional OrganizationInfo organization_info = 11;
+    #[prost(message, optional, tag = "11")]
+    pub organization_info: ::core::option::Option<OrganizationInfo>,
     /// repeated GsuiteIntegration gsuite_integration = 12;
     #[prost(message, optional, tag = "13")]
     pub message: ::core::option::Option<Message>,
@@ -5950,7 +6215,8 @@ pub struct WorldItemLite {
     pub threaded_group: ::core::option::Option<world_item_lite::ThreadedGroup>,
     #[prost(string, optional, tag = "16")]
     pub avatar_url: ::core::option::Option<::prost::alloc::string::String>,
-    /// repeated ?? space_integration_payloads = 17;
+    #[prost(message, repeated, tag = "17")]
+    pub space_integration_payloads: ::prost::alloc::vec::Vec<SpaceIntegrationPayload>,
     /// optional GroupIntegrationSettings group_integration_settings = 22;
     /// A space's emoji. Seen live 2026-11-27 in paginated_world: world_items\[\].18 = \[["🚀"]\].
     #[prost(message, optional, tag = "18")]
@@ -7476,6 +7742,132 @@ impl BroadcastAccessPolicy {
         }
     }
 }
+/// From the fuller copy of this schema kept by EionRobb/purple-googlechat and felipefdl/working (googlechat.proto).
+///
+/// A call or huddle, told of in its message (Annotation 16, type GSUITE_INTEGRATION) and as something the space has
+/// (Group 29, WorldItemLite 17). Who is in it is not here: only when that list last changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MeetingType {
+    Unspecified = 0,
+    Huddle = 1,
+    Call = 2,
+}
+impl MeetingType {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MEETING_TYPE_UNSPECIFIED",
+            Self::Huddle => "HUDDLE",
+            Self::Call => "CALL",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MEETING_TYPE_UNSPECIFIED" => Some(Self::Unspecified),
+            "HUDDLE" => Some(Self::Huddle),
+            "CALL" => Some(Self::Call),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum GsuiteIntegrationClientType {
+    UnknownClientType = 0,
+    Meet = 1,
+    Tasks = 2,
+    CalendarEvent = 3,
+    Assistant = 4,
+    ActivityFeedService = 5,
+}
+impl GsuiteIntegrationClientType {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::UnknownClientType => "UNKNOWN_CLIENT_TYPE",
+            Self::Meet => "MEET",
+            Self::Tasks => "TASKS",
+            Self::CalendarEvent => "CALENDAR_EVENT",
+            Self::Assistant => "ASSISTANT",
+            Self::ActivityFeedService => "ACTIVITY_FEED_SERVICE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "UNKNOWN_CLIENT_TYPE" => Some(Self::UnknownClientType),
+            "MEET" => Some(Self::Meet),
+            "TASKS" => Some(Self::Tasks),
+            "CALENDAR_EVENT" => Some(Self::CalendarEvent),
+            "ASSISTANT" => Some(Self::Assistant),
+            "ACTIVITY_FEED_SERVICE" => Some(Self::ActivityFeedService),
+            _ => None,
+        }
+    }
+}
+/// What a Workspace space lets its members do. Same source. UpdateGroupRequest.space_permissions is 8 there, but no
+/// UpdateMask is published that names it, so these can be read and not saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SpacePermissionType {
+    Unspecified = 0,
+    ToggleHistory = 1,
+    AtMentionAll = 2,
+    EditSpaceProfile = 3,
+    PostMessages = 4,
+    ReplyToMessages = 5,
+    ReactToMessages = 6,
+    ViewTasks = 7,
+    ManageMembers = 9,
+    ManageApps = 20,
+    ManageWebhooks = 21,
+}
+impl SpacePermissionType {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SPACE_PERMISSION_TYPE_UNSPECIFIED",
+            Self::ToggleHistory => "TOGGLE_HISTORY",
+            Self::AtMentionAll => "AT_MENTION_ALL",
+            Self::EditSpaceProfile => "EDIT_SPACE_PROFILE",
+            Self::PostMessages => "POST_MESSAGES",
+            Self::ReplyToMessages => "REPLY_TO_MESSAGES",
+            Self::ReactToMessages => "REACT_TO_MESSAGES",
+            Self::ViewTasks => "VIEW_TASKS",
+            Self::ManageMembers => "MANAGE_MEMBERS",
+            Self::ManageApps => "MANAGE_APPS",
+            Self::ManageWebhooks => "MANAGE_WEBHOOKS",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SPACE_PERMISSION_TYPE_UNSPECIFIED" => Some(Self::Unspecified),
+            "TOGGLE_HISTORY" => Some(Self::ToggleHistory),
+            "AT_MENTION_ALL" => Some(Self::AtMentionAll),
+            "EDIT_SPACE_PROFILE" => Some(Self::EditSpaceProfile),
+            "POST_MESSAGES" => Some(Self::PostMessages),
+            "REPLY_TO_MESSAGES" => Some(Self::ReplyToMessages),
+            "REACT_TO_MESSAGES" => Some(Self::ReactToMessages),
+            "VIEW_TASKS" => Some(Self::ViewTasks),
+            "MANAGE_MEMBERS" => Some(Self::ManageMembers),
+            "MANAGE_APPS" => Some(Self::ManageApps),
+            "MANAGE_WEBHOOKS" => Some(Self::ManageWebhooks),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum CallStatus {
@@ -7580,6 +7972,8 @@ pub enum MembershipRole {
     RoleInvitee = 2,
     RoleMember = 3,
     RoleOwner = 4,
+    RoleAppOwner = 5,
+    RoleManager = 6,
 }
 impl MembershipRole {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -7593,6 +7987,8 @@ impl MembershipRole {
             Self::RoleInvitee => "ROLE_INVITEE",
             Self::RoleMember => "ROLE_MEMBER",
             Self::RoleOwner => "ROLE_OWNER",
+            Self::RoleAppOwner => "ROLE_APP_OWNER",
+            Self::RoleManager => "ROLE_MANAGER",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -7603,6 +7999,8 @@ impl MembershipRole {
             "ROLE_INVITEE" => Some(Self::RoleInvitee),
             "ROLE_MEMBER" => Some(Self::RoleMember),
             "ROLE_OWNER" => Some(Self::RoleOwner),
+            "ROLE_APP_OWNER" => Some(Self::RoleAppOwner),
+            "ROLE_MANAGER" => Some(Self::RoleManager),
             _ => None,
         }
     }

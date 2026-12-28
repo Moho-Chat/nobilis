@@ -21,7 +21,7 @@ impl NickservWait {
     /// Arms the wait and spawns the fallback timer + autojoin action.
     /// `autojoin` runs at most once, whichever of (NickServ reply, timeout)
     /// happens first.
-    pub fn arm(sender: Sender, autojoin_csv: String) -> Self {
+    pub fn arm(sender: Sender, joins: Vec<super::join::Join>) -> Self {
         let notify = Arc::new(Notify::new());
         let fired = Arc::new(AtomicBool::new(false));
 
@@ -33,7 +33,7 @@ impl NickservWait {
                 _ = notify2.notified() => {}
             }
             if !fired2.swap(true, Ordering::SeqCst) {
-                crate::backend::irc::send_autojoin(&sender, &autojoin_csv);
+                super::join::send_all(&sender, &joins);
             }
         });
 

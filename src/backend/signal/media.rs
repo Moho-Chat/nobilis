@@ -203,9 +203,13 @@ pub async fn stored_content(store: &super::store::SignalStore, thread: &Thread, 
     later.filter_map(Result::ok).take(500).find(|c| c.timestamp() == ts)
 }
 
-/// The pointer for attachment `index` of the message.
-pub async fn pointer_for(store: &super::store::SignalStore, thread: &Thread, ts: u64, index: usize) -> Option<AttachmentPointer> {
+/// The pointer for attachment `index` of the message, from `author` when it is known who that was: two people in a group
+/// can send at the same millisecond, and the store keeps one of the two.
+pub async fn pointer_for(store: &super::store::SignalStore, thread: &Thread, ts: u64, index: usize, author: Option<&Uuid>) -> Option<AttachmentPointer> {
     let content = stored_content(store, thread, ts).await?;
+    if author.is_some_and(|a| ids::uuid_of(&content.metadata.sender) != *a) {
+        return None;
+    }
     pointers_of(data_message_of(&content)?).into_iter().nth(index)
 }
 
@@ -231,7 +235,7 @@ pub async fn restore_cached(state: &AppState, path: &Path) -> Result<PathBuf> {
 async fn fetch(handle: &Handle, thread: Thread, ts: u64, index: usize, author: Option<Uuid>) -> Result<Vec<u8>> {
     // A story's picture is kept by moho, the library keeping no stories; a file from transferred history too.
     let mut plaintext_hash = None;
-    let pointer = match pointer_for(&handle.store, &thread, ts, index).await {
+    let pointer = match pointer_for(&handle.store, &thread, ts, index, author.as_ref()).await {
         Some(pointer) => Some(pointer),
         None => match author.and_then(|a| super::stories::pointer(&handle.store, ts, &a)) {
             Some(pointer) => Some(pointer),

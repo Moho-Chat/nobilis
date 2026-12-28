@@ -142,95 +142,8 @@ pub async fn record(state: &AppState, handle: &Handle, group: &Group, message: &
             }
         }
     }
-    // Detect active Huddle / Meet call annotations and surface them to the UI banner.
-    note_huddle(state, handle, group, &buffer.id, &id, &author, sent_at, message);
+    super::calls::note(state, handle, group, &buffer.id, message);
     stored
-}
-
-/// How recent a `VIDEO_CALL` message must be (in seconds) to surface as an active Huddle banner on load.
-const HUDDLE_ACTIVE_WINDOW_SECS: i64 = 2 * 60 * 60;
-
-/// Inspects a message for `VideoCallMetadata` (Meet / Huddle) and updates `world.huddles` + emits `googlechatHuddle`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn note_huddle(
-    state: &AppState,
-    handle: &Handle,
-    group: &Group,
-    buffer_id: &str,
-    message_id: &str,
-    author_id: &str,
-    sent_at: i64,
-    message: &pb::Message,
-) {
-    let mut found: Option<(String, String)> = None;
-    for ann in &message.annotations {
-        if let Some(pb::annotation::Metadata::VideoCallMetadata(vc)) = &ann.metadata {
-            if let Some(ms) = &vc.meeting_space {
-                let url = ms.meeting_url().to_string();
-                let code = ms.meeting_code().to_string();
-                let resolved_url = if !url.is_empty() {
-                    url
-                } else if !code.is_empty() {
-                    format!("https://meet.google.com/{code}")
-                } else {
-                    continue;
-                };
-                found = Some((resolved_url, code));
-                break;
-            }
-        }
-    }
-    let Some((meeting_url, meeting_code)) = found else { return };
-    let now = chrono::Utc::now().timestamp();
-    let started_at = if sent_at > 0 { sent_at } else { now };
-    if now - started_at > HUDDLE_ACTIVE_WINDOW_SECS {
-        return;
-    }
-    let huddle = {
-        let mut world = handle.world();
-        // Don't let an older history call overwrite a newer active Huddle.
-        if let Some(existing) = world.huddles.get(group) {
-            if existing.started_at > started_at && existing.message_id != message_id {
-                return;
-            }
-        }
-        let starter_name = if !author_id.is_empty() {
-            world.name_of(author_id)
-        } else {
-            "Someone".to_string()
-        };
-        let starter_avatar = world.people.get(author_id).and_then(|p| p.avatar.clone());
-        let mut participants = world
-            .huddles
-            .get(group)
-            .filter(|h| h.message_id == message_id || h.meeting_url == meeting_url)
-            .map(|h| h.participants.clone())
-            .unwrap_or_default();
-        if !author_id.is_empty() && !participants.iter().any(|p| p.user_id == author_id) {
-            participants.insert(
-                0,
-                world::HuddleParticipant {
-                    user_id: author_id.to_string(),
-                    name: starter_name.clone(),
-                    avatar_url: starter_avatar,
-                },
-            );
-        }
-        let h = world::ActiveHuddle {
-            buffer_id: buffer_id.to_string(),
-            message_id: message_id.to_string(),
-            meeting_url,
-            meeting_code,
-            starter_id: author_id.to_string(),
-            starter_name,
-            participants,
-            started_at,
-            active: true,
-        };
-        world.huddles.insert(group.clone(), h.clone());
-        h
-    };
-    state.events.emit("googlechatHuddle", serde_json::json!({ "bufferId": buffer_id, "huddle": huddle }));
 }
 
 /// Applies a live `MESSAGE_UPDATED` edit to an existing message in the store (or records it if unseen).
@@ -239,18 +152,7 @@ pub async fn update_live(state: &AppState, handle: &Handle, group: &Group, messa
     if message.delete_time() > 0 {
         if let Some(buffer) = world::buffer_of(state, &handle.account_id, group) {
             state.runtime.delete_message(state, &buffer.id, &id);
-            let cleared = {
-                let mut world = handle.world();
-                if world.huddles.get(group).is_some_and(|h| h.message_id == id) {
-                    world.huddles.remove(group);
-                    true
-                } else {
-                    false
-                }
-            };
-            if cleared {
-                state.events.emit("googlechatHuddle", serde_json::json!({ "bufferId": buffer.id, "huddle": serde_json::Value::Null }));
-            }
+            super::calls::forget(state, handle, group, &buffer.id, &id);
         }
         return;
     }
@@ -258,8 +160,17 @@ pub async fn update_live(state: &AppState, handle: &Handle, group: &Group, messa
         record(state, handle, group, message).await;
         return;
     };
+    // A call's message is changed when the call ends.
+    super::calls::note(state, handle, group, &buffer.id, message);
     let own_id = handle.world().own_id.clone();
-    let rendered = format::render(message, &own_id, &handle.account_id);
+    let mut rendered = format::render(message, &own_id, &handle.account_id);
+    if message.message_type() == pb::message::MessageType::SystemMessage {
+        let world = handle.world();
+        let author = message.creator.as_ref().and_then(|c| c.user_id.as_ref()).map(|u| world.name_of(u.id())).unwrap_or_default();
+        if let Some(words) = system_words(message, |id| world.name_of(id), &author) {
+            rendered.body = words;
+        }
+    }
     let _ = state.store.set_message_html(&buffer.id, &id, rendered.html.as_deref());
     if !state.runtime.update_message(state, &buffer.id, &id, &rendered.body, &rendered.embeds, &rendered.attachments) {
         record(state, handle, group, message).await;
@@ -358,6 +269,7 @@ pub fn system_words(message: &pb::Message, name_of: impl Fn(&str) -> String, aut
             };
             Some(format!("{by} updated the space {what}"))
         }
+        Some(pb::annotation::Metadata::GsuiteIntegrationMetadata(_)) => super::calls::words(&super::calls::of_annotation(a)?, author),
         _ => None,
     })
 }

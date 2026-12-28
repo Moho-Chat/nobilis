@@ -182,14 +182,34 @@ pub fn event(state: &AppState, handle: &Handle, kind: &str, data: &Value, broadc
         let account = all.entry(handle.account_id.clone()).or_default();
         match what {
             "call_start" => {
-                account.insert(channel.clone(), Call { id: data["id"].as_str().unwrap_or("").to_string(), host: data["host_id"].as_str().or(data["owner_id"].as_str()).unwrap_or("").to_string(), sessions: HashMap::new() });
+                let id = data["id"].as_str().unwrap_or("").to_string();
+                // The one already read when the account connected keeps who is in it.
+                if account.get(&channel).is_none_or(|c| c.id != id) {
+                    account.insert(channel.clone(), Call { id, host: data["host_id"].as_str().or(data["owner_id"].as_str()).unwrap_or("").to_string(), sessions: HashMap::new() });
+                }
+            }
+            // The whole call, told to somebody who comes in. Only those inside hear who is muted or shares, so without
+            // this whoever was there before is taken for silent.
+            "call_state" => {
+                let whole = data["call"].as_str().and_then(|c| serde_json::from_str::<Value>(c).ok());
+                match whole.as_ref().and_then(parse_call) {
+                    Some(call) => account.insert(channel.clone(), call),
+                    None => return,
+                };
             }
             "call_end" => {
                 account.remove(&channel);
+                // Over for everybody: a direct call ends when either leaves it. A window still in it is told, as the
+                // call's own websocket says nothing.
+                if let Some(buffer) = messages::buffer_of(state, &handle.account_id, &channel) {
+                    if say(&buffer.id, Say::Leave).is_ok() {
+                        state.events.emit("mattermostCallEnded", json!({ "bufferId": buffer.id, "error": "" }));
+                    }
+                }
             }
             "user_joined" => {
                 let call = account.entry(channel.clone()).or_default();
-                call.sessions.insert(session.clone(), Session { user: user.clone(), ..Default::default() });
+                call.sessions.entry(session.clone()).or_insert_with(|| Session { user: user.clone(), ..Default::default() });
             }
             "user_left" => {
                 if let Some(call) = account.get_mut(&channel) {
@@ -197,7 +217,10 @@ pub fn event(state: &AppState, handle: &Handle, kind: &str, data: &Value, broadc
                 }
             }
             "user_muted" | "user_unmuted" | "user_raise_hand" | "user_unraise_hand" | "user_screen_on" | "user_screen_off" => {
-                if let Some(s) = account.get_mut(&channel).and_then(|c| c.sessions.get_mut(&session)) {
+                // A screen that goes because its sharer left is said without whose it was.
+                if what == "user_screen_off" && session.is_empty() {
+                    account.get_mut(&channel).into_iter().flat_map(|c| c.sessions.values_mut()).for_each(|s| s.screen = false);
+                } else if let Some(s) = account.get_mut(&channel).and_then(|c| c.sessions.get_mut(&session)) {
                     match what {
                         "user_muted" => s.unmuted = false,
                         "user_unmuted" => s.unmuted = true,

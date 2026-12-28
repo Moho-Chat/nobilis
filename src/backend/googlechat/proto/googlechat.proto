@@ -38,7 +38,7 @@ message User {
 	optional string gender = 10;
 	//optional DYNProtoUserAccountState user_account_state = 11;
 	//optional DYNProtoUserProfileVisibility user_profile_visibility = 15;
-	//optional DYNProtoOrganizationInfo organization_info = 12;
+	optional OrganizationInfo organization_info = 12;
 	optional UserBlockRelationship block_relationship = 13;
 	//repeated DYNProtoPhoneNumber phone_number = 14;
 }
@@ -939,7 +939,7 @@ message Annotation {
 		MembershipChangedMetadata membership_changed = 11;
 		VideoCallMetadata video_call_metadata = 12;
 		RoomUpdatedMetadata room_updated = 14;
-		//DYNProtoGsuiteIntegrationMetadata gsuite_integration_metadata = 16;
+		GsuiteIntegrationMetadata gsuite_integration_metadata = 16;
 		// Seen live 2026-11-27 on a "history turned off" system message (annotation type 19).
 		GroupRetentionSettingsUpdatedMetaData group_retention_settings_updated = 17;
 		//DYNProtoBabelPlaceholderMetadata babel_placeholder_metadata = 18
@@ -1005,7 +1005,7 @@ message Group {
 	optional bool interop_enabled = 18;
 	optional int64 retention_duration_seconds = 19;
 	//optional DYNProtoGroupGuestAccessSettings group_guest_access_settings = 20;
-	//optional DYNProtoOrganizationInfo organization_info = 21;
+	optional OrganizationInfo organization_info = 21;
 
 	enum GroupType {
 		GROUP_TYPE_UNSPECIFIED = 0;
@@ -1028,7 +1028,7 @@ message Group {
 
 	optional string avatar_url = 28;
 	//optional DYNProtoGroupIntegrationSettings group_integration_settings = 36;
-	//repeated ?? space_integration_payloads = 29;
+	repeated SpaceIntegrationPayload space_integration_payloads = 29;
 	//optional DYNProtoAvatarInfo avatar_info = 30;
 	optional SharedAttributeCheckerGroupType attribute_checker_group_type = 33;
 	optional NameUsers name_users = 34;
@@ -1039,6 +1039,7 @@ message Group {
 	//optional ?? ufr_upgrade_info = 42;
 	optional bool typing_indicators_enabled = 43;
 	optional bool flat_threads_enabled = 44;
+	optional SpacePermissions space_permissions = 48;
 }
 
 enum GroupUnsupportedReason {
@@ -2155,6 +2156,139 @@ message MeetingSpace {
 	optional Settings settings = 15;
 }
 
+// From the fuller copy of this schema kept by EionRobb/purple-googlechat and felipefdl/working (googlechat.proto).
+//
+// A call or huddle, told of in its message (Annotation 16, type GSUITE_INTEGRATION) and as something the space has
+// (Group 29, WorldItemLite 17). Who is in it is not here: only when that list last changed.
+enum MeetingType {
+	MEETING_TYPE_UNSPECIFIED = 0;
+	HUDDLE = 1;
+	CALL = 2;
+}
+
+message MeetMetadata {
+	optional string meeting_code = 1;
+	optional string meeting_url = 2;
+	optional MeetingType meeting_type = 3;
+	optional string conference_name = 4;
+}
+
+message CallMetadata {
+	optional MeetMetadata meet_metadata = 1;
+}
+
+message CallAnnotationData {
+	optional CallMetadata call_metadata = 1;
+	enum CallStatus {
+		CALL_STATUS_UNSPECIFIED = 0;
+		CALL_STARTED = 1;
+		CALL_MISSED = 2;
+		CALL_ENDED = 3;
+	}
+	optional CallStatus call_status = 2;
+	optional Timestamp call_ended_timestamp = 3;
+	optional Timestamp participant_list_revision_timestamp = 4;
+	//optional CalendarEventAnnotationData calendar_event_annotation_data = 5;
+}
+
+enum GsuiteIntegrationClientType {
+	UNKNOWN_CLIENT_TYPE = 0;
+	MEET = 1;
+	TASKS = 2;
+	CALENDAR_EVENT = 3;
+	ASSISTANT = 4;
+	ACTIVITY_FEED_SERVICE = 5;
+}
+
+message GsuiteIntegrationMetadata {
+	optional GsuiteIntegrationClientType client_type = 1;
+	//optional TasksAnnotationData tasks_data = 3;
+	//optional CalendarEventAnnotationData calendar_event_data = 4;
+	//repeated string indexable_texts = 5;
+	optional CallAnnotationData call_data = 6;
+	//optional AssistantAnnotationData assistant_data = 7;
+	//optional ActivityFeedAnnotationData activity_feed_data = 8;
+}
+
+message CallSpaceIntegrationPayload {
+	optional CallMetadata call_metadata = 1;
+	enum CallStatus {
+		CALL_STATUS_UNSPECIFIED = 0;
+		CALL_STARTED = 1;
+		CALL_MISSED = 2;
+		CALL_ENDED = 3;
+	}
+	optional CallStatus call_status = 2;
+	optional Timestamp participant_list_revision_timestamp = 3;
+}
+
+message SpaceIntegrationPayload {
+	enum PayloadType {
+		UNSPECIFIED = 0;
+		TASKS = 1;
+		SHARED_DRIVE = 2;
+		ACTIVITY_FEED = 3;
+		SHORTCUT = 4;
+		CALL = 5;
+		WORKFLOWS = 6;
+	}
+	optional PayloadType type = 1;
+	optional int64 project_number = 2;
+	//oneof {
+		//optional TasksSpaceIntegrationPayload tasks_integration_payload = 101;
+		//optional SharedDriveSpaceIntegrationPayload shared_drive_integration_payload = 102;
+		//optional ActivityFeedSpaceIntegrationPayload activity_feed_integration_payload = 103;
+		//optional ShortcutSpaceIntegrationPayload shortcut_integration_payload = 104;
+		optional CallSpaceIntegrationPayload call_integration_payload = 105;
+		//optional WorkflowSpaceIntegrationPayload workflow_integration_payload = 106;
+	//}
+}
+
+// Whose a space or a person is: a consumer account's, or a Google Workspace customer's. Same source.
+message OrganizationInfo {
+	message ConsumerInfo {
+	}
+	message CustomerId {
+		optional string customer_id = 1;
+	}
+	message CustomerInfo {
+		optional CustomerId customer_id = 1;
+	}
+	optional ConsumerInfo consumer_info = 1;
+	optional CustomerInfo customer_info = 2;
+}
+
+// What a Workspace space lets its members do. Same source. UpdateGroupRequest.space_permissions is 8 there, but no
+// UpdateMask is published that names it, so these can be read and not saved.
+enum SpacePermissionType {
+	SPACE_PERMISSION_TYPE_UNSPECIFIED = 0;
+	TOGGLE_HISTORY = 1;
+	AT_MENTION_ALL = 2;
+	EDIT_SPACE_PROFILE = 3;
+	POST_MESSAGES = 4;
+	REPLY_TO_MESSAGES = 5;
+	REACT_TO_MESSAGES = 6;
+	VIEW_TASKS = 7;
+	MANAGE_MEMBERS = 9;
+	MANAGE_APPS = 20;
+	MANAGE_WEBHOOKS = 21;
+}
+
+message RolePermission {
+	optional bool owners_allowed = 1;
+	optional bool members_allowed = 2;
+	optional bool invitees_allowed = 3;
+}
+
+message SpacePermission {
+	optional SpacePermissionType space_permission_type = 1;
+	optional RolePermission role_permission = 2;
+}
+
+message SpacePermissions {
+	repeated SpacePermission space_permission = 1;
+}
+
 message VideoCallMetadata {
 	optional MeetingSpace meeting_space = 1;
 	optional bool was_created_in_current_group = 2;
@@ -2258,6 +2392,8 @@ enum MembershipRole {
 	ROLE_INVITEE = 2;
 	ROLE_MEMBER = 3;
 	ROLE_OWNER = 4;
+	ROLE_APP_OWNER = 5;
+	ROLE_MANAGER = 6;
 }
 
 
@@ -2473,7 +2609,7 @@ message WorldItemLite {
 	}
 	optional GroupLite group_lite = 7;
 	//optional GroupGuestAccessSettings group_guest_access_settings = 10;
-	//optional OrganizationInfo organization_info = 11;
+	optional OrganizationInfo organization_info = 11;
 	//repeated GsuiteIntegration gsuite_integration = 12;
 	optional Message message = 13;
 	optional bool is_message_blocked = 25;
@@ -2486,7 +2622,7 @@ message WorldItemLite {
 	}
 	optional ThreadedGroup threaded_group = 15;
 	optional string avatar_url = 16;
-	//repeated ?? space_integration_payloads = 17;
+	repeated SpaceIntegrationPayload space_integration_payloads = 17;
 	//optional GroupIntegrationSettings group_integration_settings = 22;
 	// A space's emoji. Seen live 2026-11-27 in paginated_world: world_items[].18 = [["🚀"]].
 	optional AvatarInfo avatar_info = 18;

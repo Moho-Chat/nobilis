@@ -121,7 +121,7 @@ pub async fn forward(state: &AppState, from: &Buffer, msg_id: &str, to: &Buffer)
     let id: i32 = msg_id.parse().map_err(|_| "that message cannot be forwarded".to_string())?;
     let (handle, source) = peer_for(state, from).await?;
     let (_, target) = peer_for(state, to).await?;
-    let topic = super::topics::topic_of_buffer(to);
+    let topic = super::topics::topic_to_name(to);
     let random_id: i64 = rand::random();
     let updates = handle
         .client
