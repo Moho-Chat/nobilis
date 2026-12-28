@@ -211,97 +211,6 @@ pub fn nonce() -> String {
     (0..24).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    #[test]
-    fn hmac_matches_rfc_4231() {
-        // Test case 1.
-        assert_eq!(
-            hex(&hmac_sha256(&[0x0b; 20], b"Hi There")),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
-        // Test case 2 - a key shorter than the block.
-        assert_eq!(
-            hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        // Test case 6 - a key longer than the block, which is hashed first.
-        assert_eq!(
-            hex(&hmac_sha256(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First")),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
-    }
-
-    /// RFC 7677's worked example, end to end.
-    #[test]
-    fn scram_matches_rfc_7677() {
-        let mut scram = Scram::new("user", "pencil", "rOprNGfwEbeRWgbNEkqO");
-        assert_eq!(scram.client_first(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
-
-        let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
-        let client_final = scram.client_final(server_first).unwrap();
-        assert_eq!(
-            client_final,
-            "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
-        );
-
-        scram.verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=").unwrap();
-    }
-
-    #[test]
-    fn a_server_that_cannot_prove_itself_is_refused() {
-        let mut scram = Scram::new("user", "pencil", "rOprNGfwEbeRWgbNEkqO");
-        scram
-            .client_final("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
-            .unwrap();
-        // One byte different from the real signature.
-        let err = scram.verify("v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=").unwrap_err();
-        assert!(err.to_string().contains("could not prove"), "{err}");
-    }
-
-    #[test]
-    fn refuses_a_nonce_that_is_not_ours_extended() {
-        let mut scram = Scram::new("user", "pencil", "ourOwnNonce");
-        let err = scram.client_final("r=somebodyElsesNonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096").unwrap_err();
-        assert!(err.to_string().contains("does not extend ours"), "{err}");
-    }
-
-    #[test]
-    fn refuses_an_iteration_count_that_stretches_nothing() {
-        let mut scram = Scram::new("user", "pencil", "n");
-        let err = scram.client_final("r=n2,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1").unwrap_err();
-        assert!(err.to_string().contains("too few"), "{err}");
-    }
-
-    #[test]
-    fn passes_the_servers_own_refusal_through() {
-        let mut scram = Scram::new("user", "pencil", "n");
-        let err = scram.client_final("e=unknown-user").unwrap_err();
-        assert!(err.to_string().contains("unknown-user"), "{err}");
-    }
-
-    #[test]
-    fn escapes_the_separators_a_username_may_contain() {
-        let scram = Scram::new("a,b=c", "pw", "nonce");
-        assert_eq!(scram.client_first(), "n,,n=a=2Cb=3Dc,r=nonce");
-    }
-
-    #[test]
-    fn a_nonce_is_fresh_and_safe_to_put_in_a_message() {
-        let a = nonce();
-        let b = nonce();
-        assert_ne!(a, b);
-        assert!(!a.contains(','), "a comma would end the field early");
-        assert_eq!(a.len(), 24);
-    }
-}
-
 /// Registers with SASL, saying whether the account actually authenticated.
 ///
 /// `false` means the server does not offer SASL and registration finished the
@@ -578,4 +487,95 @@ pub(super) fn decode_challenge(payload: &str) -> Result<String> {
         .decode(payload)
         .map_err(|e| anyhow!("server's SASL challenge is not base64: {e}"))?;
     String::from_utf8(bytes).map_err(|e| anyhow!("server's SASL challenge is not text: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn hmac_matches_rfc_4231() {
+        // Test case 1.
+        assert_eq!(
+            hex(&hmac_sha256(&[0x0b; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Test case 2 - a key shorter than the block.
+        assert_eq!(
+            hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Test case 6 - a key longer than the block, which is hashed first.
+        assert_eq!(
+            hex(&hmac_sha256(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First")),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    /// RFC 7677's worked example, end to end.
+    #[test]
+    fn scram_matches_rfc_7677() {
+        let mut scram = Scram::new("user", "pencil", "rOprNGfwEbeRWgbNEkqO");
+        assert_eq!(scram.client_first(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
+
+        let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        let client_final = scram.client_final(server_first).unwrap();
+        assert_eq!(
+            client_final,
+            "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+        );
+
+        scram.verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=").unwrap();
+    }
+
+    #[test]
+    fn a_server_that_cannot_prove_itself_is_refused() {
+        let mut scram = Scram::new("user", "pencil", "rOprNGfwEbeRWgbNEkqO");
+        scram
+            .client_final("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+            .unwrap();
+        // One byte different from the real signature.
+        let err = scram.verify("v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=").unwrap_err();
+        assert!(err.to_string().contains("could not prove"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_nonce_that_is_not_ours_extended() {
+        let mut scram = Scram::new("user", "pencil", "ourOwnNonce");
+        let err = scram.client_final("r=somebodyElsesNonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096").unwrap_err();
+        assert!(err.to_string().contains("does not extend ours"), "{err}");
+    }
+
+    #[test]
+    fn refuses_an_iteration_count_that_stretches_nothing() {
+        let mut scram = Scram::new("user", "pencil", "n");
+        let err = scram.client_final("r=n2,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1").unwrap_err();
+        assert!(err.to_string().contains("too few"), "{err}");
+    }
+
+    #[test]
+    fn passes_the_servers_own_refusal_through() {
+        let mut scram = Scram::new("user", "pencil", "n");
+        let err = scram.client_final("e=unknown-user").unwrap_err();
+        assert!(err.to_string().contains("unknown-user"), "{err}");
+    }
+
+    #[test]
+    fn escapes_the_separators_a_username_may_contain() {
+        let scram = Scram::new("a,b=c", "pw", "nonce");
+        assert_eq!(scram.client_first(), "n,,n=a=2Cb=3Dc,r=nonce");
+    }
+
+    #[test]
+    fn a_nonce_is_fresh_and_safe_to_put_in_a_message() {
+        let a = nonce();
+        let b = nonce();
+        assert_ne!(a, b);
+        assert!(!a.contains(','), "a comma would end the field early");
+        assert_eq!(a.len(), 24);
+    }
 }

@@ -602,7 +602,7 @@ impl Drive<'_> {
                     }
                 }
                 Some("PlayerClient.NotifyFriendNicknameChanged#1") => {
-                    if let Some(account) = packet.body.as_slice().first().and(Some(&packet.body)).and_then(|b| decode_nickname_changed(b)) {
+                    if let Some(account) = packet.body.first().and(Some(&packet.body)).and_then(|b| decode_nickname_changed(b)) {
                         if self.roster.set_nickname(account.0, account.1.as_deref()) {
                             self.shown.publish(self.state, &self.roster);
                         }

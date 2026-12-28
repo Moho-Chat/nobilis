@@ -70,7 +70,7 @@ pub fn unlinked_words(days_away: Option<i64>) -> String {
 
 /// Whole days since `then` (seconds since the epoch), `None` when it was never.
 pub fn days_since(then: i64, now: i64) -> Option<i64> {
-    (then > 0 && now >= then).then(|| (now - then) / 86_400)
+    (then > 0 && now >= then).then_some(now.saturating_sub(then) / 86_400)
 }
 
 fn now_seconds() -> i64 {
