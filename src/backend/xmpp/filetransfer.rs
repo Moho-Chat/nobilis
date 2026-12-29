@@ -68,7 +68,7 @@ pub struct Transfer {
 pub fn read_file(file: &Element) -> FileDesc {
     let text = |n: &str| file.children().find(|c| c.name() == n).map(|c| c.text().trim().to_string()).unwrap_or_default();
     FileDesc {
-        name: sanitise(&text("name")),
+        name: crate::backend::irc::dcc::defused(sanitise(&text("name"))),
         size: text("size").parse().unwrap_or(0),
         media_type: text("media-type"),
         hash: file.children().find(|c| c.is("hash", HASHES)).and_then(|h| Some((h.attr("algo")?.to_string(), h.text().trim().to_string()))),
@@ -452,6 +452,8 @@ mod tests {
         assert_eq!((d.name.as_str(), d.size, d.media_type.as_str()), ("bashrc", 6144, "text/plain"));
         assert_eq!(d.hash, Some(("sha-256".into(), "abc=".into())));
         assert_eq!(sanitise(""), "file");
+        let url = Element::from_str("<file xmlns='urn:xmpp:jingle:apps:file-transfer:5'><name>a.url</name></file>").unwrap();
+        assert_eq!(read_file(&url).name, "a.url.download");
         // Finding D4: a second stream, a device, or an ending turned round to look like another.
         assert_eq!(sanitise("report.txt:run.exe"), "run.exe");
         assert_eq!(sanitise("NUL.txt"), "_NUL.txt");

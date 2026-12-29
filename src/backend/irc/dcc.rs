@@ -172,8 +172,8 @@ fn parse_send(args: &str) -> Option<DccSend> {
     let token = fields.get(3).map(|t| t.to_string());
 
     Some(DccSend {
-        file_name: safe_file_name(&raw_name),
-        raw_name,
+        file_name: defused(safe_file_name(&raw_name)),
+        raw_name: shown(&raw_name),
         addr,
         port,
         size,
@@ -246,6 +246,7 @@ pub fn safe_file_name(raw: &str) -> String {
 
     let cleaned: String = base
         .chars()
+        .filter(|c| !crate::files::draws_as_nothing(*c))
         .map(|c| {
             if "<>:\"/\\|?*".contains(c) || c.is_control() || crate::files::reorders_text(c) {
                 '_'
@@ -270,6 +271,33 @@ pub fn safe_file_name(raw: &str) -> String {
         return "download".to_string();
     }
     capped
+}
+
+/// The kinds of file Windows Explorer reads by itself, on showing the folder
+/// they are in: an icon or a location in one is fetched without it being opened.
+const EXPLORER_ENDINGS: &[&str] =
+    &["url", "scf", "lnk", "library-ms", "searchconnector-ms", "search-ms", "website", "theme", "themepack", "deskthemepack"];
+const EXPLORER_NAMES: &[&str] = &["desktop.ini", "autorun.inf"];
+
+/// A safe name for a file that is arriving: one Explorer would read by itself
+/// gets an ending that means nothing.
+pub fn defused(name: String) -> String {
+    let ending = name.rsplit_once('.').map(|(_, end)| end);
+    let read = ending.is_some_and(|end| EXPLORER_ENDINGS.iter().any(|e| end.eq_ignore_ascii_case(e)))
+        || EXPLORER_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n));
+    if read {
+        format!("{name}.download")
+    } else {
+        name
+    }
+}
+
+/// What they called it, as it may be shown: in the order it is written, with
+/// nothing in it that cannot be seen.
+fn shown(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !crate::files::reorders_text(*c) && !crate::files::draws_as_nothing(*c))
+        .collect()
 }
 
 /// Shortens a long name while keeping what it is a file of.
@@ -2707,6 +2735,24 @@ mod parse_tests {
         offer.port = 5000;
         offer.token = None;
         assert_eq!(resume_request(&offer, 40), "\u{1}DCC RESUME \"f.bin\" 5000 40\u{1}");
+    }
+
+    #[test]
+    fn a_name_is_shown_as_it_is_written_and_hides_nothing() {
+        let s = send("\u{1}DCC SEND photo\u{202e}gpj\u{200b}.exe 3232235777 5000 1\u{1}");
+        assert_eq!(s.raw_name, "photogpj.exe");
+        assert_eq!(s.file_name, "photo_gpj.exe");
+        assert_eq!(send("\u{1}DCC SEND NUL\u{feff}.txt 3232235777 5000 1\u{1}").file_name, "_NUL.txt");
+        assert_eq!(send("\u{1}DCC SEND \"NUL .txt\" 3232235777 5000 1\u{1}").file_name, "_NUL .txt");
+    }
+
+    #[test]
+    fn a_name_explorer_would_read_by_itself_is_defused() {
+        for name in ["a.url", "a.SCF", "a.library-ms", "a.lnk", "a.theme", "Desktop.ini", "autorun.inf"] {
+            let s = send(&format!("\u{1}DCC SEND {name} 3232235777 5000 1\u{1}"));
+            assert_eq!(s.file_name, format!("{name}.download"));
+        }
+        assert_eq!(send("\u{1}DCC SEND settings.ini 3232235777 5000 1\u{1}").file_name, "settings.ini");
     }
 
     #[test]

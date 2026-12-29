@@ -42,6 +42,13 @@ pub fn reorders_text(c: char) -> bool {
     matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// Whether a character draws as nothing, so that two names that read the same are not, or one hides a word. The zero
+/// width joiners are not among them: emoji and several scripts are written with them.
+pub fn draws_as_nothing(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}' | '\u{2028}' | '\u{2029}'
+        | '\u{2060}'..='\u{2064}' | '\u{206a}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
 /// Whether a name is one plain file name on every system: no separator, no drive or alternate stream, no `..`, no
 /// device, nothing hidden, nothing Windows would trim, and nothing that means something in an address (`%`, `#`, `?`),
 /// so that a name cannot turn into another one where it is read as a URL.
