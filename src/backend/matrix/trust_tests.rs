@@ -804,3 +804,28 @@ async fn a_store_made_by_0_19_1_opens_with_everything_in_it() {
     // The Olm sessions too: nobody has to be claimed a new key for.
     assert!(machine.get_missing_sessions([&*alice, &*bob].into_iter()).await.unwrap().is_none());
 }
+
+/// Signing in again over an account that is signed in, and the homeserver says no: the account is as it was.
+#[tokio::test]
+async fn a_sign_in_that_fails_leaves_the_account_its_device() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let _ = tcp.read(&mut [0u8; 16384]).await;
+            let body = r#"{"errcode":"M_FORBIDDEN","error":"Invalid password"}"#;
+            let _ = tcp.write_all(format!("HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        }
+    });
+    let state = crate::backend::kick::testkit::simulated_daemon(&format!("matrix-again-{}", uuid::Uuid::new_v4()));
+    let mut account = config(&Homeserver::start().await, ALICE, "MOHO");
+    account.homeserver_url = url.clone();
+    let id = state.accounts.add_matrix(account.clone()).unwrap().account_id();
+    assert!(super::auth::try_login(&state, "1", &url, ALICE, "wrong", crate::net::route::SignInRoute::capture("matrix", false, false)).await.is_err());
+    let now = state.accounts.get_matrix(&id).unwrap();
+    assert_eq!((now.device_id, now.access_token, now.password), (account.device_id, account.access_token, account.password));
+
+    // One that never signed in is kept to be corrected, as before.
+    assert!(super::auth::try_login(&state, "2", &url, MALLORY, "wrong", crate::net::route::SignInRoute::capture("matrix", false, false)).await.is_err());
+    assert_eq!(state.accounts.get_matrix(&format!("matrix:{MALLORY}")).unwrap().password, "wrong");
+}

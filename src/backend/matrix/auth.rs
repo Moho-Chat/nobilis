@@ -813,7 +813,12 @@ pub(super) async fn try_login(state: &AppState, login_id: &str, homeserver_url: 
         display_name: None,
             rtc_focus_url: None,
         };
-    state.accounts.add_matrix(pending.clone())?;
+    // Not over an account that is signed in, though: its device and its token
+    // are what it goes on with if this comes to nothing (#372).
+    let has_a_device = state.accounts.get_matrix(&pending.account_id()).is_some_and(|a| !a.device_id.is_empty());
+    if !has_a_device {
+        state.accounts.add_matrix(pending.clone())?;
+    }
 
     let login = auth::login_routed(homeserver_url, username, password, None, routed).await.context("logging in")?;
     route.mark_token(&login.access_token);

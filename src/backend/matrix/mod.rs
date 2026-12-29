@@ -77,6 +77,7 @@ pub use auth::*;
 pub use qrlogin::{confirm_check_code, start_qr_login};
 pub mod backup;
 pub mod crypto;
+mod cryptostore;
 pub mod http;
 pub mod markup;
 pub mod moderation;

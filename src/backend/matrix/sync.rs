@@ -66,6 +66,13 @@ pub(super) async fn run_with_retry(state: &AppState, config: &MatrixAccountConfi
         };
         let detail = match result {
             Ok(Ok(())) => "sync loop ended".to_string(),
+            // This device's keys are not to be used, or are gone: said, not retried for ever.
+            Ok(Err(e)) if e.downcast_ref::<crate::atrest::Refused>().is_some() => {
+                let words = e.downcast_ref::<crate::atrest::Refused>().map(ToString::to_string).unwrap_or_default();
+                tracing::error!("matrix[{account_id}]: stopped: {e:#}");
+                state.runtime.set_conn_state(state, account_id, ConnState::AuthFailed, Some(&words));
+                return;
+            }
             Ok(Err(e)) => {
                 // The whole chain, not just the outermost context. This said
                 // "sync request failed" and nothing else for every failure
