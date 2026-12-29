@@ -1351,8 +1351,8 @@ mod tests {
     use std::collections::HashSet;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
-    async fn a_server_is_still_found_after_its_channel_and_itself_are_renamed() {
+    #[test]
+    fn a_server_is_still_found_after_its_channel_and_itself_are_renamed() {
         use crate::rpc::methods::{dispatch, server_asked_about};
         let state = crate::backend::kick::testkit::simulated_daemon("server-asked-about");
         let (account, group) = ("discord:7", "discord:7|guild:42");
@@ -1380,11 +1380,11 @@ mod tests {
         // It is the account that is missing here, and not the server's name.
         let ask = |p: Value| {
             let state = state.clone();
-            async move { dispatch(&state, "discordManage", &p, &Default::default()).await.1.unwrap_or_default() }
+            crate::backend::kick::testkit::on_the_daemons_runtime(async move { dispatch(&state, "discordManage", &p, &Default::default()).await.1.unwrap_or_default() })
         };
-        assert_eq!(ask(json!({ "groupId": group, "action": "overview" })).await, "account not connected");
+        assert_eq!(ask(json!({ "groupId": group, "action": "overview" })), "account not connected");
         for wrong in ["discord:7|guild:", "discord:7|guild:../users", "discord:7", "stoat:7|guild:42", ""] {
-            let said = ask(json!({ "groupId": wrong, "action": "overview" })).await;
+            let said = ask(json!({ "groupId": wrong, "action": "overview" }));
             assert!(said.contains("groupId") || said.contains("not a Discord server"), "{wrong}: {said}");
         }
     }

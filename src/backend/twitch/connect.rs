@@ -1567,84 +1567,88 @@ mod tests {
         assert!(seen2.lock().unwrap().is_empty(), "the follows are not read again");
     }
 
-    #[tokio::test]
-    async fn sending_in_an_idle_twitch_channel_connects_first_then_sends_once() {
-        let state = testkit::simulated_daemon("twitch-send-on-idle");
-        state
-            .accounts
-            .add_twitch(TwitchAccountConfig {
-                login: "someone".into(),
-                user_id: "42".into(),
-                access_token: "tok".into(),
-                refresh_token: "r".into(),
-                expires_at: chrono::Utc::now().timestamp() + 10_000,
-                channels: vec!["xqc".into()],
-                followed_synced: true,
-                ..Default::default()
-            })
-            .unwrap();
-        let got = Arc::new(Mutex::new(Vec::new()));
-        let url = fake_twitch(Fake { exists: vec!["xqc"], got: got.clone(), ..Default::default() }).await;
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        state.runtime.set_twitch_sender("twitch:someone", tx);
-        let (s, id) = (state.clone(), "twitch:someone");
-        let task = tokio::spawn(async move { session(&s, id, &mut rx, &url, "http://127.0.0.1:9", quick()).await });
+    #[test]
+    fn sending_in_an_idle_twitch_channel_connects_first_then_sends_once() {
+        testkit::on_the_daemons_runtime(async {
+            let state = testkit::simulated_daemon("twitch-send-on-idle");
+            state
+                .accounts
+                .add_twitch(TwitchAccountConfig {
+                    login: "someone".into(),
+                    user_id: "42".into(),
+                    access_token: "tok".into(),
+                    refresh_token: "r".into(),
+                    expires_at: chrono::Utc::now().timestamp() + 10_000,
+                    channels: vec!["xqc".into()],
+                    followed_synced: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let url = fake_twitch(Fake { exists: vec!["xqc"], got: got.clone(), ..Default::default() }).await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            state.runtime.set_twitch_sender("twitch:someone", tx);
+            let (s, id) = (state.clone(), "twitch:someone");
+            let task = tokio::spawn(async move { session(&s, id, &mut rx, &url, "http://127.0.0.1:9", quick()).await });
 
-        // Wait for welcome; xqc must start Idle without sending JOIN.
-        for _ in 0..100 {
-            if state.runtime.get_buffer("twitch:someone|xqc").is_some() {
-                break;
+            // Wait for welcome; xqc must start Idle without sending JOIN.
+            for _ in 0..100 {
+                if state.runtime.get_buffer("twitch:someone|xqc").is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(state.runtime.channel_state_of("twitch:someone|xqc"), Some(crate::model::ChannelState::Idle));
-        assert!(!got.lock().unwrap().iter().any(|l| l == "JOIN #xqc"));
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(state.runtime.channel_state_of("twitch:someone|xqc"), Some(crate::model::ChannelState::Idle));
+            assert!(!got.lock().unwrap().iter().any(|l| l == "JOIN #xqc"));
 
-        // Sending via sendMessage connects first, then sends once.
-        let subs: crate::rpc::Subscriptions = Default::default();
-        let (_, err) = crate::rpc::methods::dispatch(
-            &state,
-            "sendMessage",
-            &serde_json::json!({ "bufferId": "twitch:someone|xqc", "body": "hello from idle" }),
-            &subs,
-        )
-        .await;
-        assert!(err.is_none(), "sendMessage failed: {err:?}");
-        for _ in 0..100 {
-            if got.lock().unwrap().iter().any(|l| l == "PRIVMSG #xqc :hello from idle") {
-                break;
+            // Sending via sendMessage connects first, then sends once.
+            let subs: crate::rpc::Subscriptions = Default::default();
+            let (_, err) = crate::rpc::methods::dispatch(
+                &state,
+                "sendMessage",
+                &serde_json::json!({ "bufferId": "twitch:someone|xqc", "body": "hello from idle" }),
+                &subs,
+            )
+            .await;
+            assert!(err.is_none(), "sendMessage failed: {err:?}");
+            for _ in 0..100 {
+                if got.lock().unwrap().iter().any(|l| l == "PRIVMSG #xqc :hello from idle") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let sent = got.lock().unwrap().clone();
-        assert_eq!(sent.iter().filter(|l| l.as_str() == "JOIN #xqc").count(), 1);
-        assert_eq!(sent.iter().filter(|l| l.as_str() == "PRIVMSG #xqc :hello from idle").count(), 1);
-        assert_eq!(state.runtime.channel_state_of("twitch:someone|xqc"), Some(crate::model::ChannelState::Connected));
-        task.abort();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let sent = got.lock().unwrap().clone();
+            assert_eq!(sent.iter().filter(|l| l.as_str() == "JOIN #xqc").count(), 1);
+            assert_eq!(sent.iter().filter(|l| l.as_str() == "PRIVMSG #xqc :hello from idle").count(), 1);
+            assert_eq!(state.runtime.channel_state_of("twitch:someone|xqc"), Some(crate::model::ChannelState::Connected));
+            task.abort();
+        });
     }
 
-    #[tokio::test]
-    async fn a_whisper_is_sent_without_joining_a_channel_named_after_the_person() {
-        let state = testkit::simulated_daemon("twitch-whisper");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        state.runtime.set_twitch_sender("twitch:someone", tx);
-        let whispers = state.runtime.ensure_buffer(&state, "twitch:someone", "@wren", "dm");
-        let twitch = tokio::spawn(async move {
-            match rx.recv().await {
-                Some(Command::Act { action: crate::backend::twitch::moderation::Action::Whisper { to, text }, respond, .. }) => {
-                    let _ = respond.send(Ok(String::new()));
-                    Some((to, text))
+    #[test]
+    fn a_whisper_is_sent_without_joining_a_channel_named_after_the_person() {
+        testkit::on_the_daemons_runtime(async {
+            let state = testkit::simulated_daemon("twitch-whisper");
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            state.runtime.set_twitch_sender("twitch:someone", tx);
+            let whispers = state.runtime.ensure_buffer(&state, "twitch:someone", "@wren", "dm");
+            let twitch = tokio::spawn(async move {
+                match rx.recv().await {
+                    Some(Command::Act { action: crate::backend::twitch::moderation::Action::Whisper { to, text }, respond, .. }) => {
+                        let _ = respond.send(Ok(String::new()));
+                        Some((to, text))
+                    }
+                    // Anything else, such as joining `@wren`, is not a whisper.
+                    _ => None,
                 }
-                // Anything else, such as joining `@wren`, is not a whisper.
-                _ => None,
-            }
+            });
+            let subs: crate::rpc::Subscriptions = Default::default();
+            let params = serde_json::json!({ "bufferId": whispers.id, "body": "psst" });
+            let (_, err) = crate::rpc::methods::dispatch(&state, "sendMessage", &params, &subs).await;
+            assert_eq!(err, None);
+            assert_eq!(twitch.await.unwrap(), Some(("wren".to_string(), "psst".to_string())));
         });
-        let subs: crate::rpc::Subscriptions = Default::default();
-        let params = serde_json::json!({ "bufferId": whispers.id, "body": "psst" });
-        let (_, err) = crate::rpc::methods::dispatch(&state, "sendMessage", &params, &subs).await;
-        assert_eq!(err, None);
-        assert_eq!(twitch.await.unwrap(), Some(("wren".to_string(), "psst".to_string())));
     }
 }

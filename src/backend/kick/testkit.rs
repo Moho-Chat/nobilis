@@ -37,6 +37,19 @@ pub(crate) fn simulated_daemon(name: &str) -> AppState {
     }
 }
 
+/// Runs a test that makes requests on a thread of the daemon's own runtime.
+///
+/// Tests are built unoptimized, where answering a request takes more stack than a test's own thread has
+/// (see `RUNTIME_THREAD_STACK`). Spawned, because `block_on` alone would poll on that thread.
+pub(crate) fn on_the_daemons_runtime<F>(test: F) -> F::Output
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let rt = crate::runtime().expect("runtime");
+    rt.block_on(rt.spawn(test)).expect("the test's task")
+}
+
 /// The messages a channel's buffer holds, oldest first.
 pub(super) fn lines(state: &AppState, slug: &str) -> Vec<String> {
     state
