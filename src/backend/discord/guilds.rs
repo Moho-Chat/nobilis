@@ -601,6 +601,27 @@ pub(super) fn can_send_in_channel(is_owner: bool, guild_id: &str, roles: &[Value
     channel_permissions(is_owner, guild_id, roles, member_role_ids, user_id, channel) & PERM_SEND_MESSAGES != 0
 }
 
+/// Gives a channel's conversation its new name, after the channel or its server got one, with what was said in it. A
+/// window that has it open follows it there.
+pub(super) fn rename_channel(state: &AppState, account_id: &str, channel_id: &str, old_name: &str, new_name: &str) {
+    let (old_id, new_id) = (crate::model::buffer_id(account_id, old_name), crate::model::buffer_id(account_id, new_name));
+    // Discord lets channels share a name, and here they then share a conversation: one that is another channel's by now
+    // is left alone, and what was said in this one is not put among another's.
+    if old_name == new_name || state.runtime.get_discord_channel(&old_id).is_some_and(|c| c != channel_id) {
+        return;
+    }
+    if state.runtime.get_buffer(&new_id).is_some() {
+        state.runtime.remove_buffer(state, &old_id);
+        return;
+    }
+    // Known before the window hears of the new name, as it asks for the conversation at once.
+    state.runtime.set_discord_channel(state, &new_id, channel_id);
+    if let Some(guild) = state.runtime.get_discord_guild(&old_id) {
+        state.runtime.set_discord_guild(&new_id, &guild);
+    }
+    state.runtime.rename_buffer(state, account_id, old_name, new_name, "channel");
+}
+
 /// Keeps a guild's cached `channels` array in sync with a live `CHANNEL_CREATE`
 /// or `CHANNEL_UPDATE` dispatch, replacing the channel with the same id or
 /// appending it when new.
@@ -884,7 +905,7 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
                 super::send_guard::set_permission(state, &account_id, &buf.id, read_only);
                 continue;
             }
-            state.runtime.remove_buffer(state, &crate::model::buffer_id(&account_id, &old_name));
+            rename_channel(state, &account_id, channel_id, &old_name, &name);
             channel_map.remove(channel_id);
         }
         let buf = state.runtime.ensure_buffer(state, &account_id, &name, "channel");
@@ -942,6 +963,9 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
         // threads - so it is not backfilled, and what can be said in it is said in
         // a post.
         let name = format!("{guild_name}/#{chan_name}");
+        if let Some((old_name, _)) = channel_map.get(channel_id) {
+            rename_channel(state, &account_id, channel_id, old_name, &name);
+        }
         let buf = state.runtime.ensure_buffer(state, &account_id, &name, "channel");
         state.runtime.set_discord_channel(state, &buf.id, channel_id);
         state.runtime.set_discord_guild(&buf.id, guild_id);
@@ -1518,6 +1542,60 @@ pub async fn leave_guild(state: &AppState, account_id: &str, guild_id: &str) -> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_renamed_channel_and_server_keep_what_was_said_and_stay_open() {
+        let state = crate::backend::kick::testkit::simulated_daemon("discord-renames");
+        let config = DiscordAccountConfig { user_id: "7".into(), ..Default::default() };
+        let account = config.account_id();
+        let guild = |server: &str, talk: &str, forum: &str| {
+            json!({
+                "id": "42", "name": server, "owner_id": "7",
+                "roles": [{ "id": "42", "permissions": "0" }],
+                "members": [{ "user": { "id": "7" }, "roles": [] }],
+                "channels": [
+                    { "id": "1", "type": 0, "name": talk, "position": 0 },
+                    { "id": "2", "type": 0, "name": "other", "position": 1 },
+                    { "id": "3", "type": 15, "name": forum, "position": 2 },
+                ],
+            })
+        };
+        let names = || {
+            let mut all: Vec<String> = state.runtime.list_buffers().into_iter().map(|b| b.name).collect();
+            all.sort();
+            all
+        };
+        let of = |name: &str| crate::model::buffer_id(&account, name);
+        super::super::send_guard::asked_before(&account, "42");
+        let mut map = HashMap::new();
+        register_guild_channels(&state, &config, &guild("Harbour", "general", "help"), &mut map).await;
+        assert_eq!(names(), ["Harbour/#general", "Harbour/#help", "Harbour/#other"]);
+        let said = |name: &str| state.store.has_messages(&of(name)).unwrap();
+        let general = of("Harbour/#general");
+        state.store.append_message(&general, "m1", "someone", "hello", 1, false, false, "chat", None, &[], false, None, &[], &[], None, None, "channel", None, &[]).unwrap();
+
+        let mut events = state.events.subscribe();
+        register_guild_channels(&state, &config, &guild("Harbour", "lobby", "help"), &mut map).await;
+        assert_eq!(names(), ["Harbour/#help", "Harbour/#lobby", "Harbour/#other"]);
+        assert!(said("Harbour/#lobby") && !said("Harbour/#general"));
+        let mut followed = false;
+        while let Ok(e) = events.try_recv() {
+            followed |= format!("{e:?}").contains("bufferRenamed");
+        }
+        assert!(followed, "an open window is told where it went");
+
+        // The server's own name is in every one of them, a forum's too.
+        register_guild_channels(&state, &config, &guild("Harbour FM", "lobby", "questions"), &mut map).await;
+        assert_eq!(names(), ["Harbour FM/#lobby", "Harbour FM/#other", "Harbour FM/#questions"]);
+        assert!(said("Harbour FM/#lobby"));
+        assert_eq!(state.runtime.get_discord_channel(&of("Harbour FM/#lobby")).as_deref(), Some("1"));
+        assert_eq!(state.runtime.get_discord_guild(&of("Harbour FM/#lobby")).as_deref(), Some("42"));
+
+        // Another channel has the name already: what was said here is not put among what was said there.
+        rename_channel(&state, &account, "1", "Harbour FM/#lobby", "Harbour FM/#other");
+        assert_eq!(names(), ["Harbour FM/#other", "Harbour FM/#questions"]);
+        assert!(!said("Harbour FM/#other"));
+    }
 
     /// A member update arrives for a nickname as readily as for a role, and
     /// only one of those changes what may be read.

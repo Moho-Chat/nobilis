@@ -423,6 +423,12 @@ pub(super) fn open_guild(state: &AppState, config: &DiscordAccountConfig, guild:
     }
 }
 
+/// As if Discord had been asked already whether the account spoke there: a test asks it nothing.
+#[cfg(test)]
+pub(super) fn asked_before(account: &str, guild: &str) {
+    with(|g| g.checked.insert((account.to_string(), guild.to_string())));
+}
+
 /// An account has said something in a server: it has spoken there.
 pub(super) fn spoke_in_guild(state: &AppState, account: &str, guild: &str) {
     let changed = with(|g| {

@@ -1052,14 +1052,14 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                             _ => vec![d.clone()],
                         };
                         // A rename is a new name, and a buffer's identity is
-                        // its name - so the old one goes first or both would
-                        // sit in the list.
+                        // its name - so the old one becomes the new one, or
+                        // both would sit in the list.
                         if t == "THREAD_UPDATE" {
                             if let Some(id) = d["id"].as_str() {
                                 if let Some((old_name, _)) = channel_map.get(id).cloned() {
                                     let renamed = d["name"].as_str().map(|n| format!("{}/#{n}", guild["name"].as_str().unwrap_or("guild")));
-                                    if renamed.as_deref() != Some(old_name.as_str()) {
-                                        state.runtime.remove_buffer(state, &crate::model::buffer_id(&account_id, &old_name));
+                                    if let Some(name) = renamed.filter(|n| *n != old_name) {
+                                        super::guilds::rename_channel(state, &account_id, id, &old_name, &name);
                                         channel_map.remove(id);
                                     }
                                 }
@@ -1098,10 +1098,9 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                                 upsert_guild_channel(guild, d.clone());
                                 let updated = guild.clone();
                                 persist.channel_upsert(guild_id, d);
-                                // A rename has to drop the old buffer first:
-                                // the buffer's identity is its name, so the
-                                // new one would otherwise appear alongside
-                                // the old rather than replace it.
+                                // A rename moves the conversation, below, as
+                                // its guild is registered again: its identity
+                                // is its name.
                                 if let Some((old_name, _)) = channel_map.get(channel_id).cloned() {
                                     let new_name = d["name"].as_str().map(|n| format!("{}/#{n}", updated["name"].as_str().unwrap_or("guild")));
                                     if new_name.as_deref() == Some(old_name.as_str()) {
@@ -1121,9 +1120,6 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                                         if !structure_changed {
                                             continue;
                                         }
-                                    } else {
-                                        state.runtime.remove_buffer(state, &crate::model::buffer_id(&account_id, &old_name));
-                                        channel_map.remove(channel_id);
                                     }
                                 }
                                 let visible = register_guild_channels(state, config, &updated, channel_map).await;
