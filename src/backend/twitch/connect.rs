@@ -1624,4 +1624,27 @@ mod tests {
         assert_eq!(state.runtime.channel_state_of("twitch:someone|xqc"), Some(crate::model::ChannelState::Connected));
         task.abort();
     }
+
+    #[tokio::test]
+    async fn a_whisper_is_sent_without_joining_a_channel_named_after_the_person() {
+        let state = testkit::simulated_daemon("twitch-whisper");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state.runtime.set_twitch_sender("twitch:someone", tx);
+        let whispers = state.runtime.ensure_buffer(&state, "twitch:someone", "@wren", "dm");
+        let twitch = tokio::spawn(async move {
+            match rx.recv().await {
+                Some(Command::Act { action: crate::backend::twitch::moderation::Action::Whisper { to, text }, respond, .. }) => {
+                    let _ = respond.send(Ok(String::new()));
+                    Some((to, text))
+                }
+                // Anything else, such as joining `@wren`, is not a whisper.
+                _ => None,
+            }
+        });
+        let subs: crate::rpc::Subscriptions = Default::default();
+        let params = serde_json::json!({ "bufferId": whispers.id, "body": "psst" });
+        let (_, err) = crate::rpc::methods::dispatch(&state, "sendMessage", &params, &subs).await;
+        assert_eq!(err, None);
+        assert_eq!(twitch.await.unwrap(), Some(("wren".to_string(), "psst".to_string())));
+    }
 }

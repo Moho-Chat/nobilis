@@ -5166,22 +5166,7 @@ pub async fn dispatch_for_client(
                     };
                     // A whisper is a conversation of its own and is sent by the official API.
                     if buffer.kind == "dm" {
-                        // Sending in an idle or not-yet-connected Twitch channel connects
-                    // it first, then sends once; an error is returned if it cannot.
-                    state.runtime.demand_touch_for_send(state, buffer_id);
-                    if state.runtime.channel_state_of(buffer_id) != Some(crate::model::ChannelState::Connected) {
-                        let (reply, answer) = tokio::sync::oneshot::channel();
-                        if sender.send(backend::twitch::Command::Connect(buffer.name.clone(), Some(reply))).is_err() {
-                            return (None, Some("that Twitch account is not connected".to_string()));
-                        }
-                        match tokio::time::timeout(std::time::Duration::from_secs(30), answer).await {
-                            Ok(Ok(Ok(()))) => {}
-                            Ok(Ok(Err(e))) => return (None, Some(e)),
-                            Ok(Err(_)) => return (None, Some("the Twitch connection dropped before the channel connected".to_string())),
-                            Err(_) => return (None, Some("Twitch took too long to connect to that channel".to_string())),
-                        }
-                    }
-                    let (respond, answer) = tokio::sync::oneshot::channel();
+                        let (respond, answer) = tokio::sync::oneshot::channel();
                         let command = backend::twitch::Command::Act {
                             channel: String::new(),
                             action: backend::twitch::moderation::Action::Whisper { to: buffer.name.trim_start_matches('@').to_string(), text: body.to_string() },
