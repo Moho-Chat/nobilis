@@ -18,6 +18,7 @@
 //! subscription check are authenticated, and both fail with the server's own
 //! message rather than being papered over.
 
+use crate::net::body::Bounded as _;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::time::Duration;
@@ -126,7 +127,7 @@ pub async fn playback(http: &reqwest::Client, slug: &str) -> Result<Playback> {
     if !status.is_success() {
         bail!("Kick answered {status} for the stream's address");
     }
-    let body: serde_json::Value = res.json().await.context("unreadable answer")?;
+    let body: serde_json::Value = res.read_json().await.context("unreadable answer")?;
     let url = body["data"].as_str().filter(|u| u.starts_with("https://")).context("Kick sent no address for the stream")?;
     Ok(Playback::of(url))
 }
@@ -384,7 +385,7 @@ async fn channel_as(http: &reqwest::Client, slug: &str, priority: Priority) -> R
         // Kick's own answer, not just the status: a 404 page from something in
         // between is not Kick saying the channel is gone, and this one leads
         // to the channel being taken off the saved list.
-        let body = res.text().await.unwrap_or_default();
+        let body = res.read_text().await.unwrap_or_default();
         if body.contains("Channel not found") {
             return Err(NoSuchChannel(slug).into());
         }
@@ -393,7 +394,7 @@ async fn channel_as(http: &reqwest::Client, slug: &str, priority: Priority) -> R
     if !res.status().is_success() {
         bail!("Kick answered {} for {slug}", res.status());
     }
-    let json: ChannelJson = res.json().await.context("reading Kick's answer about that channel")?;
+    let json: ChannelJson = res.read_json().await.context("reading Kick's answer about that channel")?;
     // `livestream` is null when the channel is offline, which is the honest
     // answer and the one the header draws as "offline" rather than as a blank.
     let live = json.livestream.filter(|l| l.is_live).map(|l| Live {
@@ -559,7 +560,7 @@ pub async fn emotes(http: &reqwest::Client, slug: &str) -> Result<Vec<Emote>> {
     if !res.status().is_success() {
         bail!("Kick answered {} for {slug}'s emotes", res.status());
     }
-    let sets: Vec<EmoteSetJson> = res.json().await.context("reading the channel's emotes")?;
+    let sets: Vec<EmoteSetJson> = res.read_json().await.context("reading the channel's emotes")?;
 
     let mut out = Vec::new();
     for set in sets {
@@ -629,7 +630,7 @@ pub async fn identity(http: &reqwest::Client, token: &str) -> Result<Identity> {
     if !res.status().is_success() {
         bail!("Kick did not accept that sign-in ({})", res.status());
     }
-    let who: Identity = res.json().await.context("reading Kick's answer")?;
+    let who: Identity = res.read_json().await.context("reading Kick's answer")?;
     // An unauthenticated request to this endpoint is answered `{}` with a 200
     // rather than a 401, so "did it parse" is not the same question as "is
     // this signed in" and the empty answer has to be caught here.
@@ -728,7 +729,7 @@ async fn walk_follows(
         if !res.status().is_success() {
             bail!("Kick answered {} for this account's follows", res.status());
         }
-        let body: serde_json::Value = res.json().await.context("reading this account's follows")?;
+        let body: serde_json::Value = res.read_json().await.context("reading this account's follows")?;
         each(&body);
         match next_cursor(&body) {
             // A cursor that has not moved would walk the same page forever.
@@ -1051,7 +1052,7 @@ pub async fn history(
     if !res.status().is_success() {
         bail!("Kick answered {} for that channel's history", res.status());
     }
-    let envelope: HistoryEnvelope = res.json().await.context("reading the channel's history")?;
+    let envelope: HistoryEnvelope = res.read_json().await.context("reading the channel's history")?;
     let page = envelope.data.unwrap_or(HistoryPage { messages: Vec::new(), cursor: None });
     // Kick has sent this as a number and as a string; both mean the same
     // thing to the next request.
@@ -1106,7 +1107,7 @@ pub async fn channel_user(http: &reqwest::Client, token: Option<&str>, slug: &st
     if !res.status().is_success() {
         bail!("Kick answered {} about that viewer", res.status());
     }
-    res.json().await.context("reading Kick's answer")
+    res.read_json().await.context("reading Kick's answer")
 }
 
 /// Follows a channel, or stops.
@@ -1156,7 +1157,7 @@ pub async fn standing(http: &reqwest::Client, token: &str, slug: &str) -> Result
     if !res.status().is_success() {
         bail!("Kick answered {} about this account's standing", res.status());
     }
-    let me: MeJson = res.json().await.context("reading Kick's answer")?;
+    let me: MeJson = res.read_json().await.context("reading Kick's answer")?;
     Ok(Standing {
         // Present-and-not-null rather than truthy: Kick sends the whole
         // subscription object, and its fields are none of this client's
@@ -1267,7 +1268,7 @@ async fn moderate(
         return Ok(());
     }
     let detail = res
-        .json::<serde_json::Value>()
+        .read_json::<serde_json::Value>()
         .await
         .ok()
         .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
@@ -1333,7 +1334,7 @@ pub async fn send_message(
     // Kick explains refusals properly - slow mode, followers-only, a timeout,
     // an expired session - and its sentence is worth far more than "HTTP 403".
     let detail = res
-        .json::<serde_json::Value>()
+        .read_json::<serde_json::Value>()
         .await
         .ok()
         .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
@@ -1729,7 +1730,7 @@ pub async fn poll(http: &reqwest::Client, token: Option<&str>, slug: &str) -> Re
     if !res.status().is_success() {
         bail!("Kick answered {} about this channel's poll", res.status());
     }
-    let body: PollEnvelope = res.json().await.context("reading Kick's answer about the poll")?;
+    let body: PollEnvelope = res.read_json().await.context("reading Kick's answer about the poll")?;
     match body.complaint() {
         // "Poll not found" is the ordinary answer for a channel with nothing
         // running, and not a failure to report.
@@ -1754,7 +1755,7 @@ pub async fn vote_poll(http: &reqwest::Client, token: &str, slug: &str, option_i
     if !res.status().is_success() {
         bail!("Kick would not take that vote ({})", res.status());
     }
-    let body: PollEnvelope = res.json().await.context("reading Kick's answer to the vote")?;
+    let body: PollEnvelope = res.read_json().await.context("reading Kick's answer to the vote")?;
     if let Some((_, said)) = body.complaint() {
         bail!("{said}");
     }
@@ -1913,7 +1914,7 @@ pub async fn pinned_message(http: &reqwest::Client, token: Option<&str>, slug: &
     if !res.status().is_success() {
         bail!("Kick answered {} about the pinned message", res.status());
     }
-    res.json().await.context("reading Kick's answer about the pinned message")
+    res.read_json().await.context("reading Kick's answer about the pinned message")
 }
 
 /// The smallest bet Kick accepts, which its own form enforces.
@@ -1937,7 +1938,7 @@ pub async fn own_user_id(http: &reqwest::Client, token: &str) -> Result<u64> {
     if !res.status().is_success() {
         bail!("Kick answered {} about this account", res.status());
     }
-    let body: serde_json::Value = res.json().await.context("reading Kick's answer")?;
+    let body: serde_json::Value = res.read_json().await.context("reading Kick's answer")?;
     body["id"].as_u64().context("Kick named no id for this account")
 }
 
@@ -1953,7 +1954,7 @@ pub async fn points(http: &reqwest::Client, token: &str, slug: &str) -> Result<i
     if !res.status().is_success() {
         bail!("Kick answered {} about this account's points", res.status());
     }
-    let body: PointsEnvelope = res.json().await.context("reading Kick's answer about points")?;
+    let body: PointsEnvelope = res.read_json().await.context("reading Kick's answer about points")?;
     Ok(body.data.map(|d| d.points as i64).unwrap_or_default())
 }
 
@@ -1984,7 +1985,7 @@ async fn prediction_call(
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(PredictionEnvelope { data: None });
     }
-    let text = res.text().await.context("reading Kick's answer about the prediction")?;
+    let text = res.read_text().await.context("reading Kick's answer about the prediction")?;
     if !status.is_success() {
         // Kick words these well - "not enough points", "prediction is locked"
         // - and its own words beat a status code every time.
@@ -2063,7 +2064,7 @@ pub async fn rewards(http: &reqwest::Client, slug: &str) -> Result<Vec<Reward>> 
     if !res.status().is_success() {
         bail!("Kick answered {} about this channel's rewards", res.status());
     }
-    let body: RewardsEnvelope = res.json().await.context("reading Kick's answer about rewards")?;
+    let body: RewardsEnvelope = res.read_json().await.context("reading Kick's answer about rewards")?;
     Ok(body
         .data
         .into_iter()
@@ -2284,7 +2285,7 @@ pub async fn redeem(http: &reqwest::Client, token: &str, slug: &str, reward_id: 
     if status.is_success() {
         return Ok(());
     }
-    let said = res.text().await.unwrap_or_default();
+    let said = res.read_text().await.unwrap_or_default();
     let reason = serde_json::from_str::<serde_json::Value>(&said)
         .ok()
         .and_then(|v| {

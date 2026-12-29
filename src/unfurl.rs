@@ -16,6 +16,7 @@
 //! Stored on the message as an ordinary embed, so scrollback keeps it and a
 //! window opened tomorrow does not ask again.
 
+use crate::net::body::Bounded as _;
 use crate::model::Embed;
 use crate::state::AppState;
 use std::collections::HashMap;
@@ -208,7 +209,7 @@ async fn describe(state: &AppState, account_id: &str, id: &str) -> Option<Embed>
         if let Ok(response) = client.get(&asked).send().await {
             let status = response.status();
             if status.is_success() {
-                if let Ok(answer) = response.json::<serde_json::Value>().await {
+                if let Ok(answer) = response.read_json::<serde_json::Value>().await {
                     found = Some(parse(&answer, &watch));
                     break;
                 }
@@ -276,7 +277,7 @@ async fn read_page(client: &reqwest::Client, watch: &str) -> Option<Embed> {
     if !response.status().is_success() {
         return None;
     }
-    parse_page(&response.text().await.ok()?, watch)
+    parse_page(&String::from_utf8_lossy(&response.read_bytes(crate::net::body::PAGE).await.ok()?), watch)
 }
 
 /// The JSON string that follows `marker`, decoded.

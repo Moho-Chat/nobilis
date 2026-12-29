@@ -4,6 +4,7 @@
 //! encrypted too - the same picture is either a URL or a URL plus a key, and
 //! the difference reaches all the way down to how it is cached.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// Turns a media event's `content` into an Attachment, carrying across the
@@ -578,7 +579,7 @@ pub(super) async fn http_client_post_bytes(url: &str, access_token: &str, conten
         .await
         .context("upload request failed")?;
     let status = resp.status();
-    let body: Value = resp.json().await.context("invalid JSON response")?;
+    let body: Value = resp.read_json().await.context("invalid JSON response")?;
     if !status.is_success() {
         anyhow::bail!("HTTP {status}: {body}");
     }

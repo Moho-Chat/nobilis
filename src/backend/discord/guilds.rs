@@ -5,6 +5,7 @@
 //! buffer at all, and asking the API per channel would be one request per
 //! channel per connect.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// Makes an invite to a conversation, and returns the link.
@@ -44,10 +45,10 @@ pub async fn create_invite(
     .context("making an invite")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "making an invite"));
     }
-    let answer: Value = resp.json().await.context("reading the invite back")?;
+    let answer: Value = resp.read_json().await.context("reading the invite back")?;
     // The code is what Discord returns; the link is what a person pastes,
     // and building it here means every caller does not have to know the
     // domain. `discord.gg` rather than `discord.com/invite` because that is
@@ -106,7 +107,7 @@ pub async fn member_verification(state: &AppState, account_id: &str, guild_id: &
         .await
         .context("asking Discord for this server's rules")?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = resp.read_text().await.unwrap_or_default();
     if !status.is_success() {
         bail!("{}", discord_error_text(status, &text, "reading this server's rules"));
     }
@@ -156,7 +157,7 @@ pub async fn accept_member_verification(state: &AppState, account_id: &str, guil
     .await
         .context("agreeing to this server's rules")?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = resp.read_text().await.unwrap_or_default();
     if !status.is_success() {
         bail!("{}", discord_error_text(status, &text, "agreeing to this server's rules"));
     }
@@ -362,7 +363,7 @@ async fn fetch_guild_snapshot(config: &DiscordAccountConfig, guild_id: &str) -> 
         if !resp.status().is_success() {
             return None;
         }
-        resp.json::<Value>().await.ok()
+        resp.read_json::<Value>().await.ok()
     };
     let (Some(mut guild), Some(channels), Some(mut me)) = (
         fetch(format!("guilds/{guild_id}")).await,
@@ -498,7 +499,7 @@ pub(super) async fn own_member(config: &DiscordAccountConfig, guild: &Value) -> 
         tracing::debug!("discord: no member object for guild {guild_id}: HTTP {}", resp.status());
         return None;
     }
-    resp.json::<Value>().await.ok()
+    resp.read_json::<Value>().await.ok()
 }
 
 /// Whether this account has joined the guild but cannot speak in it yet.
@@ -1106,7 +1107,7 @@ pub async fn list_threads(state: &AppState, account_id: &str, buffer_id: &str) -
             // archive of, is not a failure worth refusing the whole list for.
             Ok(resp) => {
                 let status = resp.status();
-                let said = resp.text().await.unwrap_or_default();
+                let said = resp.read_text().await.unwrap_or_default();
                 tracing::debug!("discord: the thread list {url} answered {status}: {}", said.chars().take(300).collect::<String>());
                 continue;
             }
@@ -1115,7 +1116,7 @@ pub async fn list_threads(state: &AppState, account_id: &str, buffer_id: &str) -
                 continue;
             }
         };
-        let answer: Value = match resp.json().await {
+        let answer: Value = match resp.read_json().await {
             Ok(answer) => answer,
             Err(_) => continue,
         };
@@ -1318,7 +1319,7 @@ pub async fn moderate_member(
     let resp = request.send_paced().await.context(doing)?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, doing));
     }
     Ok(())
@@ -1342,7 +1343,7 @@ pub async fn set_member_role(
     let resp = request.header("Authorization", &cfg.token).send_paced().await.context(doing)?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, doing));
     }
     Ok(())
@@ -1378,10 +1379,10 @@ pub async fn open_thread(state: &AppState, account_id: &str, buffer_id: &str, th
         .context("opening the thread")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "opening the thread"));
     }
-    let thread: Value = resp.json().await.context("reading the thread")?;
+    let thread: Value = resp.read_json().await.context("reading the thread")?;
 
     // Named and filed the same way the ones that arrive with the guild are,
     // by the same function - so a thread opened by hand and a thread this
@@ -1441,7 +1442,7 @@ pub async fn leave_guild(state: &AppState, account_id: &str, guild_id: &str) -> 
     .context("leaving the server")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("Discord API error {status}: {text}");
     }
     Ok(())

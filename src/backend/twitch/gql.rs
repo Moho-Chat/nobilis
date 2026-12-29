@@ -12,6 +12,7 @@
 //! query the player sends by hash. Answers are checked with care - a response
 //! that is not what was expected is an error to say, never a crash.
 
+use crate::net::body::Bounded as _;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
@@ -62,7 +63,7 @@ pub async fn call(http: &reqwest::Client, root: &str, body: &Value, who: &Who<'_
     }
     let res = req.send().await.context("reaching Twitch")?;
     let status = res.status();
-    let text = res.text().await.unwrap_or_default();
+    let text = res.read_text().await.unwrap_or_default();
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if !status.is_success() {
         let said = value.get("message").and_then(|m| m.as_str()).unwrap_or("");

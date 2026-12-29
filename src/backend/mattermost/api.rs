@@ -9,6 +9,7 @@
 //! browser following a link: without it a refused session is answered with a redirect to the login page rather than
 //! with the error.
 
+use crate::net::body::Bounded as _;
 use reqwest::Method;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -199,7 +200,7 @@ impl Api {
             self.learn(response.headers());
             let status = response.status();
             let headers = response.headers().clone();
-            let text = response.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
+            let text = response.read_text().await.map_err(|e| ApiError::Network(e.to_string()))?;
             let json: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::Null) };
             if status.as_u16() == 429 {
                 let wait = headers.get("x-ratelimit-reset").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_secs).unwrap_or(Duration::from_secs(1)).min(LONGEST_WAIT);
@@ -232,7 +233,7 @@ impl Api {
         let response = self.authorised(self.http.post(format!("{}/api/v4/files", self.base))).multipart(form).send().await.map_err(|e| ApiError::Network(network_words(&e)))?;
         self.learn(response.headers());
         let status = response.status();
-        let text = response.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let text = response.read_text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if !status.is_success() {
             return Err(self.refused(status.as_u16(), &json));
@@ -247,27 +248,26 @@ impl Api {
         let response = self.authorised(self.http.post(format!("{}{path}", self.base))).multipart(form).send().await.map_err(|e| ApiError::Network(network_words(&e)))?;
         let status = response.status();
         if !status.is_success() {
-            let json: Value = response.json().await.unwrap_or(Value::Null);
+            let json: Value = response.read_json().await.unwrap_or(Value::Null);
             return Err(self.refused(status.as_u16(), &json));
         }
         Ok(())
     }
 
-    /// Reads a file the server keeps (an avatar, an attachment, an emoji), with the session: Mattermost serves none of
-    /// them to a stranger.
-    pub async fn bytes(&self, path: &str) -> Result<(Vec<u8>, Option<String>), ApiError> {
+    /// Saves a file the server keeps (an avatar, an attachment, an emoji) to `to`, with the session: Mattermost serves
+    /// none of them to a stranger.
+    pub async fn save(&self, path: &str, to: &std::path::Path) -> Result<(), ApiError> {
         if self.halted() {
             return Err(ApiError::Unauthorized);
         }
-        let response = self.authorised(self.http.get(format!("{}{path}", self.base))).send().await.map_err(|e| ApiError::Network(network_words(&e)))?;
+        let response = crate::net::body::begin(self.authorised(self.http.get(format!("{}{path}", self.base)))).await.map_err(|e| ApiError::Network(e.to_string()))?;
         let status = response.status();
         if !status.is_success() {
-            let json: Value = response.json().await.unwrap_or(Value::Null);
+            let json: Value = response.read_json().await.unwrap_or(Value::Null);
             return Err(self.refused(status.as_u16(), &json));
         }
-        let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let bytes = response.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-        Ok((bytes.to_vec(), content_type))
+        response.read_to_file(to, crate::media_cache::limit_for(to)).await.map_err(|e| ApiError::Network(e.to_string()))?;
+        Ok(())
     }
 }
 

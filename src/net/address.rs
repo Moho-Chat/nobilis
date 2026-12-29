@@ -84,7 +84,12 @@ fn is_local_host(host: &url::Host<&str>) -> bool {
 
 /// The hosts and ports the person has accounts on.
 #[derive(Clone, Debug, Default)]
-pub struct OwnServers(Vec<(String, u16)>);
+pub struct OwnServers {
+    places: Vec<(String, u16)>,
+    /// Whole domains, on any port and with any name under them: for XMPP, where an account is on a domain and its
+    /// server keeps files beside it (`upload.example.org`, `example.org:5443`).
+    domains: Vec<String>,
+}
 
 impl OwnServers {
     /// From addresses as accounts keep them: `https://chat.example`, `chat.example`, `10.0.0.4:8448`.
@@ -94,7 +99,14 @@ impl OwnServers {
             let with_scheme = if address.contains("://") { address.to_string() } else { format!("https://{address}") };
             place(&url::Url::parse(&with_scheme).ok()?)
         };
-        Self(addresses.into_iter().filter(|a| !a.as_ref().trim().is_empty()).filter_map(read).collect())
+        Self { places: addresses.into_iter().filter(|a| !a.as_ref().trim().is_empty()).filter_map(read).collect(), domains: Vec::new() }
+    }
+
+    /// The same, and everything on or under these domains.
+    pub fn and_domains<S: AsRef<str>>(mut self, domains: impl IntoIterator<Item = S>) -> Self {
+        let named = domains.into_iter().map(|d| d.as_ref().trim().trim_matches(['.', '[', ']']).to_ascii_lowercase()).filter(|d| !d.is_empty());
+        self.domains.extend(named);
+        self
     }
 
     /// Every server an account here is on.
@@ -106,12 +118,16 @@ impl OwnServers {
         all.extend(a.all_rocketchat().into_iter().map(|c| c.server_url));
         all.extend(a.all_stoat().into_iter().map(|c| c.instance));
         all.extend(a.all_fluxer().into_iter().map(|c| c.instance));
-        all.extend(a.all_xmpp().into_iter().filter(|c| !c.host.is_empty()).map(|c| c.host));
-        Self::new(all)
+        let xmpp = a.all_xmpp().into_iter().flat_map(|c| [c.jid.rsplit('@').next().unwrap_or("").to_string(), c.host]);
+        Self::new(all).and_domains(xmpp)
     }
 
     fn has(&self, url: &url::Url) -> bool {
-        place(url).is_some_and(|at| self.0.contains(&at))
+        place(url).is_some_and(|(host, port)| {
+            let bare = host.trim_matches(['[', ']']);
+            let under = |d: &String| bare == d || bare.strip_suffix(d.as_str()).is_some_and(|sub| sub.ends_with('.'));
+            self.domains.iter().any(under) || self.places.contains(&(host, port))
+        })
     }
 }
 
@@ -279,6 +295,18 @@ mod tests {
         assert!(trust("http://10.0.0.4/x").is_err(), "another port of the same machine is another service");
         assert!(trust("http://10.0.0.5:8008/x").is_err());
         assert_eq!(trust("https://example.org/x").unwrap(), Trust::Stranger);
+    }
+
+    #[test]
+    fn a_domain_of_ones_own_is_every_name_under_it() {
+        let own = OwnServers::default().and_domains(["home.lan", "10.0.0.7", ""]);
+        let trust = |url: &str| judge(&url::Url::parse(url).unwrap(), &own, true);
+        for mine in ["https://home.lan:5443/upload/x", "https://upload.home.lan/x", "https://10.0.0.7:5281/x"] {
+            assert_eq!(trust(mine).unwrap(), Trust::Own, "{mine}");
+        }
+        for not in ["https://nothome.lan/x", "https://10.0.0.8/x", "https://110.0.0.7.lan/x", "https://localhost/x"] {
+            assert!(trust(not).is_err(), "{not}");
+        }
     }
 
     fn client(trust: Trust) -> reqwest::Client {

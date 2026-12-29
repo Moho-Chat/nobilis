@@ -95,6 +95,14 @@ pub fn transient_dir() -> PathBuf {
     dir
 }
 
+/// How much of a file is taken into a cache: a picture that stands for somebody is a small thing, whatever the server
+/// sends, and a file somebody shared may be a large one.
+pub fn limit_for(path: &Path) -> crate::net::body::Limit {
+    let folder = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+    let group = CACHES.iter().find(|c| c.dir == folder).map(|c| c.group);
+    if group == Some("media") { crate::net::body::FILE } else { crate::net::body::PICTURE }
+}
+
 static STORE: OnceLock<Arc<Store>> = OnceLock::new();
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -290,6 +298,14 @@ mod tests {
         ] {
             assert!(cache_for(root, refused).is_err(), "{refused} should be refused");
         }
+    }
+
+    #[test]
+    fn a_picture_of_somebody_is_held_to_less_than_a_file_they_share() {
+        assert_eq!(limit_for(&dir("stoat-avatars").join("a.png")), crate::net::body::PICTURE);
+        assert_eq!(limit_for(&dir("kick-emotes").join("a.gif")), crate::net::body::PICTURE);
+        assert_eq!(limit_for(&dir("stoat-media").join("a.mp4")), crate::net::body::FILE);
+        assert_eq!(limit_for(Path::new("/elsewhere/a")), crate::net::body::PICTURE);
     }
 
     #[test]

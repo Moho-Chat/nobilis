@@ -22,6 +22,7 @@
 //! Each account has one session of its kind, so run this with those accounts
 //! signed out of any moho that is open, or it takes their place.
 
+use crate::net::body::Bounded as _;
 use super::connect;
 use super::history::Past;
 use crate::accounts::SteamAccountConfig;
@@ -1413,7 +1414,7 @@ async fn the_websites_account_answers_look_like_this() {
         .send()
         .await
         .unwrap();
-    let made_text = made.text().await.unwrap_or_default();
+    let made_text = made.read_text().await.unwrap_or_default();
     let made_value: serde_json::Value =
         serde_json::from_str(&made_text).unwrap_or(serde_json::Value::Null);
     println!("SHAPE create -> {}", shape(&made_value, 0));
@@ -1454,7 +1455,7 @@ async fn the_websites_account_answers_look_like_this() {
             .await
             .unwrap();
         let status = r.status();
-        let text = r.text().await.unwrap_or_default();
+        let text = r.read_text().await.unwrap_or_default();
         println!(
             "REVOKE {path} -> {status} {}",
             text.chars()
@@ -1478,7 +1479,7 @@ async fn the_websites_account_answers_look_like_this() {
             .await
             .unwrap();
         let status = r.status();
-        let text = r.text().await.unwrap_or_default();
+        let text = r.read_text().await.unwrap_or_default();
         let value: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
         println!(

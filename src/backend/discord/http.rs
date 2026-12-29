@@ -5,6 +5,7 @@
 //! here, alone, because it is the one thing every other module in this folder
 //! needs and none of them should be reimplementing.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 pub(super) const API_BASE: &str = "https://discord.com/api/v10";
@@ -406,7 +407,7 @@ pub(super) async fn send_write(request: reqwest::RequestBuilder) -> Result<reqwe
         // A channel's slowmode is answered with a 429 too. It is the person's wait, and a message they have not seen
         // refused is not one to send again for them when it ends.
         let (status, headers) = (resp.status(), resp.headers().clone());
-        let body = resp.bytes().await.context("reading Discord's answer")?;
+        let body = bytes::Bytes::from(resp.read_bytes(crate::net::body::ANSWER).await.context("reading Discord's answer")?);
         if is_slowmode(&body) {
             return Ok(rebuilt(status, headers, body));
         }

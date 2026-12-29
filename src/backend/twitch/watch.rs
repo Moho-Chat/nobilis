@@ -11,6 +11,7 @@
 //! minute for a channel however many windows ask, it reports nothing for a channel that is not live or an
 //! account with no twitch.tv session, and it can be turned off in Settings -> Twitch.
 
+use crate::net::body::Bounded as _;
 use super::stream;
 use crate::state::AppState;
 use base64::Engine;
@@ -61,7 +62,7 @@ async fn address(http: &reqwest::Client, page_root: &str, channel: &str, fresh: 
             return Ok(known);
         }
     }
-    let ask = |url: String| async move { http.get(url).send().await.map_err(|e| format!("Twitch's page would not load: {e}"))?.text().await.map_err(|e| format!("Twitch's page would not load: {e}")) };
+    let ask = |url: String| async move { http.get(url).send().await.map_err(|e| format!("Twitch's page would not load: {e}"))?.read_text().await.map_err(|e| format!("Twitch's page would not load: {e}")) };
     let page = ask(format!("{page_root}/{channel}")).await?;
     let script_url = settings_script(&page).ok_or("Twitch's page does not say where its player reports")?;
     let script = ask(script_url).await?;

@@ -7,6 +7,7 @@
 //! Requests that make something - a message, a conversation - are not repeated after a server error, since the first
 //! one may well have done it. A 429 is repeated after the wait it asks for, as it was refused rather than done.
 
+use crate::net::body::Bounded as _;
 use super::pb;
 use super::session::{GcError, Session, BASE};
 use base64::Engine;
@@ -83,7 +84,7 @@ impl Api {
             self.session.absorb(&response);
             let status = response.status().as_u16();
             let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-            let bytes = response.bytes().await.map_err(|e| GcError::Network(e.to_string()))?;
+            let bytes = response.read_bytes(crate::net::body::ANSWER).await.map_err(|e| GcError::Network(e.to_string()))?;
             if status == 200 {
                 return decode_response(&bytes).map_err(|e| GcError::Network(format!("could not read the answer to {endpoint}: {e}")));
             }
@@ -550,7 +551,7 @@ impl Api {
             .map_err(|e| GcError::Network(crate::backend::mattermost::api::network_words(&e)))?;
         self.session.absorb(&response);
         let status = response.status().as_u16();
-        let text = response.text().await.map_err(|e| GcError::Network(e.to_string()))?;
+        let text = response.read_text().await.map_err(|e| GcError::Network(e.to_string()))?;
         if status == 401 {
             return Err(GcError::SignedOut);
         }

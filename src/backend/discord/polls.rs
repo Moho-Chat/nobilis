@@ -14,6 +14,7 @@
 //! rule rather than Discord's: a channel can hold several open polls, and the
 //! most recent one to move is the one on screen. The log keeps the rest.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// Whether this message carries a poll at all.
@@ -162,7 +163,7 @@ pub async fn vote_in_poll(state: &AppState, account_id: &str, buffer_id: &str, m
     .await?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "voting in the poll"));
     }
     // Nothing comes back but a 204. The new tally arrives as a MESSAGE_UPDATE
@@ -189,7 +190,7 @@ pub async fn end_poll(state: &AppState, account_id: &str, buffer_id: &str, messa
     .await?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "ending the poll"));
     }
     Ok(())

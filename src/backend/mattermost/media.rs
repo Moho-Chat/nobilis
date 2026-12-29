@@ -9,6 +9,7 @@
 //! the server (`/api/v4/image`); where it does not, the server refuses that address, and the picture is fetched from its
 //! site over the account's route - which is what Mattermost's own app does either way.
 
+use crate::net::body::Bounded as _;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -113,19 +114,14 @@ pub async fn restore_cached(state: &crate::state::AppState, file: &Path) -> Resu
         if !url.starts_with("https://") && !url.starts_with("http://") {
             bail!("not an address");
         }
-        let router = crate::net::route::router();
-        let client = router.client_if("mattermost", router.routed(account), |b| b.user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))).timeout(std::time::Duration::from_secs(60)));
-        let response = client.get(url).send().await.with_context(|| format!("fetching {url}"))?;
+        // The address is whatever a post said, so it is only ever somewhere on the open internet, or the server itself.
+        let own = crate::net::address::OwnServers::of(state);
+        let routed = crate::net::route::router().routed(account);
+        let response = crate::net::address::get_for(["mattermost-links", "mattermost-links-own"], routed, url, &own, false).await.with_context(|| format!("fetching {url}"))?;
         if !response.status().is_success() {
             bail!("{url} answered {}", response.status());
         }
-        let bytes = response.bytes().await.context("reading the picture")?;
-        if let Some(parent) = file.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let part = file.with_extension("part");
-        tokio::fs::write(&part, &bytes).await?;
-        tokio::fs::rename(&part, file).await?;
+        response.read_to_file(file, crate::media_cache::limit_for(file)).await.context("reading the picture")?;
         return Ok(file.to_path_buf());
     }
     let path = source["path"].as_str().ok_or_else(|| anyhow!("no address was recorded for this file"))?;
@@ -135,19 +131,12 @@ pub async fn restore_cached(state: &crate::state::AppState, file: &Path) -> Resu
     let handle = state.runtime.mattermost_handle(account).ok_or_else(|| anyhow!("that Mattermost account is not connected"))?;
     // A picture's preview is made by the server after the upload, and a small one may never be: the file itself is the
     // picture then.
-    let (bytes, _) = match handle.api.bytes(path).await {
-        Ok(got) => got,
-        Err(e) => match path.strip_suffix("/preview").or_else(|| path.strip_suffix("/thumbnail")) {
-            Some(file) => handle.api.bytes(file).await.map_err(|e| anyhow!("{e}"))?,
+    if let Err(e) = handle.api.save(path, file).await {
+        match path.strip_suffix("/preview").or_else(|| path.strip_suffix("/thumbnail")) {
+            Some(whole) => handle.api.save(whole, file).await.map_err(|e| anyhow!("{e}"))?,
             None => return Err(anyhow!("{e}")),
-        },
-    };
-    if let Some(parent) = file.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        }
     }
-    let part = file.with_extension("part");
-    tokio::fs::write(&part, &bytes).await?;
-    tokio::fs::rename(&part, file).await.with_context(|| format!("writing {}", file.display()))?;
     Ok(file.to_path_buf())
 }
 

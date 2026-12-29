@@ -25,6 +25,7 @@
 //!    its keys are ever uploaded, so the device arrives signed - verified -
 //!    and can read the history the backup holds.
 
+use crate::net::body::Bounded as _;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -387,7 +388,7 @@ impl Mailbox {
             bail!("the homeserver refused a sign-in mailbox: HTTP {status}");
         }
         let etag = header(&resp, reqwest::header::ETAG).context("the mailbox came without an ETag")?;
-        let body: Value = resp.json().await.context("reading the mailbox's address")?;
+        let body: Value = resp.read_json().await.context("reading the mailbox's address")?;
         let url = body["url"].as_str().context("the homeserver gave no mailbox address")?.to_string();
         Ok(Self { client, url, etag })
     }
@@ -423,7 +424,7 @@ impl Mailbox {
             match status {
                 304 => tokio::time::sleep(POLL_EVERY).await,
                 200 => {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = resp.read_text().await.unwrap_or_default();
                     if body.is_empty() {
                         tokio::time::sleep(POLL_EVERY).await;
                         continue;

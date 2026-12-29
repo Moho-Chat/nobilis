@@ -1,3 +1,4 @@
+use crate::net::body::Bounded as _;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 
@@ -398,7 +399,7 @@ async fn imgur(file_name: String, bytes: Vec<u8>, progress: Option<&Progress>) -
         .await
         .map_err(|e| anyhow!("couldn't reach imgur: {}", with_causes(&e)))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.read_text().await.unwrap_or_default();
     imgur_link(status, &body)
 }
 
@@ -478,7 +479,7 @@ async fn ibb(file_name: String, bytes: Vec<u8>, progress: Option<&Progress>) -> 
         .await
         .map_err(|e| anyhow!("couldn't reach ibb.co: {}", with_causes(&e)))?;
     let cookies = session_cookies(page.headers());
-    let html = page.text().await.unwrap_or_default();
+    let html = page.read_text().await.unwrap_or_default();
     let token = ibb_auth_token(&html).ok_or_else(|| anyhow!("ibb.co's upload page has no upload token in it - the site may have changed"))?;
 
     let size = bytes.len();
@@ -504,7 +505,7 @@ async fn ibb(file_name: String, bytes: Vec<u8>, progress: Option<&Progress>) -> 
         .await
         .map_err(|e| anyhow!("couldn't reach ibb.co: {}", with_causes(&e)))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.read_text().await.unwrap_or_default();
     ibb_link(status, &body)
 }
 
@@ -615,7 +616,7 @@ async fn catbox_family(
         // without walking it every transport failure reads identically.
         .map_err(|e| anyhow!("couldn't reach {}: {}", host.id(), with_causes(&e)))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.read_text().await.unwrap_or_default();
     link_from_response(host, status, &body)
 }
 

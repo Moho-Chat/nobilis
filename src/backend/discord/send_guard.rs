@@ -18,6 +18,7 @@
 //! clients send; a file checked against what the account may upload before any of it leaves; and a pause between a
 //! message and a file, since a file sent straight after a message is what has been flagged too.
 
+use crate::net::body::Bounded as _;
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -266,7 +267,7 @@ impl Guard {
 
 /// A message this client has just sent, from what Discord answered: remembered as sent here.
 pub(super) async fn note_sent(resp: reqwest::Response) {
-    if let Ok(body) = resp.json::<Value>().await {
+    if let Ok(body) = resp.read_json::<Value>().await {
         if let Some(id) = body["id"].as_str() {
             with(|g| {
                 if g.note_sent(id) {
@@ -730,7 +731,7 @@ async fn learn_onboarding(state: &AppState, account: &str, guild: &str, buffer: 
         if !resp.status().is_success() {
             return None;
         }
-        resp.json::<Value>().await.ok()?["enabled"].as_bool()
+        resp.read_json::<Value>().await.ok()?["enabled"].as_bool()
     }
     .await;
     with(|g| g.onboarding.insert(key, (enabled, Instant::now())));
@@ -954,7 +955,7 @@ fn spawn_dm_count(state: AppState, config: DiscordAccountConfig, buffer: String,
             let Ok(resp) = resp else { break };
             let status = resp.status().as_u16();
             let retry = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<f64>().ok());
-            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            let body: Value = resp.read_json().await.unwrap_or(Value::Null);
             match status {
                 200 => {
                     own = Some(count_own(&body, &with(|g| g.sent.clone())));
@@ -1012,7 +1013,7 @@ async fn search_own(config: &DiscordAccountConfig, guild_id: &str, since: Option
         .context("searching for your messages")?;
     let status = resp.status().as_u16();
     let retry = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<f64>().ok());
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    let body: Value = resp.read_json().await.unwrap_or(Value::Null);
     let sent_here = with(|g| g.sent.clone());
     read_search(status, retry, &body, &sent_here)
 }

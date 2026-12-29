@@ -11,6 +11,7 @@
 //! or somewhere outside Discord (3), which has a written location and must
 //! have an end time.
 
+use crate::net::body::Bounded as _;
 use super::*;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -139,7 +140,7 @@ pub async fn list(state: &AppState, account_id: &str, guild_id: &str) -> Result<
         .await
         .context("reading the events")?;
     if resp.status().is_success() {
-        let fresh: Value = resp.json().await.context("reading the events")?;
+        let fresh: Value = resp.read_json().await.context("reading the events")?;
         note_guild(account_id, guild_id, &fresh);
     }
     let events = known().lock().unwrap().get(&(account_id.to_string(), guild_id.to_string())).cloned().unwrap_or_default();
@@ -156,7 +157,7 @@ pub async fn list(state: &AppState, account_id: &str, guild_id: &str) -> Result<
             .send_paced()
             .await
         {
-            if let Ok(users) = resp.json::<Value>().await {
+            if let Ok(users) = resp.read_json::<Value>().await {
                 let me = users.as_array().into_iter().flatten().any(|u| u["user"]["id"].as_str() == Some(cfg.user_id.as_str()));
                 if me {
                     mine.insert(id.to_string());
@@ -345,10 +346,10 @@ pub async fn invite_link(state: &AppState, account_id: &str, guild_id: &str, eve
         if status == reqwest::StatusCode::FORBIDDEN {
             bail!("this account is not allowed to make invites here");
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("Discord API error {status}: {text}");
     }
-    let answer: Value = resp.json().await.context("reading the invite back")?;
+    let answer: Value = resp.read_json().await.context("reading the invite back")?;
     let code = answer["code"].as_str().context("Discord made an invite with no code in it")?;
     Ok(json!({
         "link": format!("https://discord.gg/{code}?event={event_id}"),
@@ -383,7 +384,7 @@ pub async fn share_targets(state: &AppState, account_id: &str, guild_id: &str) -
                 .send_paced()
                 .await
             {
-                if let Ok(profile) = resp.json::<Value>().await {
+                if let Ok(profile) = resp.read_json::<Value>().await {
                     in_server = profile["mutual_guilds"].as_array().into_iter().flatten().any(|g| g["id"].as_str() == Some(guild_id));
                 }
             }
@@ -403,7 +404,7 @@ async fn refused_says(resp: reqwest::Response, what: &str) -> Result<()> {
     if status == reqwest::StatusCode::FORBIDDEN {
         bail!("this account is not allowed to {what}");
     }
-    let text = resp.text().await.unwrap_or_default();
+    let text = resp.read_text().await.unwrap_or_default();
     bail!("Discord API error {status}: {text}")
 }
 

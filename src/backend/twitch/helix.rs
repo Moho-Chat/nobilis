@@ -9,6 +9,7 @@
 //! Every call carries the account's access token and moho's own Client ID.
 //! The functions take the server's address, so the tests can answer them.
 
+use crate::net::body::Bounded as _;
 use anyhow::Context;
 use serde::Deserialize;
 
@@ -89,7 +90,7 @@ pub async fn send_chat_message(http: &reqwest::Client, who: &Caller<'_>, out: &O
         .context("reaching Twitch")
         .map_err(SendError::Unavailable)?;
     let status = res.status().as_u16();
-    let text = res.text().await.unwrap_or_default();
+    let text = res.read_text().await.unwrap_or_default();
     let said = || serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string)).unwrap_or_default();
     match status {
         200 => {
@@ -153,7 +154,7 @@ async fn request(http: &reqwest::Client, who: &Caller<'_>, method: reqwest::Meth
     }
     let res = req.send().await.context("reaching Twitch").map_err(HelixError::Failed)?;
     let status = res.status().as_u16();
-    let text = res.text().await.unwrap_or_default();
+    let text = res.read_text().await.unwrap_or_default();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     let said = value.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string();
     match status {
@@ -270,7 +271,7 @@ pub async fn user_emotes(http: &reqwest::Client, who: &Caller<'_>, user_id: &str
             .await
             .context("reaching Twitch for the emotes you can use")?;
         let status = res.status();
-        let body: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
+        let body: serde_json::Value = res.read_json().await.unwrap_or(serde_json::Value::Null);
         if !status.is_success() {
             anyhow::bail!("Twitch would not list your emotes ({status})");
         }
@@ -303,7 +304,7 @@ pub async fn channel_emotes(http: &reqwest::Client, who: &Caller<'_>, broadcaste
         .await
         .context("reaching Twitch for the channel's emotes")?;
     let status = res.status();
-    let body: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
+    let body: serde_json::Value = res.read_json().await.unwrap_or(serde_json::Value::Null);
     if !status.is_success() {
         anyhow::bail!("Twitch would not list the channel's emotes ({status})");
     }
@@ -359,7 +360,7 @@ pub async fn followed(http: &reqwest::Client, who: &Caller<'_>, user_id: &str, l
             .await
             .context("reaching Twitch for the channels you follow")?;
         let status = res.status();
-        let body: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
+        let body: serde_json::Value = res.read_json().await.unwrap_or(serde_json::Value::Null);
         if !status.is_success() {
             let said = body.get("message").and_then(|m| m.as_str()).unwrap_or("");
             anyhow::bail!("Twitch would not list the channels you follow ({status}){}. Signing in to Twitch again from Accounts may fix it.", if said.is_empty() { String::new() } else { format!(": {said}") });

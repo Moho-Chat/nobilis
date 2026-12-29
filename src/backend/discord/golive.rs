@@ -13,6 +13,7 @@
 //! connection already uses - a `STREAM_CREATE` naming the stream, and a
 //! `STREAM_SERVER_UPDATE` carrying the endpoint and token, in either order.
 
+use crate::net::body::Bounded as _;
 use crate::state::AppState;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -177,7 +178,7 @@ pub async fn fetch_stream_preview(state: &AppState, account_id: &str, stream_key
         return Ok(None);
     }
 
-    let body: Value = resp.json().await.context("reading stream preview answer")?;
+    let body: Value = resp.read_json().await.context("reading stream preview answer")?;
     let Some(cdn_url) = body["url"].as_str().filter(|u| !u.is_empty()) else {
         return Ok(None);
     };
@@ -204,7 +205,7 @@ pub async fn fetch_stream_preview(state: &AppState, account_id: &str, stream_key
         .unwrap_or("image/jpeg")
         .to_string();
 
-    let bytes = img_resp.bytes().await.context("reading stream preview image")?;
+    let bytes = img_resp.read_bytes(crate::net::body::PICTURE).await.context("reading stream preview image")?;
     if bytes.is_empty() {
         return Ok(None);
     }

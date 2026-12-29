@@ -48,6 +48,8 @@ What is changed, and nothing else:
   "delete" only blanks a stored message whose sender is who asks (upstream looks at the time alone).
 - `src/manager/registered.rs`: `change_group` reads the group from the server first, so a change is made to what the
   group is now; `accept_group_invitation` (by the account's id, or by its number's).
+- `src/manager/registered.rs`: an attachment is read up to a limit (`MOST_ATTACHMENT`), and the size a message gives for
+  it is not set aside in memory on the sender's word.
 - `Cargo.toml`: reqwest's `socks` feature; the dev-dependencies are dropped (they named sibling crates of the
   upstream workspace that are not copied).
 

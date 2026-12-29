@@ -17,6 +17,7 @@
 //! - STARTTLS (RFC 6120) or direct TLS (XEP-0368, ALPN `xmpp-client`), TLS 1.2 or later, and nothing else: there is no
 //!   plaintext mode and no switch that accepts any certificate.
 
+use crate::net::body::Bounded as _;
 use anyhow::{anyhow, Context, Result};
 use futures::{SinkExt, StreamExt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -474,14 +475,14 @@ type Stream = Box<dyn tokio_xmpp::connect::AsyncReadAndWrite>;
 pub async fn discover_websocket(account_id: &str, ca_pem: &str, domain: &str) -> Result<String, String> {
     let client = super::media::http_client(account_id, ca_pem);
     if let Ok(r) = client.get(format!("https://{domain}/.well-known/host-meta.json")).send().await {
-        if let Ok(v) = r.json::<serde_json::Value>().await {
+        if let Ok(v) = r.read_json::<serde_json::Value>().await {
             if let Some(href) = v["links"].as_array().into_iter().flatten().find(|l| l["rel"] == "urn:xmpp:alt-connections:websocket").and_then(|l| l["href"].as_str()) {
                 return Ok(href.to_string());
             }
         }
     }
     if let Ok(r) = client.get(format!("https://{domain}/.well-known/host-meta")).send().await {
-        if let Ok(text) = r.text().await {
+        if let Ok(text) = r.read_text().await {
             if let Some(href) = websocket_in_xml(&text) {
                 return Ok(href);
             }

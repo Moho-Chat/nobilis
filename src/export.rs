@@ -277,7 +277,9 @@ pub async fn fetch_media(state: &AppState, id: &str, url: &str) -> Result<serde_
             let _ = tokio::fs::remove_file(&part).await;
             bail!("export cancelled");
         }
-        match response.chunk().await {
+        #[allow(clippy::disallowed_methods)]
+        let next = response.chunk().await;
+        match next {
             Ok(Some(chunk)) => {
                 file.write_all(&chunk).await.with_context(|| format!("writing {}", part.display()))?;
                 written += chunk.len() as u64;

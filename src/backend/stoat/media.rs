@@ -6,6 +6,7 @@
 //! address is recorded against the name: when the window finds the file missing - not fetched yet, expired, cleared -
 //! it asks for it again, and the address is what says where from.
 
+use crate::net::body::Bounded as _;
 use super::world::Instance;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
@@ -65,17 +66,11 @@ async fn fetch(account_id: &str, url: &str, path: &Path) -> Result<()> {
     }
     let router = crate::net::route::router();
     let client = router.client_if("stoat", router.routed(account_id), |b| b.user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))).timeout(std::time::Duration::from_secs(60)));
-    let response = client.get(url).send().await.with_context(|| format!("fetching {url}"))?;
+    let response = crate::net::body::begin(client.get(url)).await.with_context(|| format!("fetching {url}"))?;
     if !response.status().is_success() {
         bail!("{} answered {}", url, response.status());
     }
-    let bytes = response.bytes().await.context("reading the file")?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let part = path.with_extension("part");
-    tokio::fs::write(&part, &bytes).await?;
-    tokio::fs::rename(&part, path).await.with_context(|| format!("writing {}", path.display()))?;
+    response.read_to_file(path, crate::media_cache::limit_for(path)).await.context("reading the file")?;
     Ok(())
 }
 

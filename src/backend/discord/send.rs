@@ -5,6 +5,7 @@
 //! and writing is a small set of deliberate requests, each of which can be
 //! refused.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// How long a "typing" notice stands before it should be forgotten.
@@ -274,7 +275,7 @@ pub async fn forward_message(
     .context("forwarding the message")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", refused(state, to_buffer, status, &text));
     }
     super::send_guard::record_own_send(to_buffer);
@@ -319,7 +320,7 @@ pub async fn send_message(state: &AppState, buffer_id: &str, token: &str, body: 
     }
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", refused(state, buffer_id, status, &text));
     }
     super::send_guard::record_own_send(buffer_id);
@@ -500,7 +501,7 @@ pub async fn send_attachments(
     };
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", refused(state, buffer_id, status, &text));
     }
     super::send_guard::record_own_send(buffer_id);
@@ -592,10 +593,10 @@ async fn upload_in_steps(
         bail!("Discord says a file is too big to send here");
     }
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "asking where to put the files"));
     }
-    let body: Value = resp.json().await.context("reading where Discord said to put the files")?;
+    let body: Value = resp.read_json().await.context("reading where Discord said to put the files")?;
     let Some(slots) = parse_slots(&body, uploads.len()) else { return Ok(None) };
 
     // The bytes go to the address Discord gave, which is another host: none of Discord's headers go with them.
@@ -724,7 +725,7 @@ pub async fn send_voice_message(
     };
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", refused(state, buffer_id, status, &text));
     }
     super::send_guard::record_own_send(buffer_id);
@@ -880,6 +881,7 @@ mod live_probe {
     //!   MOHO_DISCORD_TOKEN=… MOHO_DISCORD_CHANNEL=… \
     //!     cargo test --release -- --ignored --nocapture voice_message_probe
 
+    use crate::net::body::Bounded as _;
     #[tokio::test]
     #[ignore]
     async fn voice_message_probe() {
@@ -927,7 +929,7 @@ mod live_probe {
             .await
             .expect("posting");
         let status = resp.status();
-        let body: serde_json::Value = resp.json().await.expect("a JSON answer");
+        let body: serde_json::Value = resp.read_json().await.expect("a JSON answer");
         println!("HTTP {status}");
         assert!(status.is_success(), "Discord refused it: {body}");
 
@@ -955,6 +957,7 @@ mod receive_probe {
     //!   MOHO_DISCORD_TOKEN=… MOHO_DISCORD_CHANNEL=… \
     //!     cargo test --release -- --ignored --nocapture voice_message_read_probe
 
+    use crate::net::body::Bounded as _;
     #[tokio::test]
     #[ignore]
     async fn voice_message_read_probe() {
@@ -968,7 +971,7 @@ mod receive_probe {
             .send()
             .await
             .expect("fetching")
-            .json()
+            .read_json()
             .await
             .expect("a JSON answer");
 
@@ -1013,7 +1016,7 @@ pub async fn edit_message(state: &AppState, buffer_id: &str, token: &str, msg_id
         .context("editing Discord message")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", refusal_text(status, &text));
     }
     Ok(())
@@ -1107,7 +1110,7 @@ pub async fn ack_read(state: &AppState, buffer_id: &str, token: &str) -> Result<
     if !resp.status().is_success() {
         forget_ack(&channel_id);
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", refusal_text(status, &text));
     }
     Ok(())
@@ -1176,7 +1179,7 @@ pub async fn delete_message(state: &AppState, buffer_id: &str, token: &str, msg_
         .context("deleting Discord message")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", refusal_text(status, &text));
     }
     Ok(())
@@ -1213,7 +1216,7 @@ pub async fn toggle_reaction(state: &AppState, buffer_id: &str, token: &str, msg
     let resp = req.header("Authorization", token).send().await.context("toggling Discord reaction")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         // Reactions are rate-limited tightly, and clicking again is exactly
         // what somebody does when one appears not to have worked - so this
         // is a refusal people meet, and "You are being rate limited" is a

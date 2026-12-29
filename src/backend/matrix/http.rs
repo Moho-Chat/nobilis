@@ -4,6 +4,7 @@
 //! transport, so there's no need for that backend's hand-rolled hyper
 //! client over a custom `Transport`.
 
+use crate::net::body::Bounded as _;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
@@ -120,7 +121,7 @@ async fn discover(base: &str, routed: bool) -> Option<String> {
     if !resp.status().is_success() {
         return None;
     }
-    let body: Value = resp.json().await.ok()?;
+    let body: Value = resp.read_json().await.ok()?;
     let delegated = body
         .get("m.homeserver")
         .and_then(|h| h.get("base_url"))
@@ -160,7 +161,7 @@ pub enum Attempt {
 pub async fn post_json_uia(url: &str, body: Value, routed: bool) -> Result<Attempt> {
     let resp = matrix_client(routed).post(url).json(&body).send().await.context("request failed")?;
     if resp.status().as_u16() == 401 {
-        let challenge: Value = resp.json().await.context("invalid JSON in the authentication challenge")?;
+        let challenge: Value = resp.read_json().await.context("invalid JSON in the authentication challenge")?;
         return Ok(Attempt::NeedsAuth(challenge));
     }
     handle_response(resp).await.map(Attempt::Done)
@@ -211,7 +212,7 @@ pub async fn post_form_routed(url: &str, fields: &[(&str, &str)], routed: bool) 
 pub async fn post_form_raw_routed(url: &str, fields: &[(&str, &str)], routed: bool) -> Result<(u16, Value)> {
     let resp = matrix_client(routed).post(url).form(fields).send().await.context("request failed")?;
     let status = resp.status().as_u16();
-    let text = resp.text().await.context("reading the reply")?;
+    let text = resp.read_text().await.context("reading the reply")?;
     let body = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
     Ok((status, body))
 }
@@ -259,7 +260,7 @@ pub async fn put_json(url: &str, token: &str, body: Value) -> Result<Value> {
         if resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
             return handle_response(resp).await;
         }
-        let wait = limit_wait(&resp.json::<Value>().await.unwrap_or(Value::Null));
+        let wait = limit_wait(&resp.read_json::<Value>().await.unwrap_or(Value::Null));
         if wait > LIMIT_WAIT_MAX || attempt == LIMIT_TRIES {
             return Err(RateLimited(wait).into());
         }
@@ -275,8 +276,8 @@ pub async fn put_json(url: &str, token: &str, body: Value) -> Result<Value> {
 pub async fn get_bytes(url: &str, token: &str) -> Result<(u16, Vec<u8>)> {
     let resp = http_client_for(token).get(url).bearer_auth(token).send().await.context("request failed")?;
     let status = resp.status().as_u16();
-    let bytes = resp.bytes().await.context("reading response body")?;
-    Ok((status, bytes.to_vec()))
+    let bytes = resp.read_bytes(crate::net::body::HELD_FILE).await.context("reading response body")?;
+    Ok((status, bytes))
 }
 
 /// DELETEs a UIA (User-Interactive Auth)-gated endpoint using password
@@ -292,7 +293,7 @@ pub async fn delete_with_password_uia(url: &str, token: &str, user_id: &str, pas
     if resp.status().as_u16() != 401 {
         return handle_response(resp).await;
     }
-    let body: Value = resp.json().await.context("invalid JSON response")?;
+    let body: Value = resp.read_json().await.context("invalid JSON response")?;
     let session = body["session"].as_str().context("no UIA session in 401 response")?.to_string();
     let auth_body = serde_json::json!({
         "auth": {
@@ -324,7 +325,7 @@ pub async fn post_with_password_uia(
     if resp.status().as_u16() != 401 {
         return handle_response(resp).await;
     }
-    let challenge: Value = resp.json().await.context("invalid JSON response")?;
+    let challenge: Value = resp.read_json().await.context("invalid JSON response")?;
     let session = challenge["session"].as_str().context("no UIA session in 401 response")?.to_string();
     let mut authed = body;
     if let Some(object) = authed.as_object_mut() {
@@ -351,7 +352,10 @@ fn without_errcode<'a>(errcode: &str, error: &'a str) -> &'a str {
 
 async fn handle_response(resp: reqwest::Response) -> Result<Value> {
     let status = resp.status();
-    let body: Value = resp.json().await.context("invalid JSON response")?;
+    // A sync carries the whole account the first time, which no other answer comes near.
+    let limit = if resp.url().path().ends_with("/sync") { crate::net::body::STATE } else { crate::net::body::ANSWER };
+    let bytes = resp.read_bytes(limit).await.context("reading the homeserver's answer")?;
+    let body: Value = serde_json::from_slice(&bytes).context("invalid JSON response")?;
     if !status.is_success() {
         if let Ok(err) = serde_json::from_value::<MatrixError>(body.clone()) {
             bail!("{}: {}", err.errcode, without_errcode(&err.errcode, &err.error));

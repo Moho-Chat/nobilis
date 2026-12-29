@@ -7,6 +7,7 @@
 //! account will use - an account sent through Tor does not tell Valve its real
 //! address on the way to choosing a server.
 
+use crate::net::body::Bounded as _;
 use anyhow::{bail, Context, Result};
 use rand::seq::SliceRandom;
 use serde::Deserialize;
@@ -93,7 +94,7 @@ pub async fn discover(key: &str, cell: u32) -> Result<Vec<Cm>> {
         .context("asking Steam for a server")?
         .error_for_status()
         .context("Steam's server list was refused")?
-        .text()
+        .read_text()
         .await
         .context("reading Steam's server list")?;
     Ok(ranked(parse(&body)?))

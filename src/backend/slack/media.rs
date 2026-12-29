@@ -5,6 +5,7 @@
 //! workspace's and is served only with the session, so it is fetched through the account's client - and only from
 //! Slack's own hosts, so a message cannot get the session sent anywhere else.
 
+use crate::net::body::Bounded as _;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -71,38 +72,23 @@ pub fn private(account_id: &str, url: &str, name: Option<&str>, content_type: Op
     Some(format!("file://{}", file.display()))
 }
 
-async fn write(file: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = file.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let part = file.with_extension("part");
-    tokio::fs::write(&part, bytes).await?;
-    tokio::fs::rename(&part, file).await.with_context(|| format!("writing {}", file.display()))?;
-    Ok(())
-}
-
 /// Fetches a cached file again, from the address recorded for it.
 pub async fn restore_cached(state: &crate::state::AppState, file: &Path) -> Result<PathBuf> {
     let source = crate::media_cache::source(file).ok_or_else(|| anyhow!("nothing says where this file came from"))?;
     let account = source["account"].as_str().unwrap_or("");
     if let Some(url) = source["private"].as_str() {
         let handle = state.runtime.slack_handle(account).ok_or_else(|| anyhow!("that Slack account is not connected"))?;
-        let (bytes, _) = handle.api.bytes(url).await.map_err(|e| anyhow!("{e}"))?;
-        write(file, &bytes).await?;
+        handle.api.save(url, file).await.map_err(|e| anyhow!("{e}"))?;
         return Ok(file.to_path_buf());
     }
     let url = source["url"].as_str().ok_or_else(|| anyhow!("no address was recorded for this file"))?;
-    if !url.starts_with("https://") {
-        bail!("not an address");
-    }
-    let router = crate::net::route::router();
-    let client = router.client_if("slack", router.routed(account), |b| b.user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))).timeout(std::time::Duration::from_secs(60)));
-    let response = client.get(url).send().await.context("fetching the picture")?;
+    // An app's message names a picture anywhere it likes: only somewhere on the open internet is asked for one.
+    let routed = crate::net::route::router().routed(account);
+    let response = crate::net::address::get_for(["slack-links", "slack-links-own"], routed, url, &Default::default(), true).await.context("fetching the picture")?;
     if !response.status().is_success() {
         bail!("the picture answered {}", response.status());
     }
-    let bytes = response.bytes().await.context("reading the picture")?;
-    write(file, &bytes).await?;
+    response.read_to_file(file, crate::media_cache::limit_for(file)).await.context("reading the picture")?;
     Ok(file.to_path_buf())
 }
 

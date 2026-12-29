@@ -5,6 +5,7 @@
 //! as it stays up. This module owns the socket, the heartbeat, the resume,
 //! and the dispatch table that decides what each event means.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 pub(super) const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream";
@@ -457,7 +458,7 @@ async fn unknown_dm(state: &AppState, config: &DiscordAccountConfig, channel_id:
     if !resp.status().is_success() {
         return;
     }
-    let Ok(channel) = resp.json::<Value>().await else { return };
+    let Ok(channel) = resp.read_json::<Value>().await else { return };
     // 1 is a direct message and 3 a group.
     if matches!(channel["type"].as_i64(), Some(1) | Some(3)) {
         register_dm_channel(state, &config.account_id(), &channel, channel_map, &HashMap::new());
@@ -963,7 +964,7 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                         } else {
                             match http_client_for(&config.token).get(format!("{API_BASE}/users/@me/channels")).header("Authorization", &config.token).send_paced().await {
                                 Ok(resp) => {
-                                    let body = resp.text().await.unwrap_or_default();
+                                    let body = resp.read_text().await.unwrap_or_default();
                                     match serde_json::from_str::<Vec<Value>>(&body) {
                                         Ok(channels) => Some(channels),
                                         Err(e) => {

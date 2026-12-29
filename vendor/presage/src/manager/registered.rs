@@ -1990,8 +1990,7 @@ impl<S: Store> Manager<S, Registered> {
     ) -> Result<Vec<u8>, Error<S::Error>> {
         let mut service = self.identified_push_service();
         let mut attachment_stream = service.get_attachment(attachment_pointer).await?;
-        let mut data = Vec::new();
-        attachment_stream.stream.read_to_end(&mut data).await?;
+        let mut data = read_attachment(&mut attachment_stream.stream, MOST_ATTACHMENT).await?;
         let key: [u8; 64] = attachment_pointer.key().try_into()?;
         let mut data = tokio::task::spawn_blocking(move || decrypt_in_place(key, &mut data).map(|_| data))
             .await
@@ -2022,12 +2021,8 @@ impl<S: Store> Manager<S, Registered> {
         let plaintext_len = attachment_pointer.size.and_then(|len| len.try_into().ok());
 
         // We need the whole file for the crypto to check out
-        let mut ciphertext = Vec::with_capacity(plaintext_len.unwrap_or(0));
-        let size_bytes = attachment_stream
-            .stream
-            .read_to_end(&mut ciphertext)
-            .await?;
-        trace!(size_bytes, "downloaded encrypted attachment");
+        let mut ciphertext = read_attachment(&mut attachment_stream.stream, MOST_ATTACHMENT).await?;
+        trace!(size_bytes = ciphertext.len(), "downloaded encrypted attachment");
 
         let digest = sha2::Sha256::digest(&ciphertext);
         if &digest[..] != expected_digest {
@@ -2961,4 +2956,18 @@ async fn register_pre_keys<S: Store>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+/// moho: the most of an attachment that is read. Signal itself takes files of about 100 MB.
+const MOST_ATTACHMENT: u64 = 256 * 1024 * 1024;
+
+/// moho: an attachment's bytes, up to a limit. What the message says its size is (up to 4 GB, on the sender's word) is
+/// not set aside beforehand.
+async fn read_attachment(stream: impl futures::io::AsyncRead + Unpin, most: u64) -> std::io::Result<Vec<u8>> {
+    let mut held = Vec::new();
+    stream.take(most + 1).read_to_end(&mut held).await?;
+    if held.len() as u64 > most {
+        return Err(std::io::Error::other("the file is larger than Signal takes"));
+    }
+    Ok(held)
 }

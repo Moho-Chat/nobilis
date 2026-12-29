@@ -12,6 +12,7 @@
 //! own, asked of the gateway (op 31) when a voice channel is joined. A guild's
 //! sounds can be played in that guild; anywhere with Nitro.
 
+use crate::net::body::Bounded as _;
 use super::*;
 use std::sync::{Mutex, OnceLock};
 
@@ -99,7 +100,7 @@ async fn default_sounds(token: &str) -> Vec<Sound> {
             .await
             .ok()?;
         resp.status().is_success().then_some(())?;
-        let body: Value = resp.json().await.ok()?;
+        let body: Value = resp.read_json().await.ok()?;
         Some(body.as_array().into_iter().flatten().filter_map(read_sound).collect::<Vec<_>>())
     }
     .await;
@@ -175,7 +176,7 @@ pub async fn play(state: &AppState, account_id: &str, channel_id: &str, sound_id
     .context("playing the sound")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("Discord API error {status}: {text}");
     }
     Ok(())
@@ -235,21 +236,12 @@ async fn fetch(token: &str, id: &str) -> Result<Vec<u8>> {
     if !resp.status().is_success() {
         bail!("Discord has no file for that sound ({})", resp.status());
     }
-    if resp.content_length().is_some_and(|n| n as usize > LARGEST_BYTES) {
-        bail!("that sound is larger than any soundboard sound can be");
-    }
-    // Read a piece at a time and stopped at the limit, rather than trusting
-    // a Content-Length that need not be there or be true.
-    let mut resp = resp;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.context("reading the sound")? {
-        bytes.extend_from_slice(&chunk);
-        if bytes.len() > LARGEST_BYTES {
-            bail!("that sound is larger than any soundboard sound can be");
-        }
-    }
-    tokio::fs::create_dir_all(cache_dir()).await.ok();
-    let _ = tokio::fs::write(&path, &bytes).await;
+    let limit = crate::net::body::Limit::new(LARGEST_BYTES as u64, std::time::Duration::from_secs(60));
+    let bytes = match resp.read_bytes(limit).await {
+        Err(crate::net::body::BodyError::TooLarge(_)) => bail!("that sound is larger than any soundboard sound can be"),
+        read => read.context("reading the sound")?,
+    };
+    let _ = crate::files::keep(&path, &bytes).await;
     Ok(bytes)
 }
 

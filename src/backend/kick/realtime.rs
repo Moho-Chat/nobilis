@@ -18,6 +18,7 @@
 //! message. The keepalive is an empty object, sent by the server and answered
 //! in kind.
 
+use crate::net::body::Bounded as _;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,7 +73,7 @@ async fn post(http: &reqwest::Client, path: &str, bearer: Option<&str>, body: Va
     if !status.is_success() {
         bail!("Kick answered {status}");
     }
-    response.json().await.context("unreadable answer")
+    response.read_json().await.context("unreadable answer")
 }
 
 /// Numbers each request, which is how an answer is matched to what asked. One

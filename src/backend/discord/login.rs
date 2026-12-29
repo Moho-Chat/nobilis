@@ -12,6 +12,7 @@
 //! cannot render or a flat refusal, and files each attempt against the
 //! account's standing.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 pub(super) const REMOTE_AUTH_URL: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
@@ -168,7 +169,7 @@ pub(super) async fn run_qr_login(state: &AppState, login_id: &str, reauth_accoun
         )
     .await
         .context("exchanging ticket for token")?
-        .json()
+        .read_json()
         .await
         .context("parsing token exchange response")?;
     let encrypted_token = resp
@@ -233,7 +234,7 @@ pub(super) async fn finish_login(
         .send()
         .await
         .context("fetching Discord profile")?
-        .json()
+        .read_json()
         .await
         .context("parsing Discord profile response")?;
     let user_id = me.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("profile response missing id"))?.to_string();

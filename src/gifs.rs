@@ -24,6 +24,7 @@
 //! the account's way, through Tor where the account is, and is never made
 //! directly instead when no route is ready.
 
+use crate::net::body::Bounded as _;
 use crate::model::Embed;
 use crate::state::AppState;
 use std::collections::HashMap;
@@ -216,8 +217,8 @@ async fn describe(state: &AppState, account_id: &str, link: &GifLink) -> Option<
     }
     // Only the head of the page: the tags are in it, and the rest is not worth
     // reading however long it is.
-    let html = response.text().await.ok()?;
-    let head = &html[..html.len().min(256 * 1024)];
+    let head = response.read_head(256 * 1024, crate::net::body::PAGE.within).await.ok()?;
+    let head = &String::from_utf8_lossy(&head);
     let found = match link {
         GifLink::Tenor { url } => from_tenor_page(head, url),
         GifLink::Giphy { .. } => None,

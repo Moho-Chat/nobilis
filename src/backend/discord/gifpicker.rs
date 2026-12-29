@@ -12,6 +12,7 @@
 //! Answers are kept for a few minutes. Opening the picker twice, or typing a
 //! word and deleting it, is not a reason to ask again.
 
+use crate::net::body::Bounded as _;
 use super::*;
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -101,10 +102,10 @@ pub async fn list_gifs(state: &AppState, account_id: &str, query: &str) -> Resul
         .context("asking Discord for GIFs")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "asking Discord for GIFs"));
     }
-    let answer: Value = resp.json().await.context("reading Discord's GIFs")?;
+    let answer: Value = resp.read_json().await.context("reading Discord's GIFs")?;
     let parsed = parse_gifs(&answer);
 
     let mut cache = CACHE.lock().unwrap();

@@ -9,6 +9,7 @@
 //! refusals that mean the session is over (`invalid_auth`, `token_revoked`, `account_inactive`...) halt the client:
 //! nothing more is sent with that token, so a revoked session is never asked again and again.
 
+use crate::net::body::Bounded as _;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -214,7 +215,7 @@ impl Api {
             let response = request.send().await.map_err(|e| ApiError::Network(network_words(&e)))?;
             let status = response.status().as_u16();
             let retry = retry_after(response.headers());
-            let text = response.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
+            let text = response.read_text().await.map_err(|e| ApiError::Network(e.to_string()))?;
             let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             if status == 429 || json["error"].as_str() == Some("ratelimited") {
                 let wait = retry.unwrap_or(Duration::from_secs(1)).min(LONGEST_WAIT);
@@ -260,7 +261,7 @@ impl Api {
             request = request.header(reqwest::header::COOKIE, cookie);
         }
         let response = request.send().await.map_err(|e| ApiError::Network(network_words(&e)))?;
-        let json: Value = response.json().await.unwrap_or(Value::Null);
+        let json: Value = response.read_json().await.unwrap_or(Value::Null);
         if json["ok"].as_bool() == Some(true) {
             return Ok(json);
         }
@@ -305,28 +306,29 @@ impl Api {
         self.held.lock().unwrap_or_else(|e| e.into_inner()).insert(method.to_string(), Instant::now() + wait + Duration::from_millis(100));
     }
 
-    /// Reads a file the workspace keeps (`url_private`, a thumbnail), with the session: Slack serves none of them to a
-    /// stranger. Only Slack's own hosts are asked, so a message cannot send the session elsewhere.
-    pub async fn bytes(&self, url: &str) -> Result<(Vec<u8>, Option<String>), ApiError> {
-        let (bytes, content_type) = self.fetch(url).await?;
+    /// Saves a file the workspace keeps (`url_private`, a thumbnail) to `to`, with the session: Slack serves none of
+    /// them to a stranger. Only Slack's own hosts are asked, so a message cannot send the session elsewhere.
+    pub async fn save(&self, url: &str, to: &std::path::Path) -> Result<(), ApiError> {
+        let (response, content_type) = self.fetch(url).await?;
         // A session Slack does not take is answered with its sign-in page rather than the file.
         if content_type.as_deref().is_some_and(|t| t.starts_with("text/html")) {
             return Err(ApiError::Network("Slack answered with a web page, not the file".into()));
         }
-        Ok((bytes, content_type))
+        response.read_to_file(to, crate::media_cache::limit_for(to)).await.map_err(|e| ApiError::Network(e.to_string()))?;
+        Ok(())
     }
 
     /// A canvas's content, which is itself HTML: told from a sign-in page by the block Slack puts every canvas in.
     pub async fn canvas(&self, url: &str) -> Result<String, ApiError> {
-        let (bytes, _) = self.fetch(url).await?;
-        let html = String::from_utf8_lossy(&bytes).to_string();
+        let (response, _) = self.fetch(url).await?;
+        let html = response.read_text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         if !is_canvas(&html) {
             return Err(ApiError::Network("Slack answered with a web page, not the canvas".into()));
         }
         Ok(html)
     }
 
-    async fn fetch(&self, url: &str) -> Result<(Vec<u8>, Option<String>), ApiError> {
+    async fn fetch(&self, url: &str) -> Result<(reqwest::Response, Option<String>), ApiError> {
         if self.halted() {
             return Err(ApiError::Unauthorized("invalid_auth".into()));
         }
@@ -337,14 +339,13 @@ impl Api {
         if let Some(cookie) = self.session.cookie_header() {
             request = request.header(reqwest::header::COOKIE, cookie);
         }
-        let response = request.send().await.map_err(|e| ApiError::Network(network_words(&e)))?;
+        let response = crate::net::body::begin(request).await.map_err(|e| ApiError::Network(e.to_string()))?;
         let status = response.status();
         if !status.is_success() {
             return Err(ApiError::Network(format!("the file answered {}", status.as_u16())));
         }
         let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let bytes = response.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-        Ok((bytes.to_vec(), content_type))
+        Ok((response, content_type))
     }
 
     /// Sends a file's bytes to the address `files.getUploadURLExternal` gave (the upload's own, which carries no token).

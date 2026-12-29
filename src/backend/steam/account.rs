@@ -11,6 +11,7 @@
 //! lasts months, and a client that waits for it to run out finds out by being
 //! signed out; Steam will give a fresh one while the old one is still good.
 
+use crate::net::body::Bounded as _;
 use super::link::Link;
 use super::proto::*;
 use crate::accounts::SteamAccountConfig;
@@ -103,7 +104,7 @@ async fn dictionary(key: &str) -> Arc<Dictionary> {
         let http = http.clone();
         async move {
             let url = format!("https://community.fastly.steamstatic.com/textfilter/gettextfilterdictionary?type={kind}&language=english&v=1");
-            let raw = http.get(url).send().await.ok().filter(|r| r.status().is_success())?.bytes().await.ok()?;
+            let raw = http.get(url).send().await.ok().filter(|r| r.status().is_success())?.read_bytes(crate::net::body::PICTURE).await.ok()?;
             Some(super::web::plain(&raw).lines().map(str::to_string).collect::<Vec<_>>())
         }
     };

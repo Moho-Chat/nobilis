@@ -6,6 +6,7 @@
 //! list. A post is opened as the thread it is (see `open_thread`), and posting is
 //! one request that makes the thread and its first message together.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// How many posts one page holds.
@@ -132,7 +133,7 @@ async fn search_page(token: &str, channel_id: &str, sort_by: &str, archived: boo
             tracing::debug!("discord: thread search (archived={archived}) answered {}", resp.status());
             return Ok(None);
         }
-        let answer: Value = resp.json().await.context("reading the forum")?;
+        let answer: Value = resp.read_json().await.context("reading the forum")?;
         if let Some(wait) = index_not_ready(&answer) {
             tracing::debug!("discord: the forum's search index is not ready (attempt {attempt}); waiting {wait:?}");
             tokio::time::sleep(wait).await;
@@ -222,7 +223,7 @@ pub async fn list_forum_posts(state: &AppState, account_id: &str, buffer_id: &st
             if !resp.status().is_success() {
                 return None;
             }
-            let list: Vec<Value> = resp.json().await.ok()?;
+            let list: Vec<Value> = resp.read_json().await.ok()?;
             list.into_iter().next()
         }
     });
@@ -276,10 +277,10 @@ pub async fn create_forum_post(state: &AppState, account_id: &str, buffer_id: &s
     .context("making the post")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "making the post"));
     }
-    let thread: Value = resp.json().await.context("reading the new post")?;
+    let thread: Value = resp.read_json().await.context("reading the new post")?;
     let thread_id = thread["id"].as_str().context("Discord made a post with no id")?;
     // Opened the way any post is, which files it under the forum and reads its
     // first page.

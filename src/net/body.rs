@@ -40,11 +40,24 @@ pub const ANSWER: Limit = Limit::new(64 * MB, Duration::from_secs(5 * 60));
 pub const STATE: Limit = Limit::new(512 * MB, Duration::from_secs(60 * 60));
 /// A file somebody shared that has to be held in memory, to be decrypted or looked at before it is kept.
 pub const HELD_FILE: Limit = Limit::new(256 * MB, Duration::from_secs(30 * 60));
-/// A file somebody shared, written to disk as it arrives. The most any of these services takes is a few gigabytes.
-pub const FILE: Limit = Limit::new(4096 * MB, Duration::from_secs(4 * 60 * 60));
+/// A file somebody shared, written to disk as it arrives. The most any of the services read this way takes is one
+/// gigabyte; the caches are swept back to their own sizes afterwards.
+pub const FILE: Limit = Limit::new(2048 * MB, Duration::from_secs(4 * 60 * 60));
 
 /// How long a body may send nothing before it is given up on.
 const STALLED: Duration = Duration::from_secs(90);
+/// How long a server may take to begin its answer.
+const TO_BEGIN: Duration = Duration::from_secs(60);
+
+/// Sends a request whose answer may take as long as its body's own limit, rather than as long as its client allows an
+/// ordinary call: a client's minute is right for a question and cuts a large file off part of the way. What may still
+/// not take long is for the answer to begin.
+pub async fn begin(request: reqwest::RequestBuilder) -> Result<reqwest::Response, BodyError> {
+    match tokio::time::timeout(TO_BEGIN, request.timeout(FILE.within).send()).await {
+        Ok(answer) => answer.map_err(|e| BodyError::Broken(e.without_url().to_string())),
+        Err(_) => Err(BodyError::TooSlow),
+    }
+}
 
 /// Why a body was not read.
 #[derive(Debug)]
@@ -65,7 +78,7 @@ impl std::fmt::Display for BodyError {
             BodyError::TooLarge(most) if *most >= MB => write!(f, "that is larger than {} MB", most / MB),
             BodyError::TooLarge(most) => write!(f, "that is larger than {most} bytes"),
             BodyError::TooSlow => f.write_str("the server took too long to send it"),
-            BodyError::Broken(why) => write!(f, "the connection broke off: {why}"),
+            BodyError::Broken(why) => write!(f, "the connection failed: {why}"),
             BodyError::NotJson(e) => write!(f, "the answer could not be read: {e}"),
             BodyError::Disk(e) => write!(f, "it could not be kept: {e}"),
         }

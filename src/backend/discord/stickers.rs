@@ -12,6 +12,7 @@
 //! it could send in a DM. Where each may go is applied here, so the picker can
 //! say so before the server refuses.
 
+use crate::net::body::Bounded as _;
 use super::*;
 use std::sync::{Mutex, OnceLock};
 
@@ -80,12 +81,7 @@ pub async fn lottie_file(token: &str, id: &str) -> Result<String> {
         if !resp.status().is_success() {
             bail!("Discord has no animation for that sticker ({})", resp.status());
         }
-        let bytes = resp.bytes().await.context("reading the sticker")?;
-        tokio::fs::create_dir_all(&dir).await.ok();
-        // Written beside and renamed, so a reader never finds half a file.
-        let partial = dir.join(format!("{id}.json.part"));
-        tokio::fs::write(&partial, &bytes).await.context("saving the sticker")?;
-        tokio::fs::rename(&partial, &path).await.context("saving the sticker")?;
+        resp.read_to_file(&path, crate::net::body::PICTURE).await.context("saving the sticker")?;
     }
     Ok(format!("file://{}", path.display()))
 }
@@ -163,7 +159,7 @@ async fn standard_packs(token: &str) -> Vec<(String, Vec<Sticker>)> {
         if !resp.status().is_success() {
             return None;
         }
-        Some(read_packs(&resp.json::<Value>().await.ok()?))
+        Some(read_packs(&resp.read_json::<Value>().await.ok()?))
     }
     .await;
     match fetched {
@@ -257,7 +253,7 @@ pub async fn send(state: &AppState, buffer_id: &str, token: &str, sticker_id: &s
     .context("sending a Discord sticker")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", super::send::refused(state, buffer_id, status, &text));
     }
     super::send_guard::record_own_send(buffer_id);

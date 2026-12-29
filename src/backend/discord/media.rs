@@ -5,6 +5,7 @@
 //! for a fresh link. That noticing is here, along with the thumbnail cache
 //! that keeps the log from pulling full-size images it will draw at 480px.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// Downloads a preview of each image attachment and records where it landed.
@@ -59,8 +60,6 @@ pub(super) async fn fetch_thumbnail(src: &str, cache_key: &str) -> Option<String
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Some(format!("file://{}", path.display()));
     }
-    tokio::fs::create_dir_all(&dir).await.ok()?;
-
     let resp = tokio::time::timeout(std::time::Duration::from_secs(20), anonymous_client().get(src).send())
         .await
         .ok()?
@@ -68,8 +67,7 @@ pub(super) async fn fetch_thumbnail(src: &str, cache_key: &str) -> Option<String
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
-    tokio::fs::write(&path, &bytes).await.ok()?;
+    resp.read_to_file(&path, crate::net::body::PICTURE).await.ok()?;
     Some(format!("file://{}", path.display()))
 }
 
@@ -461,7 +459,7 @@ pub(super) async fn run_resign(state: &AppState, buffer_id: &str, mut stale: Vec
         if !resp.status().is_success() {
             bail!("Discord refused the request ({})", resp.status());
         }
-        let page: Vec<Value> = resp.json().await.context("parsing the re-signed page")?;
+        let page: Vec<Value> = resp.read_json().await.context("parsing the re-signed page")?;
         if page.is_empty() {
             break;
         }
@@ -546,7 +544,7 @@ pub async fn refresh_attachments(state: &AppState, buffer_id: &str, message_id: 
     if !resp.status().is_success() {
         bail!("Discord refused the request ({})", resp.status());
     }
-    let messages: Vec<Value> = resp.json().await.context("parsing the re-fetched message")?;
+    let messages: Vec<Value> = resp.read_json().await.context("parsing the re-fetched message")?;
     let message = messages
         .iter()
         .find(|m| m["id"].as_str() == Some(message_id))
@@ -566,13 +564,18 @@ pub(super) fn guild_icon_cache_dir() -> std::path::PathBuf {
         .join("discord-icons")
 }
 
+/// The file a guild's icon is kept in, where the id and the hash are what those are made of. Both come off the wire.
+fn guild_icon_file(guild_id: &str, hash: &str) -> Option<std::path::PathBuf> {
+    let known = crate::files::is_id(guild_id) && crate::files::is_id(hash);
+    known.then(|| crate::files::in_folder(&guild_icon_cache_dir(), &format!("{guild_id}-{hash}.png")))?
+}
+
 /// Where a guild's icon would already be on disk, if it has been fetched.
 ///
 /// Keyed by the icon hash as well as the guild id, so a server changing its
 /// icon fetches the new one rather than showing the old one forever.
 pub(super) async fn cached_guild_icon(guild_id: &str, icon_hash: Option<&str>) -> Option<String> {
-    let hash = icon_hash?;
-    let path = guild_icon_cache_dir().join(format!("{guild_id}-{hash}.png"));
+    let path = guild_icon_file(guild_id, icon_hash?)?;
     tokio::fs::try_exists(&path).await.unwrap_or(false).then(|| format!("file://{}", path.display()))
 }
 
@@ -589,8 +592,7 @@ pub(super) async fn cached_guild_icon(guild_id: &str, icon_hash: Option<&str>) -
 pub(super) fn cache_guild_icon(state: AppState, account_id: String, guild_id: String, icon_hash: Option<String>) {
     let Some(hash) = icon_hash else { return };
     tokio::spawn(async move {
-        let dir = guild_icon_cache_dir();
-        let path = dir.join(format!("{guild_id}-{hash}.png"));
+        let Some(path) = guild_icon_file(&guild_id, &hash) else { return };
         if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
             // Animated icons have an a_ prefix and are served as .gif; asking
             // for .png yields a still frame of the same thing, which is what a
@@ -604,8 +606,7 @@ pub(super) fn cache_guild_icon(state: AppState, account_id: String, guild_id: St
                 tracing::debug!("discord: guild icon for {guild_id} returned HTTP {}", resp.status());
                 return;
             }
-            let Ok(bytes) = resp.bytes().await else { return };
-            if tokio::fs::create_dir_all(&dir).await.is_err() || tokio::fs::write(&path, &bytes).await.is_err() {
+            if resp.read_to_file(&path, crate::net::body::PICTURE).await.is_err() {
                 return;
             }
         }
@@ -769,9 +770,7 @@ pub async fn restore_guild_icon(path: &std::path::Path) -> Result<std::path::Pat
     if !resp.status().is_success() {
         bail!("Discord answered {} for that icon", resp.status());
     }
-    let bytes = resp.bytes().await?;
-    tokio::fs::create_dir_all(guild_icon_cache_dir()).await?;
-    tokio::fs::write(path, &bytes).await?;
+    resp.read_to_file(path, crate::net::body::PICTURE).await?;
     Ok(path.to_path_buf())
 }
 
