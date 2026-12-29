@@ -294,7 +294,7 @@ async fn try_qr_login(state: &AppState, login_id: &str, homeserver_url: &str) ->
     spawn(state.clone(), saved);
     state.events.emit("matrixLoginResult", json!({ "loginId": login_id, "success": true, "account": account_json }));
     tracing::info!(
-        "matrix qr login[{login_id}]: signed in as {user_id}, {}",
+        "matrix qr login[{login_id}]: signed in, {}",
         if secrets.is_some() { "verified, with the account's keys" } else { "without the account's keys" }
     );
 

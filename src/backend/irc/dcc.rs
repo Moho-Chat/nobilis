@@ -801,7 +801,7 @@ async fn finish(
             if scrap {
                 let _ = tokio::fs::remove_file(part).await;
             } else {
-                tracing::info!("dcc: keeping {} to resume from", part.display());
+                tracing::info!("dcc: keeping the part file to resume from");
             }
             Err(e)
         }
@@ -1023,7 +1023,7 @@ pub async fn offer_file(state: &AppState, account_id: &str, nick: &str, path: &s
     sender
         .send(irc::proto::Command::PRIVMSG(nick.to_string(), ctcp))
         .map_err(|e| anyhow!("telling {nick} about it: {e}"))?;
-    tracing::info!("dcc: offering \"{name}\" ({size} bytes) to {nick} on {advertise}:{port}");
+    tracing::info!("dcc: offering a file ({size} bytes) on {advertise}:{port}");
 
     let prefs_rate = state.dcc_prefs.get().max_rate;
     let id = transfer.id.clone();
@@ -1073,7 +1073,8 @@ pub async fn offer_file(state: &AppState, account_id: &str, nick: &str, path: &s
                 }
             }
             Err(e) => {
-                tracing::warn!("dcc: sending failed: {e:#}");
+                // The chain names the person and the file; the root says what went wrong.
+                tracing::warn!("dcc: sending failed: {}", e.root_cause());
                 fail(&state, &id, &format!("{e:#}"));
             }
         }
@@ -1127,11 +1128,11 @@ async fn serve_file(
 ) -> Result<()> {
     // The listener is dropped either way once this returns, so an offer that
     // nobody took does not leave a port open behind it.
-    let (mut sock, peer) = wait_for_taker(&listener, OFFER_TIMEOUT, cancel).await?;
+    let (mut sock, _) = wait_for_taker(&listener, OFFER_TIMEOUT, cancel).await?;
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         bail!("cancelled");
     }
-    tracing::info!("dcc: {peer} is taking the file");
+    tracing::info!("dcc: the other side is taking the file");
     on_accepted();
 
     let mut file = tokio::fs::File::open(path).await.with_context(|| format!("opening {path}"))?;
@@ -1341,7 +1342,7 @@ pub async fn incoming(state: &AppState, account_id: &str, from: &str, buffer: &s
     announce(state, &transfer);
 
     if prefs.auto_accept {
-        tracing::info!("dcc: accepting \"{}\" from {from} automatically", transfer.file_name);
+        tracing::info!("dcc: accepting an offered file automatically");
         accept(state, &transfer.id);
     }
 }
@@ -1375,12 +1376,7 @@ pub fn accept(state: &AppState, id: &str) {
         if let Some(t) = state.runtime.update_dcc(&id, |t| t.state = crate::runtime::DccState::Receiving) {
             announce(&state, &t);
         }
-        tracing::info!(
-            "dcc: receiving \"{}\" from {} over {}",
-            offer.file_name,
-            transport.describe(),
-            dir.display()
-        );
+        tracing::info!("dcc: receiving a file over {}", transport.describe());
 
         // Where a previous attempt at this exact file got to, and whether
         // the sender will carry on from there. Both answers can be no, and
@@ -1388,12 +1384,7 @@ pub fn accept(state: &AppState, id: &str) {
         let (resume_from, part_override) =
             negotiate_resume(&state, &transfer.account_id, &transfer.from, &offer, &dir).await;
         if resume_from > 0 {
-            tracing::info!(
-                "dcc: {} agreed to continue \"{}\" from {}",
-                transfer.from,
-                offer.file_name,
-                human_size(resume_from)
-            );
+            tracing::info!("dcc: the sender agreed to continue from {}", human_size(resume_from));
             if let Some(t) = state.runtime.update_dcc(&id, |t| t.received = resume_from) {
                 announce(&state, &t);
             }
@@ -1434,7 +1425,7 @@ pub fn accept(state: &AppState, id: &str) {
 
         match result {
             Ok(path) => {
-                tracing::info!("dcc: saved {}", path.display());
+                tracing::info!("dcc: a file was saved");
                 stop_chasing(&part_path(&path));
                 if let Some(t) = state.runtime.update_dcc(&id, |t| {
                     t.state = crate::runtime::DccState::Done;
@@ -1446,7 +1437,7 @@ pub fn accept(state: &AppState, id: &str) {
                 }
             }
             Err(e) => {
-                tracing::warn!("dcc: {:#}", e);
+                tracing::warn!("dcc: receiving failed: {}", e.root_cause());
                 fail(&state, &id, &format!("{e:#}"));
                 // Asked for again, if asking again is likely to help. See
                 // `ask_again` for the four things that have to be true.
@@ -1496,10 +1487,7 @@ async fn ask_again(state: &AppState, account_id: &str, from: &str, offer: &DccSe
         return;
     };
     if !should_ask_again(&part, have) {
-        tracing::info!(
-            "dcc: not asking {from} for \"{}\" again - the last attempt brought nothing more, or it has been asked enough",
-            offer.file_name
-        );
+        tracing::info!("dcc: not asking for the file again - the last attempt brought nothing more, or it has been asked enough");
         return;
     }
 
@@ -1511,12 +1499,7 @@ async fn ask_again(state: &AppState, account_id: &str, from: &str, offer: &DccSe
     if sender.send(irc::proto::Command::PRIVMSG(from.to_string(), request.clone())).is_err() {
         return;
     }
-    tracing::info!(
-        "dcc: asking {from} again for \"{}\" ({} of {} so far): {request}",
-        offer.file_name,
-        human_size(have),
-        human_size(offer.size)
-    );
+    tracing::info!("dcc: asking again for a file ({} of {} so far)", human_size(have), human_size(offer.size));
 }
 
 /// How long to hold a passive listener open waiting to be dialled.
@@ -1585,7 +1568,7 @@ async fn receive_passive(
     sender
         .send(irc::proto::Command::PRIVMSG(from.to_string(), reply))
         .map_err(|e| anyhow!("answering {from}'s passive offer: {e}"))?;
-    tracing::info!("dcc: listening on {advertise}:{port} for {from} to send \"{}\"", offer.file_name);
+    tracing::info!("dcc: listening on {advertise}:{port} for a file to be sent");
 
     let accepted = tokio::time::timeout(PASSIVE_WAIT, listener.accept()).await;
     let (stream, peer) = match accepted {
@@ -1643,20 +1626,20 @@ async fn negotiate_resume(
         stop_waiting(offer.port);
         return (0, None);
     }
-    tracing::info!("dcc: asking {from} to continue \"{}\" from {have} of {}", offer.file_name, offer.size);
+    tracing::info!("dcc: asking the sender to continue from {have} of {}", offer.size);
 
     match tokio::time::timeout(ACCEPT_WAIT, waiting).await {
         Ok(Ok(position)) if position <= have => (position, Some(part)),
         // A sender answering with an offset past what we hold would have us
         // write a hole into the middle of the file.
         Ok(Ok(position)) => {
-            tracing::warn!("dcc: {from} wants to start at {position}, past the {have} bytes held; starting over");
+            tracing::warn!("dcc: the sender wants to start at {position}, past the {have} bytes held; starting over");
             (0, None)
         }
         Ok(Err(_)) => (0, None),
         Err(_) => {
             stop_waiting(offer.port);
-            tracing::info!("dcc: {from} did not answer the resume; starting over");
+            tracing::info!("dcc: the sender did not answer the resume; starting over");
             (0, None)
         }
     }

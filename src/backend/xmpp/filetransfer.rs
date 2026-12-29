@@ -180,7 +180,7 @@ pub async fn jingle_iq(state: &AppState, handle: &Handle, from: Jid, id: &str, j
             buffer_id: buffer.id,
             ..Default::default()
         };
-        tracing::info!("xmpp[{}]: {peer} offers {} ({} bytes)", handle.account_id, t.file.name, t.file.size);
+        tracing::info!("xmpp[{}]: a file is offered ({} bytes)", handle.account_id, t.file.size);
         handle.session().transfers.insert(sid, t);
         announce(state, handle);
         return;
@@ -332,7 +332,7 @@ async fn finish(state: &AppState, handle: &Handle, sid: &str, from: Jid, t: Tran
         let who = handle.session().shown_name(&from.to_bare());
         state.runtime.record_message_at(state, &handle.account_id, &b.name, "dm", &who, "", false, "chat", None, Some(format!("jingle-{sid}")), false, None, Vec::new(), vec![attachment], Some(from.to_bare().to_string()), None, None, None);
     }
-    tracing::info!("xmpp[{}]: received {} ({} bytes) directly", handle.account_id, t.file.name, t.file.size);
+    tracing::info!("xmpp[{}]: received a file ({} bytes) directly", handle.account_id, t.file.size);
     let _ = handle.request(Some(from), true, terminate(sid, "success")).await;
 }
 

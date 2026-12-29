@@ -61,7 +61,7 @@ fn forget_missing(state: &AppState, account_id: &str, slug: &str) {
     }
     // Its placeholder too, put up while it was being looked up.
     state.runtime.remove_buffer(state, &crate::model::buffer_id(account_id, &gone));
-    tracing::info!("kick[{account_id}]: {gone} is not a Kick channel any more; taken off the saved list");
+    tracing::info!("kick[{account_id}]: a saved channel is not a Kick channel any more; taken off the list");
     state.runtime.report_progress(state, account_id, &format!("{gone} is not on Kick any more - taken off your channels"));
 }
 
@@ -321,7 +321,7 @@ pub(super) async fn run(state: &AppState, config: &KickAccountConfig, account_id
             Err(e) if no_such_channel(&e) => forget_missing(state, account_id, &slug),
             Err(e) => {
                 let words = format!("{e:#}");
-                tracing::warn!("kick[{account_id}]: {slug}: {words}");
+                tracing::warn!("kick[{account_id}]: a channel: {words}");
                 // Being told to slow down is not the same as being told no.
                 // A channel refused for the rate limit is asked for again in
                 // a moment; without that it is simply missing from the list
@@ -393,7 +393,7 @@ pub(super) async fn run(state: &AppState, config: &KickAccountConfig, account_id
                         // Kick refusing the request, used to vanish: the join
                         // page sat there and nothing appeared.
                         Err(e) => {
-                            tracing::warn!("kick[{account_id}]: could not watch {handle}: {e:#}");
+                            tracing::warn!("kick[{account_id}]: could not watch a channel: {e:#}");
                             match reply {
                                 Some(reply) => {
                                     let _ = reply.send(Err(format!("{e:#}")));

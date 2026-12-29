@@ -63,7 +63,7 @@ pub(super) async fn playback_for(state: &AppState, buffer_id: &str, http: &reqwe
     match api::playback(http, &channel.slug).await {
         Ok(p) => {
             if p.ads_opt_out == Some(false) {
-                tracing::warn!("kick: the address for {} no longer opts out of ads", channel.slug);
+                tracing::warn!("kick: a channel's address no longer opts out of ads");
             }
             Some(p)
         }

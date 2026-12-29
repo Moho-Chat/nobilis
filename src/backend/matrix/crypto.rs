@@ -213,7 +213,7 @@ impl CryptoSession {
             Err(e) => return Err(e).context("initializing OlmMachine"),
         };
         if !dropped.is_empty() {
-            tracing::warn!("matrix crypto: removed the stored signing identity of {} - it held more than one key; asking the server again", dropped.join(", "));
+            tracing::warn!("matrix crypto: removed {} stored signing identity(ies) that held more than one key; asking the server again", dropped.len());
             machine.mark_all_tracked_users_as_dirty().await.context("asking for the removed identities again")?;
         }
         Ok(Self { machine, outgoing_lock: AsyncMutex::new(()) })

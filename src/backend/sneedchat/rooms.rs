@@ -94,11 +94,11 @@ pub(super) async fn settle_rooms(state: &AppState, account_id: &str, session: &S
     let Some(config) = state.accounts.get_sneedchat(account_id) else { return };
     let (rooms, changed) = adopt_uuids(&config.rooms, &catalogue);
     if changed {
-        tracing::info!("sneedchat[{account_id}]: rooms moved to the new chat: {:?}", rooms.iter().map(|r| &r.name).collect::<Vec<_>>());
+        tracing::info!("sneedchat[{account_id}]: {} room(s) moved to the new chat", rooms.len());
         let _ = state.accounts.set_sneedchat_rooms(account_id, rooms);
     } else if !config.rooms_chosen && config.rooms.is_empty() {
         if let Some(room) = courtesy_room(&catalogue) {
-            tracing::info!("sneedchat[{account_id}]: opening #{} for a new account", room.name);
+            tracing::info!("sneedchat[{account_id}]: opening a first room for a new account");
             let _ = state.accounts.set_sneedchat_rooms(account_id, vec![room]);
         }
     }

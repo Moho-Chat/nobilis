@@ -763,7 +763,7 @@ fn ordinary_embeds(d: &Value) -> Vec<Embed> {
             // its content somewhere this does not read looks. Logged whole, so
             // what Discord actually sent is on record rather than guessed at.
             if description.is_none() && fields.is_empty() && embed["image"].is_null() && embed["thumbnail"].is_null() {
-                tracing::info!("discord: an embed with only a title, as sent: {embed}");
+                tracing::debug!("discord: an embed with only a title, as sent: {embed}");
             }
             Some(Embed {
                 title,
@@ -1800,7 +1800,7 @@ pub async fn reread_embeds(state: &AppState, buffer_id: &str) -> Result<usize> {
         let fresh = extract_embeds(msg);
         let thin = |e: &model::Embed| e.description.is_none() && e.fields.is_empty();
         if !stored.embeds.is_empty() && stored.embeds.iter().all(thin) {
-            tracing::info!(
+            tracing::debug!(
                 "discord: a message whose card was only a title, whole: embeds={} components={} flags={} type={}",
                 msg["embeds"],
                 msg["components"],

@@ -100,7 +100,7 @@ pub async fn handle(state: &AppState, handle: &Handle, message: Message) {
         if let Some(carbon) = payload(&message, name, ns::CARBONS) {
             let from_us = message.from.as_ref().is_some_and(|f| f.to_bare() == handle.own());
             if !from_us {
-                tracing::warn!("xmpp[{}]: a carbon from {:?}, which is not this account", handle.account_id, message.from);
+                tracing::warn!("xmpp[{}]: a carbon that is not from this account", handle.account_id);
                 return;
             }
             if let Some((inner, _)) = xml::child(carbon, "forwarded", ns::FORWARD).and_then(forwarded_message) {
@@ -395,7 +395,7 @@ async fn decrypt_in_place(state: &AppState, handle: &Handle, conv: &Conv, p: &mu
             if let (Some(o), Some(sender), Some(env)) = (&omemo, conv.real_jid.as_deref(), &p.omemo2) {
                 for d in done.content.iter().filter_map(super::omemo::atm::parse) {
                     let applied = o.store().receive_trust(sender, env.sid, handle.own().as_str(), &d);
-                    tracing::info!("xmpp[{}]: a trust message from {sender}/{}: {applied} decision(s) applied now", handle.account_id, env.sid);
+                    tracing::info!("xmpp[{}]: a trust message from device {}: {applied} decision(s) applied now", handle.account_id, env.sid);
                 }
             }
             if let (Some((device, v2)), Some(jid)) = (done.answer, conv.real_jid.as_deref().and_then(|j| j.parse::<BareJid>().ok())) {

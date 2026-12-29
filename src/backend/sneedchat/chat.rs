@@ -1145,7 +1145,7 @@ impl Ctx<'_> {
         for m in chat.rooms.lock().unwrap().get(uuid).map(|r| r.members.clone()).unwrap_or_default() {
             chat.answer(&format!("side:{}", m.uuid), Ok(()));
         }
-        tracing::info!("sneedchat[{account_id}]: joined {name}");
+        tracing::info!("sneedchat[{account_id}]: joined a room");
     }
 
     /// One log entry, live or from a history page (`paged`): history is never
@@ -1519,7 +1519,8 @@ fn pending_file_ready(state: &AppState, chat: &Arc<Chat>, http: &http::HttpClien
     if tiles.is_empty() {
         // The row no longer shows a file as processing, yet no tile can be read in it.
         if chat.pending_files.lock().unwrap().contains_key(message) {
-            tracing::info!("sneedchat: {message} is no longer processing, but its row has no file tile: {}", html.chars().take(600).collect::<String>());
+            tracing::info!("sneedchat: {message} is no longer processing, but its row has no file tile");
+            tracing::debug!("sneedchat: the row of {message}: {}", html.chars().take(600).collect::<String>());
         }
         return;
     }

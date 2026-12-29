@@ -227,7 +227,7 @@ pub async fn restore(state: &AppState, path: &str, buffer_id: Option<&str>, mess
         "telegram-media" | "telegram-avatars" => match crate::backend::telegram::media::restore_cached(state, &path).await {
             Ok(path) => path,
             Err(e) => {
-                tracing::warn!("telegram: fetching {} again: {e:#}", path.display());
+                tracing::warn!("telegram: fetching a file again: {e:#}");
                 return Err(e);
             }
         },

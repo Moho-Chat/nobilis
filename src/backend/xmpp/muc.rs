@@ -270,7 +270,7 @@ pub async fn self_ping_all(state: &AppState, handle: &Handle) {
         let answer = handle.request(Some(me), false, super::xml::empty("ping", "urn:xmpp:ping")).await;
         tracing::debug!("xmpp[{}]: self-ping of {room}: {:?}", handle.account_id, answer.as_ref().map(|_| ()).map_err(|f| &f.condition));
         if let Some(why) = still_there(&answer) {
-            tracing::info!("xmpp[{}]: no longer in {room} ({why}); joining again", handle.account_id);
+            tracing::info!("xmpp[{}]: no longer in a room ({why}); joining again", handle.account_id);
             if let Some(r) = handle.session().rooms.get_mut(&room) {
                 r.joined = false;
             }
@@ -398,7 +398,7 @@ pub async fn handle_presence(state: &AppState, handle: &Handle, p: &Presence) {
                         if h.session().rooms.get(&r).is_none_or(|x| x.joined) {
                             return;
                         }
-                        tracing::info!("xmpp[{}]: joining {r} again after its service restarted", h.account_id);
+                        tracing::info!("xmpp[{}]: joining a room again after its service restarted", h.account_id);
                         let _ = join(&s, &h, &r, Some(&n), None).await;
                     }
                 });

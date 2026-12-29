@@ -907,7 +907,7 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                         if !replaying {
                             state.runtime.set_conn_state(state, &account_id, ConnState::Connected, None);
                         }
-                        tracing::info!("discord[{account_id}]: ready as {username}{}", if replaying { " (from the last run)" } else { "" });
+                        tracing::info!("discord[{account_id}]: ready{}", if replaying { " (from the last run)" } else { "" });
 
                         // For an account in relatively few guilds, READY's own
                         // `guilds` array already carries full guild objects
@@ -1358,7 +1358,7 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                         let attachments = all_attachments(d);
                         let body = extract_body(d).unwrap_or_default();
                         if is_empty_message(&body, &embeds, &attachments) {
-                            tracing::info!("discord[{account_id}]: a message in {buffer_name} was dropped - it has nothing to show (type {})", d["type"]);
+                            tracing::info!("discord[{account_id}]: a message in {channel_id} was dropped - it has nothing to show (type {})", d["type"]);
                             continue;
                         }
                         let body = resolve_mentions(&body, d, &config.user_id, config.display_name.as_deref());
@@ -1763,7 +1763,8 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                     // before being answered produces exactly that and no
                     // CALL_DELETE at all.
                     "CALL_CREATE" | "CALL_UPDATE" => {
-                        tracing::info!("discord[{account_id}]: {t} {}", brief(d));
+                        tracing::info!("discord[{account_id}]: {t}");
+                        tracing::debug!("discord[{account_id}]: {t} {}", brief(d));
                         let Some(channel_id) = d["channel_id"].as_str() else { continue };
                         let ringing = d["ringing"]
                             .as_array()
@@ -1845,7 +1846,8 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                     // usually watching for.
                     other => {
                         if other.starts_with("STREAM_") || other.starts_with("CALL_") || other.starts_with("VOICE_") {
-                            tracing::info!("discord[{account_id}]: {other} (not handled here) {}", brief(d));
+                            tracing::info!("discord[{account_id}]: {other} (not handled here)");
+                            tracing::debug!("discord[{account_id}]: {other} {}", brief(d));
                         } else {
                             tracing::debug!("discord[{account_id}]: {other} (not handled here)");
                         }

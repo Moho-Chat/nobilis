@@ -586,7 +586,8 @@ where
     };
     let rate = config.sample_rate();
     let channels = config.channels();
-    tracing::info!("audio: capturing from {:?} at {rate}Hz {channels}ch", device.to_string());
+    tracing::info!("audio: capturing at {rate}Hz {channels}ch");
+    tracing::debug!("audio: capturing from {:?}", device.to_string());
 
     let level = Arc::new(Mutex::new(0.0f32));
     let active = Arc::new(AtomicBool::new(true));
@@ -641,7 +642,7 @@ where
     let mut system_streams = Vec::new();
     match route {
         Route::Device(want) => match route_when_ready(Stream::Input, &want, &existing) {
-            Ok(on) => tracing::info!("audio: input routed to {on:?}"),
+            Ok(on) => tracing::debug!("audio: input routed to {on:?}"),
             // Being recorded on a different microphone than the one chosen is
             // worse than being told the choice did not take - but only a
             // choice can be betrayed. Failing to reach the default leaves the
@@ -667,7 +668,8 @@ where
             // where it is.
             system_streams = our_streams(Stream::Input)?.into_iter().filter(|i| !existing.contains(i)).collect();
             system_capture_streams().lock().unwrap().extend(system_streams.iter().cloned());
-            tracing::info!("audio: recording what is played, from {monitor}");
+            tracing::info!("audio: recording what is played");
+            tracing::debug!("audio: recorded from {monitor}");
         }
         Route::AsOpened => {}
     }
@@ -774,7 +776,8 @@ pub fn start_playback(device_id: Option<&str>) -> Result<Playback> {
     let config = device.default_output_config().context("querying the output device")?;
     let rate = config.sample_rate();
     let channels = config.channels();
-    tracing::info!("audio: playing to {:?} at {rate}Hz {channels}ch", device.to_string());
+    tracing::info!("audio: playing at {rate}Hz {channels}ch");
+    tracing::debug!("audio: playing to {:?}", device.to_string());
     let existing = our_streams(Stream::Output).unwrap_or_default();
 
     let buffer = Arc::new(Mutex::new(std::collections::VecDeque::<i16>::new()));
@@ -892,7 +895,7 @@ pub fn start_playback(device_id: Option<&str>) -> Result<Playback> {
     // problem, so a failure here is a warning: hearing the call from the wrong
     // speakers beats not hearing it at all.
     match route_when_ready(Stream::Output, device_id.unwrap_or(""), &existing) {
-        Ok(on) => tracing::info!("audio: output routed to {on:?}"),
+        Ok(on) => tracing::debug!("audio: output routed to {on:?}"),
         Err(e) => tracing::warn!("audio: could not route output: {e:#}"),
     }
 

@@ -5034,7 +5034,7 @@ pub async fn dispatch(
                         Err(e) => {
                             // Said here as well as handed back: the window shows
                             // the reason for a moment, and the log keeps it.
-                            tracing::warn!("sneedchat[{}]: sending to {} failed{}: {e:#}", buffer.account_id, buffer.name, if attachment_path.is_some() { " (with a file)" } else { "" });
+                            tracing::warn!("sneedchat[{}]: sending failed{}: {e:#}", buffer.account_id, if attachment_path.is_some() { " (with a file)" } else { "" });
                             (None, Some(format!("{e:#}")))
                         }
                     }
@@ -7332,7 +7332,7 @@ pub async fn dispatch(
                             for _ in 0..120 {
                                 if let Some(handle) = state.runtime.xmpp_handle(&id) {
                                     if let Err(e) = backend::xmpp::roster::add_contact(&handle, &inviter, None, None, Some(&preauth)).await {
-                                        tracing::info!("xmpp[{id}]: adding {inviter}, who sent the invitation: {e}");
+                                        tracing::info!("xmpp[{id}]: adding whoever sent the invitation: {e}");
                                     }
                                     return;
                                 }

@@ -82,7 +82,8 @@ pub fn note(state: &AppState, buffer_id: &str, msg_id: &str, raw: &tl::enums::Me
     // Said when a message has markup that gave no buttons, so what the bot sent is on record rather than guessed at.
     if let Some(markup) = m.reply_markup.as_ref().filter(|_| components.is_empty()) {
         let text = format!("{markup:?}");
-        tracing::info!("telegram: message {msg_id} carries markup with no buttons this client draws: {}", text.chars().take(400).collect::<String>());
+        tracing::info!("telegram: message {msg_id} carries markup with no buttons this client draws");
+        tracing::debug!("telegram: the markup of {msg_id}: {}", text.chars().take(400).collect::<String>());
     }
     if components.is_empty() && !edited {
         return;

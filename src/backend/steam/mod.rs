@@ -164,10 +164,10 @@ pub async fn send_files(
         send_message(state, buffer, caption).await?;
     }
     for (path, spoiler) in files {
-        let url = web::send_file(&link, &buffer.account_id, config.steamid, &config.refresh_token, target, path, *spoiler, progress)
+        web::send_file(&link, &buffer.account_id, config.steamid, &config.refresh_token, target, path, *spoiler, progress)
             .await
-            .inspect_err(|why| tracing::info!("steam[{}]: a file to {} was not sent: {why}", buffer.account_id, buffer.name))?;
-        tracing::info!("steam[{}]: sent a file to {}: {url}", buffer.account_id, buffer.name);
+            .inspect_err(|why| tracing::info!("steam[{}]: a file was not sent: {why}", buffer.account_id))?;
+        tracing::info!("steam[{}]: sent a file", buffer.account_id);
     }
     Ok(())
 }

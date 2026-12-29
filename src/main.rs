@@ -16,6 +16,7 @@ mod highlights;
 mod ignores;
 mod ipc;
 mod logfile;
+mod logscrub;
 mod media_cache;
 mod model;
 mod notify;
@@ -203,6 +204,8 @@ fn init_logging() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(std::io::stdout().is_terminal())
+                // Addresses cut to their host before anything is written (`logscrub`).
+                .with_writer(logscrub::Scrubbed(std::io::stdout))
                 // A line that cannot be written is dropped, and nothing else. The
                 // daemon outlives the window that started it, and takes that window's
                 // pipes with it as dead ends: tracing-subscriber's default reports
@@ -212,7 +215,7 @@ fn init_logging() {
                 .log_internal_errors(false),
         )
         // The same lines in the log file, once a frontend has named one.
-        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(logfile::make_writer).log_internal_errors(false))
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(logscrub::Scrubbed(logfile::make_writer)).log_internal_errors(false))
         .init();
 
     // A panic is the line most worth having, and stderr is the dead pipe above.

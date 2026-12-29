@@ -293,7 +293,8 @@ pub async fn note_stream(state: &AppState, account_id: &str, dispatch: &str, d: 
     // of this is documented, so the first time a real stream goes past is the
     // only chance to see what Discord actually sends - and a dispatch read
     // once from a log beats a field guessed at twice.
-    tracing::info!("discord[{account_id}]: {dispatch} {}", redacted(d));
+    tracing::info!("discord[{account_id}]: {dispatch}");
+    tracing::debug!("discord[{account_id}]: {dispatch} {}", redacted(d));
 
     let Some(stream_key) = d["stream_key"].as_str() else { return };
     let owner = StreamKey::owner(stream_key);
@@ -550,7 +551,8 @@ fn redacted(d: &Value) -> String {
 
 /// A stream that has ended, ours or anybody's.
 pub fn note_stream_gone(state: &AppState, account_id: &str, d: &Value) {
-    tracing::info!("discord[{account_id}]: STREAM_DELETE {}", redacted(d));
+    tracing::info!("discord[{account_id}]: STREAM_DELETE");
+    tracing::debug!("discord[{account_id}]: STREAM_DELETE {}", redacted(d));
     let Some(stream_key) = d["stream_key"].as_str() else { return };
     pending().lock().unwrap().remove(&slot(account_id, stream_key));
     state.events.emit(

@@ -1753,8 +1753,8 @@ impl Runtime {
         // every one of those.
         let carried = self.get_buffer(&old_id);
         match state.store.move_buffer(&old_id, &new_id) {
-            Ok(moved) => tracing::info!("{account_id}: \"{old_name}\" is now \"{new_name}\", {moved} messages moved"),
-            Err(e) => tracing::warn!("{account_id}: moving \"{old_name}\" to \"{new_name}\": {e:#}"),
+            Ok(moved) => tracing::info!("{account_id}: a conversation was renamed, {moved} messages moved"),
+            Err(e) => tracing::warn!("{account_id}: moving a renamed conversation's messages: {e:#}"),
         }
         self.remove_buffer(state, &old_id);
         self.ensure_buffer(state, account_id, new_name, kind);

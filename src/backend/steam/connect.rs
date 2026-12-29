@@ -641,7 +641,7 @@ impl Drive<'_> {
                         }
                     }
                 }
-                other => tracing::info!("steam[{}]: a notification this client does not use: {other:?}", self.account_id),
+                other => tracing::debug!("steam[{}]: a notification this client does not use: {other:?}", self.account_id),
             },
             other => tracing::debug!("steam[{}]: message {other}", self.account_id),
         }

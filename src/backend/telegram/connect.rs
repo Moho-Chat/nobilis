@@ -158,7 +158,7 @@ async fn stay(state: &AppState, config: &TelegramAccountConfig, account_id: &str
     let handle = Handle { client: link.client.clone(), session: link.session.clone(), own: own.clone(), names: Default::default() };
     state.runtime.set_telegram_handle(account_id, handle.clone());
     state.runtime.set_conn_state(state, account_id, ConnState::Connected, None);
-    tracing::info!("telegram[{account_id}]: connected as {} ({})", config.user_id, config.username.as_deref().unwrap_or("no username"));
+    tracing::info!("telegram[{account_id}]: connected as {}", config.user_id);
     // The conversations, in the background: the connection is up whether or not this succeeds.
     tokio::spawn({
         let (state, account_id, handle) = (state.clone(), account_id.to_string(), handle.clone());

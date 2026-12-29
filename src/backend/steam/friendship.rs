@@ -80,7 +80,7 @@ pub async fn add(link: &Link, target: &Target) -> Result<Added, String> {
     };
     let answer: ClientAddFriendResponse = link.ask(emsg::CLIENT_ADD_FRIEND, &request).await.map_err(|e| e.to_string())?;
     let code = answer.eresult.unwrap_or(eresult::FAIL);
-    tracing::info!("steam: asking to add {target:?}: result {code}, id {:?}", answer.steam_id_added);
+    tracing::info!("steam: asking to add a friend: result {code}, id {:?}", answer.steam_id_added);
     if code != eresult::OK {
         return Err(refusal_of(code, target));
     }
