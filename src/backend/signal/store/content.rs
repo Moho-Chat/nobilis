@@ -41,13 +41,13 @@ fn thread_id(conn: &Connection, thread: &Thread) -> Result<Option<i64>> {
     let found = match thread {
         Thread::Contact(service_id) => conn
             .query_row(
-                "SELECT id FROM threads WHERE recipient_id = ?1",
+                "SELECT id FROM threads WHERE recipient_id = sealkey(?1)",
                 [service_id.raw_uuid().as_bytes().to_vec()],
                 |row| row.get(0),
             )
             .optional()?,
         Thread::Group(master_key) => conn
-            .query_row("SELECT id FROM threads WHERE group_master_key = ?1", [master_key.as_slice()], |row| row.get(0))
+            .query_row("SELECT id FROM threads WHERE group_master_key = sealkey(?1)", [master_key.as_slice()], |row| row.get(0))
             .optional()?,
     };
     Ok(found)
@@ -57,7 +57,7 @@ impl SignalStore {
     /// Whether the account has left (or been taken out of) the group: the same answer as `is_group_left`, for code that
     /// is not async.
     pub fn has_left(&self, master_key: &[u8; 32]) -> bool {
-        self.read(|conn| Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM left_groups WHERE master_key = ?1)", [master_key.as_slice()], |row| row.get(0))?))
+        self.read(|conn| Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM left_groups WHERE master_key = sealkey(?1))", [master_key.as_slice()], |row| row.get(0))?))
             .unwrap_or(false)
     }
 
@@ -65,7 +65,7 @@ impl SignalStore {
     /// among them, for Note to Self). Signal keeps no list of conversations on its server; this is what there is of one.
     pub fn people_with_messages(&self) -> Result<Vec<uuid::Uuid>> {
         self.read(|conn| {
-            let mut people = conn.prepare("SELECT id, recipient_id FROM threads WHERE recipient_id IS NOT NULL")?;
+            let mut people = conn.prepare("SELECT id, unseal(recipient_id) FROM threads WHERE recipient_id IS NOT NULL")?;
             let mut messages = conn.prepare(&format!("SELECT {MESSAGE_COLUMNS} FROM thread_messages WHERE thread_id = ?1 ORDER BY ts DESC"))?;
             let threads = people.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
             let mut out = Vec::new();
@@ -98,13 +98,13 @@ fn says_something(content: &Content) -> bool {
 fn ensure_thread_id(conn: &Connection, thread: &Thread) -> Result<i64> {
     Ok(match thread {
         Thread::Contact(service_id) => conn.query_row(
-            "INSERT INTO threads (recipient_id, group_master_key) VALUES (?1, NULL)
+            "INSERT INTO threads (recipient_id, group_master_key) VALUES (sealkey(?1), NULL)
              ON CONFLICT (recipient_id) DO UPDATE SET recipient_id = excluded.recipient_id RETURNING id",
             [service_id.raw_uuid().as_bytes().to_vec()],
             |row| row.get(0),
         )?,
         Thread::Group(master_key) => conn.query_row(
-            "INSERT INTO threads (recipient_id, group_master_key) VALUES (NULL, ?1)
+            "INSERT INTO threads (recipient_id, group_master_key) VALUES (NULL, sealkey(?1))
              ON CONFLICT (group_master_key) DO UPDATE SET group_master_key = excluded.group_master_key RETURNING id",
             [master_key.as_slice()],
             |row| row.get(0),
@@ -206,7 +206,7 @@ impl ContentsStore for SignalStore {
                 "INSERT OR REPLACE INTO thread_messages (
                     ts, thread_id, sender_service_id, sender_device_id, destination_service_id, needs_receipt,
                     unidentified_sender, content_body, was_plaintext, server_ts, pni_verified
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 ) VALUES (?1, ?2, sealkey(?3), ?4, seal(?5), ?6, ?7, seal(?8), ?9, ?10, seal(?11))",
                 params![
                     ts,
                     thread_id,
@@ -271,9 +271,9 @@ impl ContentsStore for SignalStore {
         let found: Option<ThreadKey> = self.read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT t.group_master_key, t.recipient_id FROM threads t
+                    "SELECT unseal(t.group_master_key), unseal(t.recipient_id) FROM threads t
                      JOIN thread_messages m ON t.id = m.thread_id
-                     WHERE m.sender_service_id = ?1 AND m.ts = ?2",
+                     WHERE m.sender_service_id = sealkey(?1) AND m.ts = ?2",
                     params![sender, ts],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -350,7 +350,7 @@ impl ContentsStore for SignalStore {
             tx.execute(
                 "INSERT INTO contacts
                     (uuid, phone_number, name, profile_key, expire_timer, expire_timer_version, inbox_position, avatar)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 VALUES (sealkey(?1), seal(?2), seal(?3), seal(?4), ?5, ?6, ?7, seal(?8))
                  ON CONFLICT (uuid) DO UPDATE SET
                     phone_number = excluded.phone_number, name = excluded.name, profile_key = excluded.profile_key,
                     expire_timer = excluded.expire_timer, expire_timer_version = excluded.expire_timer_version,
@@ -369,7 +369,7 @@ impl ContentsStore for SignalStore {
             if let Some((identity_key, is_verified)) = verification {
                 tx.execute(
                     "INSERT OR REPLACE INTO contacts_verification_state (destination_aci, identity_key, is_verified)
-                     VALUES (?1, ?2, ?3)",
+                     VALUES (sealkey(?1), seal(?2), ?3)",
                     params![uuid, identity_key, is_verified],
                 )?;
             }
@@ -391,7 +391,7 @@ impl ContentsStore for SignalStore {
         let uuid = id.raw_uuid().as_bytes().to_vec();
         self.read(|conn| {
             conn.query_row(
-                &format!("SELECT {CONTACT_COLUMNS} FROM {CONTACT_FROM} WHERE c.uuid = ?1"),
+                &format!("SELECT {CONTACT_COLUMNS} FROM {CONTACT_FROM} WHERE c.uuid = sealkey(?1)"),
                 [uuid],
                 |row| Ok(contact_from_row(row)),
             )
@@ -424,7 +424,7 @@ impl ContentsStore for SignalStore {
                 "INSERT INTO groups (master_key, title, revision, invite_link_password, access_control, avatar,
                     description, members, pending_members, requesting_members, disappearing_messages_timer,
                     announcements_only, banned_members)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 VALUES (sealkey(?1), seal(?2), ?3, seal(?4), seal(?5), seal(?6), seal(?7), seal(?8), seal(?9), seal(?10), ?11, ?12, seal(?13))
                  ON CONFLICT (master_key) DO UPDATE SET
                     title = excluded.title, revision = excluded.revision,
                     invite_link_password = excluded.invite_link_password, access_control = excluded.access_control,
@@ -448,7 +448,7 @@ impl ContentsStore for SignalStore {
                     banned
                 ],
             )?;
-            tx.execute("DELETE FROM left_groups WHERE master_key = ?1", [master_key.as_slice()])?;
+            tx.execute("DELETE FROM left_groups WHERE master_key = sealkey(?1)", [master_key.as_slice()])?;
             Ok(())
         })
     }
@@ -465,7 +465,7 @@ impl ContentsStore for SignalStore {
     async fn group(&self, master_key: GroupMasterKeyBytes) -> Result<Option<Group>> {
         self.read(|conn| {
             conn.query_row(
-                &format!("SELECT {GROUP_COLUMNS} FROM groups WHERE master_key = ?1"),
+                &format!("SELECT {GROUP_COLUMNS} FROM groups WHERE master_key = sealkey(?1)"),
                 [master_key.as_slice()],
                 |row| Ok(group_from_row(row)),
             )
@@ -477,7 +477,7 @@ impl ContentsStore for SignalStore {
 
     async fn mark_group_left(&self, master_key: GroupMasterKeyBytes) -> Result<()> {
         self.write(|tx| {
-            tx.execute("INSERT OR IGNORE INTO left_groups (master_key) VALUES (?1)", [master_key.as_slice()])?;
+            tx.execute("INSERT OR IGNORE INTO left_groups (master_key) VALUES (sealkey(?1))", [master_key.as_slice()])?;
             Ok(())
         })
     }
@@ -485,7 +485,7 @@ impl ContentsStore for SignalStore {
     async fn is_group_left(&self, master_key: GroupMasterKeyBytes) -> Result<bool> {
         self.read(|conn| {
             Ok(conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM left_groups WHERE master_key = ?1)",
+                "SELECT EXISTS (SELECT 1 FROM left_groups WHERE master_key = sealkey(?1))",
                 [master_key.as_slice()],
                 |row| row.get(0),
             )?)
@@ -495,7 +495,7 @@ impl ContentsStore for SignalStore {
     async fn save_group_avatar(&self, master_key: GroupMasterKeyBytes, avatar: &AvatarBytes) -> Result<()> {
         self.write(|tx| {
             tx.execute(
-                "INSERT OR REPLACE INTO group_avatars (group_master_key, bytes) VALUES (?1, ?2)",
+                "INSERT OR REPLACE INTO group_avatars (group_master_key, bytes) VALUES (sealkey(?1), seal(?2))",
                 params![master_key.as_slice(), avatar],
             )?;
             Ok(())
@@ -505,7 +505,7 @@ impl ContentsStore for SignalStore {
     async fn group_avatar(&self, master_key: GroupMasterKeyBytes) -> Result<Option<AvatarBytes>> {
         self.read(|conn| {
             Ok(conn
-                .query_row("SELECT bytes FROM group_avatars WHERE group_master_key = ?1", [master_key.as_slice()], |row| {
+                .query_row("SELECT unseal(bytes) FROM group_avatars WHERE group_master_key = sealkey(?1)", [master_key.as_slice()], |row| {
                     row.get(0)
                 })
                 .optional()?)
@@ -519,15 +519,15 @@ impl ContentsStore for SignalStore {
         let key = key.bytes.to_vec();
         self.write(|tx| {
             let existing: Option<Vec<u8>> = tx
-                .query_row("SELECT key FROM profile_keys WHERE uuid = ?1", [&uuid], |row| row.get(0))
+                .query_row("SELECT unseal(key) FROM profile_keys WHERE uuid = sealkey(?1)", [&uuid], |row| row.get(0))
                 .optional()?;
             let changed = existing.as_ref() != Some(&key);
             if existing.is_some() && changed {
-                tx.execute("DELETE FROM profiles WHERE uuid = ?1", [&uuid])?;
-                tx.execute("DELETE FROM profile_avatars WHERE uuid = ?1", [&uuid])?;
+                tx.execute("DELETE FROM profiles WHERE uuid = sealkey(?1)", [&uuid])?;
+                tx.execute("DELETE FROM profile_avatars WHERE uuid = sealkey(?1)", [&uuid])?;
             }
             tx.execute(
-                "INSERT INTO profile_keys (uuid, key) VALUES (?1, ?2)
+                "INSERT INTO profile_keys (uuid, key) VALUES (sealkey(?1), seal(?2))
                  ON CONFLICT (uuid) DO UPDATE SET key = excluded.key",
                 params![uuid, key],
             )?;
@@ -538,7 +538,7 @@ impl ContentsStore for SignalStore {
     async fn profile_key(&self, service_id: &ServiceId) -> Result<Option<ProfileKey>> {
         let uuid = service_id.raw_uuid().as_bytes().to_vec();
         let bytes: Option<Vec<u8>> = self.read(|conn| {
-            Ok(conn.query_row("SELECT key FROM profile_keys WHERE uuid = ?1", [uuid], |row| row.get(0)).optional()?)
+            Ok(conn.query_row("SELECT unseal(key) FROM profile_keys WHERE uuid = sealkey(?1)", [uuid], |row| row.get(0)).optional()?)
         })?;
         Ok(bytes.and_then(|bytes| bytes.try_into().ok().map(ProfileKey::create)))
     }
@@ -552,7 +552,7 @@ impl ContentsStore for SignalStore {
             tx.execute(
                 "INSERT OR REPLACE INTO profiles
                     (uuid, given_name, family_name, about, about_emoji, avatar, unrestricted_unidentified_access)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (sealkey(?1), seal(?2), seal(?3), seal(?4), seal(?5), seal(?6), ?7)",
                 params![
                     uuid.as_bytes().to_vec(),
                     given_name,
@@ -572,7 +572,7 @@ impl ContentsStore for SignalStore {
             conn.query_row(
                 &format!(
                     "SELECT {PROFILE_COLUMNS} FROM profile_keys pk JOIN profiles p ON p.uuid = pk.uuid
-                     WHERE pk.uuid = ?1 AND pk.key = ?2"
+                     WHERE pk.uuid = sealkey(?1) AND unseal(pk.key) = ?2"
                 ),
                 params![uuid.as_bytes().to_vec(), key.bytes.to_vec()],
                 |row| Ok(profile_from_row(row)),
@@ -585,7 +585,7 @@ impl ContentsStore for SignalStore {
     async fn save_profile_avatar(&mut self, uuid: Uuid, _key: ProfileKey, profile: &AvatarBytes) -> Result<()> {
         self.write(|tx| {
             tx.execute(
-                "INSERT OR REPLACE INTO profile_avatars (uuid, bytes) VALUES (?1, ?2)",
+                "INSERT OR REPLACE INTO profile_avatars (uuid, bytes) VALUES (sealkey(?1), seal(?2))",
                 params![uuid.as_bytes().to_vec(), profile],
             )?;
             Ok(())
@@ -595,7 +595,7 @@ impl ContentsStore for SignalStore {
     async fn profile_avatar(&self, uuid: Uuid, _key: ProfileKey) -> Result<Option<AvatarBytes>> {
         self.read(|conn| {
             Ok(conn
-                .query_row("SELECT bytes FROM profile_avatars WHERE uuid = ?1", [uuid.as_bytes().to_vec()], |row| {
+                .query_row("SELECT unseal(bytes) FROM profile_avatars WHERE uuid = sealkey(?1)", [uuid.as_bytes().to_vec()], |row| {
                     row.get(0)
                 })
                 .optional()?)
@@ -606,7 +606,7 @@ impl ContentsStore for SignalStore {
         let manifest = serde_json::to_string(&pack.manifest)?;
         self.write(|tx| {
             tx.execute(
-                "INSERT OR REPLACE INTO sticker_packs (id, key, manifest) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO sticker_packs (id, key, manifest) VALUES (sealkey(?1), seal(?2), seal(?3))",
                 params![pack.id, pack.key, manifest],
             )?;
             Ok(())
@@ -615,7 +615,7 @@ impl ContentsStore for SignalStore {
 
     async fn sticker_pack(&self, id: &[u8]) -> Result<Option<StickerPack>> {
         self.read(|conn| {
-            conn.query_row("SELECT id, key, manifest FROM sticker_packs WHERE id = ?1", [id], |row| {
+            conn.query_row("SELECT unseal(id), unseal(key), unseal(manifest) FROM sticker_packs WHERE id = sealkey(?1)", [id], |row| {
                 Ok(sticker_pack_from_row(row))
             })
             .optional()?
@@ -624,12 +624,12 @@ impl ContentsStore for SignalStore {
     }
 
     async fn remove_sticker_pack(&mut self, id: &[u8]) -> Result<bool> {
-        self.write(|tx| Ok(tx.execute("DELETE FROM sticker_packs WHERE id = ?1", [id])? > 0))
+        self.write(|tx| Ok(tx.execute("DELETE FROM sticker_packs WHERE id = sealkey(?1)", [id])? > 0))
     }
 
     async fn sticker_packs(&self) -> Result<Self::StickerPacksIter> {
         let packs = self.read(|conn| {
-            let mut stmt = conn.prepare("SELECT id, key, manifest FROM sticker_packs")?;
+            let mut stmt = conn.prepare("SELECT unseal(id), unseal(key), unseal(manifest) FROM sticker_packs")?;
             let rows = stmt.query_map([], |row| Ok(sticker_pack_from_row(row)))?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?;

@@ -25,8 +25,8 @@ pub(super) fn uuid_from_blob(bytes: &[u8]) -> Result<Uuid> {
 }
 
 /// The columns of a contact joined to its verification state, in the order `CONTACT_COLUMNS` names them.
-pub(super) const CONTACT_COLUMNS: &str = "c.uuid, c.phone_number, c.name, c.profile_key, c.expire_timer, \
-     c.expire_timer_version, c.inbox_position, c.avatar, cv.identity_key, cv.is_verified";
+pub(super) const CONTACT_COLUMNS: &str = "unseal(c.uuid), unseal(c.phone_number), unseal(c.name), unseal(c.profile_key), c.expire_timer, \
+     c.expire_timer_version, c.inbox_position, unseal(c.avatar), unseal(cv.identity_key), cv.is_verified";
 
 pub(super) const CONTACT_FROM: &str =
     "contacts c LEFT JOIN contacts_verification_state cv ON c.uuid = cv.destination_aci";
@@ -79,8 +79,9 @@ pub(super) fn verified_flag(verified: &Verified) -> Option<bool> {
     }
 }
 
-pub(super) const GROUP_COLUMNS: &str = "master_key, title, revision, invite_link_password, access_control, avatar, \
-     description, members, pending_members, requesting_members, disappearing_messages_timer, announcements_only, banned_members";
+pub(super) const GROUP_COLUMNS: &str = "unseal(master_key), unseal(title), revision, unseal(invite_link_password), \
+     unseal(access_control), unseal(avatar), unseal(description), unseal(members), unseal(pending_members), \
+     unseal(requesting_members), disappearing_messages_timer, announcements_only, unseal(banned_members)";
 
 pub(super) fn group_from_row(row: &Row<'_>) -> Result<(GroupMasterKeyBytes, Group)> {
     let master_key: Vec<u8> = row.get(0)?;
@@ -108,7 +109,8 @@ pub(super) fn group_from_row(row: &Row<'_>) -> Result<(GroupMasterKeyBytes, Grou
 }
 
 pub(super) const PROFILE_COLUMNS: &str =
-    "p.given_name, p.family_name, p.about, p.about_emoji, p.avatar, p.unrestricted_unidentified_access";
+    "unseal(p.given_name), unseal(p.family_name), unseal(p.about), unseal(p.about_emoji), unseal(p.avatar), \
+     p.unrestricted_unidentified_access";
 
 pub(super) fn profile_from_row(row: &Row<'_>) -> Result<Profile> {
     let given_name: Option<String> = row.get(0)?;
@@ -122,8 +124,8 @@ pub(super) fn profile_from_row(row: &Row<'_>) -> Result<Profile> {
     })
 }
 
-pub(super) const MESSAGE_COLUMNS: &str = "ts, server_ts, sender_service_id, sender_device_id, destination_service_id, \
-     needs_receipt, unidentified_sender, content_body, was_plaintext, pni_verified";
+pub(super) const MESSAGE_COLUMNS: &str = "ts, server_ts, unseal(sender_service_id), sender_device_id, unseal(destination_service_id), \
+     needs_receipt, unidentified_sender, unseal(content_body), was_plaintext, unseal(pni_verified)";
 
 pub(super) fn message_from_row(row: &Row<'_>) -> Result<Content> {
     let ts: i64 = row.get(0)?;

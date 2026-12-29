@@ -118,7 +118,7 @@ async fn sweep_accounts(state: &AppState) {
             sweep(state, &handle.store).await;
             continue;
         }
-        let path = super::store::path_for(&account.aci);
+        let path = super::store::AccountFiles::of(&account.aci).current();
         if !path.exists() {
             continue;
         }

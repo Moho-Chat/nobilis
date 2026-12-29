@@ -12,6 +12,7 @@
 //! lifecycle around it, and the translation of what it hands back (`inbox`).
 
 use super::memory::{Memory, Synced};
+use super::store::SignalStoreError;
 use super::store::{self, OnNewIdentity, SignalStore};
 use super::{inbox, local, Command, Handle};
 use crate::accounts::SignalAccountConfig;
@@ -41,7 +42,7 @@ pub enum Ending {
 }
 
 /// What an error from the library means for the connection.
-pub fn classify(error: &PresageError<super::store::SignalStoreError>, days_away: Option<i64>) -> Ending {
+pub fn classify(error: &PresageError<SignalStoreError>, days_away: Option<i64>) -> Ending {
     match error {
         PresageError::ServiceError(ServiceError::Unauthorized) | PresageError::RelinkNecessary | PresageError::NotYetRegisteredError => {
             Ending::LinkAgain(unlinked_words(days_away))
@@ -148,14 +149,24 @@ async fn run(state: &AppState, config: &SignalAccountConfig, account_id: &str, d
     if let Err(e) = super::network::prepare(crate::net::route::router().routed(account_id) || config.use_tor).await {
         return Ending::Closed(format!("the route for this account is not ready: {e}"));
     }
-    let path = store::path_for(&config.aci);
+    let files = store::AccountFiles::of(&config.aci);
+    let path = files.current();
     if !path.exists() {
         return Ending::LinkAgain("This account's keys are not on this computer".to_string());
     }
     let store = match SignalStore::open(&path, OnNewIdentity::Trust) {
         Ok(store) => store,
+        Err(SignalStoreError::NotHere) => return Ending::LinkAgain("This account's keys are not on this computer".to_string()),
+        // Something unsealed is where the sealed store was: said, not retried for ever.
+        Err(SignalStoreError::Refused(why)) => return Ending::LinkAgain(why.to_string().trim_end_matches('.').to_string()),
         Err(e) => return Ending::Closed(format!("opening the account's store: {e}")),
     };
+    if files.has_stranger(&store) {
+        crate::atrest::tell("moho found an unprotected copy of a Signal account's keys beside the protected ones, and did not use it. An older moho may have made it.");
+    }
+    // What this store took the place of, if the account was linked again: as soon as the connection before this one has
+    // let go of it.
+    let mut retired = files.retire(&store);
     let mut manager: Manager<SignalStore, Registered> = match Manager::load_registered(store).await {
         Ok(manager) => manager,
         Err(e) => return classify(&e, days_away),
@@ -226,6 +237,9 @@ async fn run(state: &AppState, config: &SignalAccountConfig, account_id: &str, d
                 }
             }
             _ = sweeping.tick() => {
+                if !retired {
+                    retired = files.retire(manager.store());
+                }
                 // A notification profile's schedule turns on and off with the clock.
                 super::storage::apply_profile(state, account_id, &super::storage::current(account_id, manager.store()));
             }
@@ -242,7 +256,7 @@ async fn run(state: &AppState, config: &SignalAccountConfig, account_id: &str, d
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::store::SignalStoreError;
+    use super::SignalStoreError;
 
     type Error = PresageError<SignalStoreError>;
 

@@ -72,13 +72,8 @@ pub async fn export(state: &AppState, account_id: &str, path: &str, passphrase: 
     if path.trim().is_empty() {
         return Err("Choose where to save it".to_string());
     }
-    // A consistent copy of the store as it is now, taken by SQLite itself while the account keeps running.
-    let copied = super::store::folder().join(format!("export-{}.db", uuid::Uuid::new_v4().simple()));
-    let target = copied.to_string_lossy().to_string();
-    let made = handle.store.read(|conn| Ok(conn.execute("VACUUM INTO ?1", [&target])?)).map_err(|e| format!("copying the account's store: {e}"));
-    let db = made.and_then(|_| std::fs::read(&copied).map_err(|e| e.to_string()));
-    super::store::delete_files(&copied);
-    let db = db?;
+    // The store as it is now, unsealed in memory only: the file has its passphrase instead of this computer's key.
+    let db = handle.store.to_unsealed_bytes().map_err(|e| format!("copying the account's store: {e}"))?;
     let settings = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
     let passphrase = passphrase.to_string();
     let sealed = tokio::task::spawn_blocking(move || seal(&passphrase, &settings, &db)).await.map_err(|e| e.to_string())??;
@@ -100,23 +95,26 @@ pub async fn import(state: &AppState, path: &str, passphrase: &str) -> Result<St
     if state.accounts.get_signal(&account_id).is_some() {
         return Err("That account is already here. Remove it first if this file is to replace it".to_string());
     }
-    let store_path = super::store::path_for(&config.aci);
-    if store_path.exists() {
+    let files = super::store::AccountFiles::of(&config.aci);
+    if files.current().exists() {
         return Err("A store for that account is already on disk; remove the account first".to_string());
     }
-    if let Some(parent) = store_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    write_private(&store_path, &db).map_err(|e| format!("writing the account's store: {e}"))?;
-    // Opened once to be sure it is a store this moho can read (and brought up to date) before the account is added.
-    if let Err(e) = super::store::SignalStore::open(&store_path, presage::model::identity::OnNewIdentity::Trust) {
-        super::store::delete_files(&store_path);
-        return Err(format!("That store could not be opened: {e}"));
-    }
+    bring_in(&files, &super::store::path_for_link(&format!("import-{}", uuid::Uuid::new_v4().simple())), &db)?;
     let saved = state.accounts.add_signal(config).map_err(|e| e.to_string())?;
     super::spawn(state.clone(), saved);
     tracing::info!("signal[{account_id}]: the account was imported");
     Ok(account_id)
+}
+
+/// Makes the account's store, sealed as any new one is, from what the file held.
+fn bring_in(files: &super::store::AccountFiles, link: &Path, db: &[u8]) -> Result<(), String> {
+    let made = super::store::SignalStore::open(link, presage::model::identity::OnNewIdentity::Trust)
+        .and_then(|store| store.fill_from_unsealed_bytes(db))
+        .and_then(|()| files.publish(link));
+    made.map_err(|e| {
+        super::store::delete_link(link);
+        format!("That store could not be opened: {e}")
+    })
 }
 
 /// Writes a file only its owner can read.

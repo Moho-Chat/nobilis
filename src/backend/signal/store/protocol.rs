@@ -81,7 +81,7 @@ impl SessionStore for SignalProtocolStore {
         let record: Option<Vec<u8>> = self.store.read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT record FROM sessions WHERE address = ?1 AND device_id = ?2 AND identity = ?3",
+                    "SELECT unseal(record) FROM sessions WHERE address = sealkey(?1) AND device_id = ?2 AND identity = ?3",
                     params![name, device_id, identity],
                     |row| row.get(0),
                 )
@@ -97,7 +97,7 @@ impl SessionStore for SignalProtocolStore {
         let record = record.serialize()?;
         self.store.write(|tx| {
             tx.execute(
-                "INSERT INTO sessions (address, device_id, identity, record) VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO sessions (address, device_id, identity, record) VALUES (sealkey(?1), ?2, ?3, seal(?4))
                  ON CONFLICT (address, device_id, identity) DO UPDATE SET record = excluded.record",
                 params![name, device_id, identity, record],
             )?;
@@ -116,7 +116,7 @@ impl SessionStoreExt for SignalProtocolStore {
         let identity = self.identity.as_str();
         let ids: Vec<u32> = self.store.read(|conn| {
             let mut stmt = conn
-                .prepare("SELECT device_id FROM sessions WHERE address = ?1 AND device_id != ?2 AND identity = ?3")?;
+                .prepare("SELECT device_id FROM sessions WHERE address = sealkey(?1) AND device_id != ?2 AND identity = ?3")?;
             let rows = stmt.query_map(params![address, main, identity], |row| row.get::<_, u32>(0))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })?;
@@ -129,7 +129,7 @@ impl SessionStoreExt for SignalProtocolStore {
         let identity = self.identity.as_str();
         self.store.write(|tx| {
             tx.execute(
-                "DELETE FROM sessions WHERE address = ?1 AND device_id = ?2 AND identity = ?3",
+                "DELETE FROM sessions WHERE address = sealkey(?1) AND device_id = ?2 AND identity = ?3",
                 params![name, device_id, identity],
             )?;
             Ok(())
@@ -143,7 +143,7 @@ impl SessionStoreExt for SignalProtocolStore {
         let identity = self.identity.as_str();
         Ok(self
             .store
-            .write(|tx| Ok(tx.execute("DELETE FROM sessions WHERE address = ?1 AND identity = ?2", params![address, identity])?))?)
+            .write(|tx| Ok(tx.execute("DELETE FROM sessions WHERE address = sealkey(?1) AND identity = ?2", params![address, identity])?))?)
     }
 }
 
@@ -154,7 +154,7 @@ impl PreKeyStore for SignalProtocolStore {
         let identity = self.identity.as_str();
         let record: Option<Vec<u8>> = self.store.read(|conn| {
             Ok(conn
-                .query_row("SELECT record FROM pre_keys WHERE id = ?1 AND identity = ?2", params![id, identity], |row| {
+                .query_row("SELECT unseal(record) FROM pre_keys WHERE id = ?1 AND identity = ?2", params![id, identity], |row| {
                     row.get(0)
                 })
                 .optional()?)
@@ -168,7 +168,7 @@ impl PreKeyStore for SignalProtocolStore {
         let record = record.serialize()?;
         self.store.write(|tx| {
             tx.execute(
-                "INSERT INTO pre_keys (id, identity, record) VALUES (?1, ?2, ?3)
+                "INSERT INTO pre_keys (id, identity, record) VALUES (?1, ?2, seal(?3))
                  ON CONFLICT (id, identity) DO UPDATE SET record = excluded.record",
                 params![id, identity, record],
             )?;
@@ -249,7 +249,7 @@ impl SignedPreKeyStore for SignalProtocolStore {
         let record: Option<Vec<u8>> = self.store.read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT record FROM signed_pre_keys WHERE id = ?1 AND identity = ?2",
+                    "SELECT unseal(record) FROM signed_pre_keys WHERE id = ?1 AND identity = ?2",
                     params![id, identity],
                     |row| row.get(0),
                 )
@@ -268,7 +268,7 @@ impl SignedPreKeyStore for SignalProtocolStore {
         let record = record.serialize()?;
         self.store.write(|tx| {
             tx.execute(
-                "INSERT INTO signed_pre_keys (id, identity, record) VALUES (?1, ?2, ?3)
+                "INSERT INTO signed_pre_keys (id, identity, record) VALUES (?1, ?2, seal(?3))
                  ON CONFLICT (id, identity) DO UPDATE SET record = excluded.record",
                 params![id, identity, record],
             )?;
@@ -293,7 +293,7 @@ impl KyberPreKeyStore for SignalProtocolStore {
         let record: Option<Vec<u8>> = self.store.read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT record FROM kyber_pre_keys WHERE id = ?1 AND identity = ?2",
+                    "SELECT unseal(record) FROM kyber_pre_keys WHERE id = ?1 AND identity = ?2",
                     params![id, identity],
                     |row| row.get(0),
                 )
@@ -312,7 +312,7 @@ impl KyberPreKeyStore for SignalProtocolStore {
         let record = record.serialize()?;
         self.store.write(|tx| {
             tx.execute(
-                "INSERT INTO kyber_pre_keys (id, identity, record) VALUES (?1, ?2, ?3)
+                "INSERT INTO kyber_pre_keys (id, identity, record) VALUES (?1, ?2, seal(?3))
                  ON CONFLICT (id, identity) DO UPDATE SET record = excluded.record",
                 params![id, identity, record],
             )?;
@@ -354,7 +354,7 @@ impl KyberPreKeyStore for SignalProtocolStore {
                 Some(_) => {
                     let inserted = tx.execute(
                         "INSERT INTO base_keys_seen (kyber_pre_key_id, signed_pre_key_id, identity, base_key)
-                         VALUES (?1, ?2, ?3, ?4)",
+                         VALUES (?1, ?2, ?3, sealkey(?4))",
                         params![kyber_id, ec_id, identity, &*base_key],
                     );
                     match inserted {
@@ -392,7 +392,7 @@ impl KyberPreKeyStoreExt for SignalProtocolStore {
         let record = record.serialize()?;
         self.store.write(|tx| {
             tx.execute(
-                "INSERT INTO kyber_pre_keys (id, identity, is_last_resort, record) VALUES (?1, ?2, 1, ?3)
+                "INSERT INTO kyber_pre_keys (id, identity, is_last_resort, record) VALUES (?1, ?2, 1, seal(?3))
                  ON CONFLICT (id, identity) DO UPDATE SET is_last_resort = 1, record = excluded.record",
                 params![id, identity, record],
             )?;
@@ -405,7 +405,7 @@ impl KyberPreKeyStoreExt for SignalProtocolStore {
         let identity = self.identity.as_str();
         let records: Vec<Vec<u8>> = self.store.read(|conn| {
             let mut stmt =
-                conn.prepare("SELECT record FROM kyber_pre_keys WHERE identity = ?1 AND is_last_resort != 0")?;
+                conn.prepare("SELECT unseal(record) FROM kyber_pre_keys WHERE identity = ?1 AND is_last_resort != 0")?;
             let rows = stmt.query_map([identity], |row| row.get::<_, Vec<u8>>(0))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })?;
@@ -466,13 +466,13 @@ impl IdentityKeyStore for SignalProtocolStore {
         let replaced = self.store.write(|tx| {
             let existing: Option<Vec<u8>> = tx
                 .query_row(
-                    "SELECT record FROM identities WHERE address = ?1 AND identity = ?2",
+                    "SELECT unseal(record) FROM identities WHERE address = sealkey(?1) AND identity = ?2",
                     params![name, kind],
                     |row| row.get(0),
                 )
                 .optional()?;
             tx.execute(
-                "INSERT INTO identities (address, identity, record) VALUES (?1, ?2, ?3)
+                "INSERT INTO identities (address, identity, record) VALUES (sealkey(?1), ?2, seal(?3))
                  ON CONFLICT (address, identity) DO UPDATE SET record = excluded.record",
                 params![name, kind, &*bytes],
             )?;
@@ -512,7 +512,7 @@ impl IdentityKeyStore for SignalProtocolStore {
         let record: Option<Vec<u8>> = self.store.read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT record FROM identities WHERE address = ?1 AND identity = ?2",
+                    "SELECT unseal(record) FROM identities WHERE address = sealkey(?1) AND identity = ?2",
                     params![name, kind],
                     |row| row.get(0),
                 )
@@ -538,7 +538,7 @@ impl SenderKeyStore for SignalProtocolStore {
         self.store.write(|tx| {
             tx.execute(
                 "INSERT INTO sender_keys (address, device_id, identity, distribution_id, record)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 VALUES (sealkey(?1), ?2, ?3, sealkey(?4), seal(?5))
                  ON CONFLICT (address, device_id, identity, distribution_id) DO UPDATE SET record = excluded.record",
                 params![name, device_id, identity, distribution_id, record],
             )?;
@@ -559,8 +559,8 @@ impl SenderKeyStore for SignalProtocolStore {
         let record: Option<Vec<u8>> = self.store.read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT record FROM sender_keys
-                     WHERE address = ?1 AND device_id = ?2 AND identity = ?3 AND distribution_id = ?4",
+                    "SELECT unseal(record) FROM sender_keys
+                     WHERE address = sealkey(?1) AND device_id = ?2 AND identity = ?3 AND distribution_id = sealkey(?4)",
                     params![name, device_id, identity, distribution_id],
                     |row| row.get(0),
                 )

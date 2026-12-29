@@ -99,7 +99,7 @@ fn a_new_store_has_the_current_schema_and_a_second_open_does_not_redo_it() -> Te
     let s = SignalStore::open(&path, OnNewIdentity::Trust)?;
     assert_eq!(s.read(|c| kv_get(c, "k"))?, Some(b"v".to_vec()));
     let version: i64 = s.read(|c| Ok(c.pragma_query_value(None, "user_version", |r| r.get(0))?))?;
-    assert_eq!(version, schema::KNOWN_VERSION);
+    assert_eq!(version, seal::SEALED + schema::KNOWN_VERSION);
     Ok(())
 }
 
@@ -111,6 +111,10 @@ fn a_store_from_a_newer_moho_is_refused_and_left_alone() -> TestResult {
         let conn = Connection::open(&path)?;
         conn.pragma_update(None, "user_version", schema::KNOWN_VERSION + 1)?;
     }
+    let err = SignalStore::open(&path, OnNewIdentity::Trust).unwrap_err();
+    assert!(matches!(err, SignalStoreError::NewerSchema { .. }), "{err}");
+    // A sealed one too.
+    Connection::open(&path)?.pragma_update(None, "user_version", seal::SEALED + schema::KNOWN_VERSION + 1)?;
     let err = SignalStore::open(&path, OnNewIdentity::Trust).unwrap_err();
     assert!(matches!(err, SignalStoreError::NewerSchema { .. }), "{err}");
     Ok(())
@@ -560,9 +564,9 @@ async fn a_clone_is_the_same_store() -> TestResult {
 
 #[test]
 fn an_account_file_name_cannot_leave_the_folder() {
-    assert!(path_for("../../etc/passwd").starts_with(folder()));
-    assert_eq!(path_for("../x").file_name().unwrap(), "x.db");
-    assert!(path_for_link("a/../b").starts_with(folder()));
+    assert!(AccountFiles::of("../../etc/passwd").current().starts_with(files::folder()));
+    assert_eq!(AccountFiles::of("../x").current().file_name().unwrap(), "x.db");
+    assert!(path_for_link("a/../b").starts_with(files::folder()));
 }
 
 #[test]
@@ -608,4 +612,245 @@ async fn a_group_left_is_known_as_left_without_waiting() -> TestResult {
     assert!(s.has_left(&[4; 32]) && s.is_group_left([4; 32]).await?);
     assert!(!s.has_left(&[5; 32]));
     Ok(())
+}
+
+// ---- sealed stores (#372, D7 and D8) -------------------------------------------------------------------------------
+
+/// A store as 1.7.1 wrote it, with something in nearly every table. Everybody in it is invented.
+fn store_from_1_7_1(path: &std::path::Path) {
+    let gz = include_bytes!("testdata/store-1.7.1.sqlite3.gz");
+    std::io::copy(&mut flate2::read::GzDecoder::new(&gz[..]), &mut std::fs::File::create(path).unwrap()).unwrap();
+}
+
+/// Every value of a store, as it is once unsealed.
+fn everything(s: &SignalStore) -> Vec<(String, Vec<rusqlite::types::Value>)> {
+    s.read(|conn| {
+        let mut all = Vec::new();
+        for (table, columns) in seal::TABLES {
+            let names: Vec<String> = columns.iter().map(|(n, k)| if *k == seal::Kept::Plain { n.to_string() } else { format!("unseal({n})") }).collect();
+            let mut stmt = conn.prepare(&format!("SELECT {} FROM {table} ORDER BY rowid", names.join(", ")))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let row = (0..columns.len()).map(|i| row.get(i)).collect::<rusqlite::Result<Vec<_>>>()?;
+                if *table != "kv" || row[0] != rusqlite::types::Value::Text(SEALED_WITH.into()) {
+                    all.push((table.to_string(), row));
+                }
+            }
+        }
+        Ok(all)
+    })
+    .unwrap()
+}
+
+/// Whether any file in a folder has these bytes in it.
+fn on_disk(folder: &std::path::Path, what: &[u8]) -> bool {
+    std::fs::read_dir(folder).unwrap().any(|f| std::fs::read(f.unwrap().path()).unwrap_or_default().windows(what.len()).any(|w| w == what))
+}
+
+/// Fills a store the way the account's own code does, through every statement that writes something private.
+async fn fill(s: &mut SignalStore) -> IdentityKeyPair {
+    let mut rng = rand09::rng();
+    let pair = IdentityKeyPair::generate(&mut rng);
+    s.set_aci_identity_key_pair(pair).await.unwrap();
+    let mut st = s.aci_protocol_store();
+    st.store_session(&address(&aci(2), 1), &SessionRecord::new_fresh()).await.unwrap();
+    st.save_identity(&address(&aci(2), 1), pair.identity_key()).await.unwrap();
+    let mut amy = contact(2, "Amy Private", 1);
+    amy.phone_number = Some(presage::libsignal_service::prelude::phonenumber::parse(None, "+14155550123").unwrap());
+    s.save_contact(&amy).await.unwrap();
+    s.save_group([4; 32], group("Hikers Private")).await.unwrap();
+    s.save_message(&Thread::Contact(aci(2)), text(aci(2), 100, "a private message")).await.unwrap();
+    s.expiry_add(&Expiry { buffer_id: "signal:x|Amy Private".into(), msg_id: "100".into(), thread_remote: "p:Amy Private".into(), sent_ms: 100, seconds: 60, deadline: None }).unwrap();
+    s.set_blob("moho", b"private settings").unwrap();
+    pair
+}
+
+#[test]
+fn every_column_the_schema_makes_is_down_as_sealed_or_not() {
+    let s = store();
+    let made: Vec<(String, Vec<String>)> = s
+        .read(|conn| {
+            let mut tables = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
+            let tables = tables.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let columns = |t: &String| -> Result<_> { Ok((t.clone(), conn.prepare(&format!("PRAGMA table_info({t})"))?.query_map([], |r| r.get(1))?.collect::<rusqlite::Result<_>>()?)) };
+            tables.iter().map(columns).collect()
+        })
+        .unwrap();
+    let mut listed: Vec<(String, Vec<String>)> = seal::TABLES.iter().map(|(t, c)| (t.to_string(), c.iter().map(|(n, _)| n.to_string()).collect())).collect();
+    listed.sort();
+    assert_eq!(made, listed);
+}
+
+#[tokio::test]
+async fn a_new_store_holds_nothing_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("link-1.db");
+    let mut s = SignalStore::open(&path, OnNewIdentity::Trust).unwrap();
+    assert!(s.is_sealed());
+    let pair = fill(&mut s).await;
+    // Not one of the small numbers the other tests use: those are nearly all zeros, as any database is.
+    let who = Uuid::from_u128(0x5ac1_90f7_3b2e_4d68_9e01_77c4_d2ab_36f5);
+    s.save_contact(&contact(who.as_u128(), "Bea Private", 2)).await.unwrap();
+    // Open, with its log beside it, and closed.
+    for _ in 0..2 {
+        for private in [&b"Private"[..], b"private", b"4155550123", &[4; 32], who.as_bytes(), who.to_string().as_bytes(), &pair.serialize()[..], b"synced", b"identity_keypair"] {
+            assert!(!on_disk(dir.path(), private), "{:?}", String::from_utf8_lossy(private));
+        }
+        s.checkpoint().unwrap();
+    }
+    // And everything typed or keyed is sealed by the column, not by what this test happened to write.
+    s.read(|conn| {
+        for (table, columns) in seal::TABLES {
+            for (column, _) in columns.iter().filter(|(_, k)| *k != seal::Kept::Plain) {
+                let plain: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE {column} IS NOT NULL AND (typeof({column}) != 'blob' OR substr({column}, 1, 1) != x'01')"), [], |r| r.get(0))?;
+                assert_eq!(plain, 0, "{table}.{column}");
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_update_leaves_an_old_store_as_it_is_and_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = AccountFiles::within(dir.path().to_path_buf(), "11111111-2222");
+    store_from_1_7_1(&files.current());
+    let mut s = SignalStore::open(&files.current(), OnNewIdentity::Trust).unwrap();
+    assert!(!s.is_sealed());
+    assert_eq!(s.contact_by_id(&aci(2)).await.unwrap().unwrap().name, "Amy Fixture");
+    assert_eq!(body_of(&s.message(&Thread::Contact(aci(2)), 100).await.unwrap().unwrap()), Some("a fixture message"));
+    assert!(s.own_identity().unwrap().is_some());
+    fill(&mut s).await;
+    assert!(files.retire(&s), "there is nothing to take away");
+    s.checkpoint().unwrap();
+    drop(s);
+    // As the older moho reads it: the version it knows, and its values as they are.
+    let conn = Connection::open(files.current()).unwrap();
+    assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 3);
+    assert_eq!(conn.query_row("SELECT name FROM contacts WHERE inbox_position = 1", [], |r| r.get::<_, String>(0)).unwrap(), "Amy Private");
+}
+
+/// Linking again, stopped after each step in turn: there is always a store in use that opens, first the old and then
+/// the new one, and never the old one's text left at the end.
+#[tokio::test]
+async fn linking_again_makes_a_sealed_store_and_a_stop_anywhere_leaves_one_that_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = AccountFiles::within(dir.path().to_path_buf(), "33333333-4444");
+    let link = dir.path().join("link-1.db");
+    store_from_1_7_1(&files.current());
+    let old = SignalStore::open(&files.current(), OnNewIdentity::Trust).unwrap();
+    let in_use = || SignalStore::open(&files.current(), OnNewIdentity::Trust).unwrap();
+
+    // Stopped while the link was being made.
+    drop(SignalStore::open(&link, OnNewIdentity::Trust).unwrap());
+    assert!(!in_use().is_sealed() && in_use().own_identity().unwrap().is_some());
+    // The link's store is damaged: an error, and the old store stays.
+    let whole = std::fs::read(&link).unwrap();
+    std::fs::write(&link, &whole[..whole.len() / 2]).unwrap();
+    assert!(files.publish(&link).is_err());
+    assert!(!in_use().is_sealed());
+    delete_link(&link);
+
+    // It takes over while the connection before it still has the old store open.
+    let mut new = SignalStore::open(&link, OnNewIdentity::Trust).unwrap();
+    let pair = fill(&mut new).await;
+    drop(new);
+    files.publish(&link).unwrap();
+    assert!(!link.exists());
+    let store = in_use();
+    assert!(store.is_sealed());
+    assert_eq!(store.own_identity().unwrap(), Some(*pair.identity_key()));
+    assert!(!files.retire(&store), "the old one is still open");
+    assert!(on_disk(dir.path(), b"Amy Fixture"));
+    // Stopped there. The next start knows there is something left to do.
+    drop((old, store));
+    let store = in_use();
+    assert!(files.retire(&store) && files.retire(&store));
+    for private in [&b"Fixture"[..], b"fixture"] {
+        assert!(!on_disk(dir.path(), private));
+    }
+    assert!(!files.has_stranger(&store));
+    drop(store);
+
+    // What 1.7.1 finds under the name it knows: a newer moho's store, which it leaves alone.
+    let version: i64 = Connection::open(dir.path().join("33333333-4444.db")).unwrap().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert!(version > 3);
+
+    // And again, from a sealed store.
+    let mut newer = SignalStore::open(&link, OnNewIdentity::Trust).unwrap();
+    fill(&mut newer).await;
+    drop(newer);
+    files.publish(&link).unwrap();
+    let store = in_use();
+    assert_ne!(store.own_identity().unwrap(), Some(*pair.identity_key()));
+    assert!(files.retire(&store));
+    drop(store);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().filter(|f| f.as_ref().unwrap().path().to_string_lossy().contains(".s")).count(), 1);
+    files.delete();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn an_unsealed_store_in_place_of_a_sealed_one_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = AccountFiles::within(dir.path().to_path_buf(), "55555555-6666");
+    let link = dir.path().join("link-1.db");
+    fill(&mut SignalStore::open(&link, OnNewIdentity::Trust).unwrap()).await;
+    files.publish(&link).unwrap();
+
+    // Beside it: not used.
+    store_from_1_7_1(&dir.path().join("55555555-6666.db"));
+    let store = SignalStore::open(&files.current(), OnNewIdentity::Trust).unwrap();
+    assert!(store.is_sealed() && files.has_stranger(&store) && files.retire(&store));
+    drop(store);
+    // In its place.
+    let sealed = files.current();
+    atrest_wipe(&sealed);
+    let before = std::fs::read(files.current()).unwrap();
+    let error = SignalStore::open(&files.current(), OnNewIdentity::Trust).unwrap_err();
+    assert!(matches!(error, SignalStoreError::Refused(_)) && error.to_string().contains("did not open"), "{error}");
+    assert_eq!(std::fs::read(files.current()).unwrap(), before);
+    // The link that follows does not need it.
+    fill(&mut SignalStore::open(&link, OnNewIdentity::Trust).unwrap()).await;
+    files.publish(&link).unwrap();
+    assert!(SignalStore::open(&files.current(), OnNewIdentity::Trust).unwrap().is_sealed());
+
+    // A single value put in unsealed is not taken either.
+    let store = SignalStore::open(&files.current(), OnNewIdentity::Trust).unwrap();
+    store.read(|c| Ok(c.execute("UPDATE contacts SET name = 'Mallory'", [])?)).unwrap();
+    assert!(store.contact_by_id(&aci(2)).await.is_err());
+}
+
+fn atrest_wipe(path: &std::path::Path) {
+    crate::atrest::wipe_database(path).unwrap();
+}
+
+#[tokio::test]
+async fn an_account_file_comes_from_either_kind_of_store_and_goes_into_a_sealed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.db");
+    store_from_1_7_1(&old);
+    let old = SignalStore::open(&old, OnNewIdentity::Trust).unwrap();
+    let was = everything(&old);
+    assert!(was.len() > 20, "{}", was.len());
+
+    let new = SignalStore::open(&dir.path().join("link-1.db"), OnNewIdentity::Trust).unwrap();
+    // The file's bytes as 1.7.1 made them, and as this version does.
+    let mut as_made_then = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&include_bytes!("testdata/store-1.7.1.sqlite3.gz")[..]), &mut as_made_then).unwrap();
+    new.fill_from_unsealed_bytes(&as_made_then).unwrap();
+    assert_eq!(everything(&new), was);
+    let bytes = new.to_unsealed_bytes().unwrap();
+    let back = SignalStore::open(&dir.path().join("link-2.db"), OnNewIdentity::Trust).unwrap();
+    back.fill_from_unsealed_bytes(&bytes).unwrap();
+    assert_eq!(everything(&back), was);
+    drop((new, back, old));
+    // It is still opened by its key after being filled, and an older moho can read what is exported.
+    assert!(SignalStore::open(&dir.path().join("link-2.db"), OnNewIdentity::Trust).unwrap().is_sealed());
+    let plain = dir.path().join("plain.db");
+    std::fs::write(&plain, &bytes).unwrap();
+    let conn = Connection::open(&plain).unwrap();
+    assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 3);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM contacts WHERE name LIKE '%Fixture'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
 }

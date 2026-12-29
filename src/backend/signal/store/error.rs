@@ -21,6 +21,12 @@ pub enum SignalStoreError {
     #[error("this Signal store was written by a newer moho (schema {found}, this one reads up to {known})")]
     NewerSchema { found: i64, known: i64 },
     #[error(transparent)]
+    Refused(crate::atrest::Refused),
+    #[error("this account's keys are not on this computer")]
+    NotHere,
+    #[error("this account's store was protected with another key than this computer's. If you put back a backup, put back vault.key from the same backup too")]
+    OtherKey,
+    #[error(transparent)]
     Protocol(#[from] SignalProtocolError),
     #[error("invalid device ID: {0}")]
     InvalidDeviceId(#[from] InvalidDeviceId),

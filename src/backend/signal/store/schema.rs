@@ -6,10 +6,11 @@
 //!   time the server stamped on it.
 //! - `contacts_verification_state` is keyed by the contact's own id, held the same way in both tables, so the join that
 //!   reads it back finds the row. (Presage stores the ACI there as text against a blob key.)
-//! - nothing is `SQLCipher`: the file is private to its owner (see `SignalStore::open`) like the other credentials.
+//! - nothing is `SQLCipher`: the values are sealed one by one instead, see `seal`.
 //!
 //! `user_version` records which of these has been applied; a new step is added as a new constant and a new arm in
-//! `migrate`, never an edit of an old one.
+//! `migrate`, never an edit of an old one. A sealed store has the same numbers with `seal::SEALED` added,
+//! and a new column goes into `seal::TABLES` too.
 
 pub(super) const KNOWN_VERSION: i64 = 3;
 

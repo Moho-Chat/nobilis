@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # `functions` and `serialize`: the Signal store seals its values in SQL, and is copied in memory for an account's own
 # file (backend/signal/store/seal.rs).
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "functions", "serialize"] }
 toml = "0.8"
 fs2 = "0.4"
 tracing = "0.1"
