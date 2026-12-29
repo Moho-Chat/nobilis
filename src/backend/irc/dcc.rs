@@ -2558,6 +2558,32 @@ mod part_file_tests {
         assert_eq!((&whole[..30], &whole[30..]), (&[7u8; 30][..], &[9u8; 70][..]));
     }
 
+    #[tokio::test]
+    async fn a_resume_that_stops_early_keeps_nothing_past_what_came() {
+        let dir = temp_dir("cutshort");
+        let part = part_path(&dir.join("f.bin"), "aa");
+        std::fs::write(&part, [7u8; 60]).unwrap();
+        let o = offer(serve_and_close(vec![9u8; 10]).await, 100);
+        let (held, _) = resumable(&dir, &o, "aa").unwrap();
+        run(&dir, &o, "aa", Some(Resume { position: 30, part: held })).await.unwrap_err();
+        let kept = std::fs::read(&part).unwrap();
+        assert_eq!(kept, [[7u8; 30].as_slice(), &[9u8; 10]].concat(), "bytes past the agreed position stayed");
+    }
+
+    /// Sends `body` and hangs up.
+    async fn serve_and_close(body: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&body).await.unwrap();
+            sock.shutdown().await.unwrap();
+            let mut sink = [0u8; 4096];
+            while matches!(sock.read(&mut sink).await, Ok(n) if n > 0) {}
+        });
+        port
+    }
+
     #[test]
     fn only_the_same_sender_can_continue_a_part_and_only_one_at_a_time() {
         let dir = temp_dir("whose");
