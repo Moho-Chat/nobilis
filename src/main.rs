@@ -13,6 +13,7 @@ mod channel_demand;
 mod commands;
 mod events;
 mod export;
+mod files;
 mod gifs;
 mod highlights;
 mod ignores;
