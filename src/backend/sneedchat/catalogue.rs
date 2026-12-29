@@ -258,7 +258,9 @@ pub(super) async fn take_page(http: &http::HttpClient, host: &str, html: &str) {
     }
     let mut out = Vec::new();
     for (code, title, url) in reactions {
-        let path = if url.is_empty() { None } else { cached_avatar_path(http, host, &format!("reaction-{code}"), &super::chat::mirrored(&url, host)).await };
+        // A code that would not do for a file's name is kept under a number made from it.
+        let key = if crate::files::is_id(&code) && code.len() <= 64 { format!("reaction-{code}") } else { format!("reaction-{:016x}", fnv(&code)) };
+        let path = if url.is_empty() { None } else { cached_avatar_path(http, host, &key, &super::chat::mirrored(&url, host)).await };
         out.push(Reaction { code, title, path });
     }
     catalogue().lock().unwrap().reactions = out;

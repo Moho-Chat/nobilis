@@ -331,7 +331,7 @@ mod tests {
     #[tokio::test]
     async fn presence_is_the_whole_list_sorted() {
         let state = crate::backend::kick::testkit::simulated_daemon("sneedchat-presence");
-        let http = super::super::http::HttpClient::new(crate::net::tor::Transport::Direct, super::super::http::CookieJar::new(), "t".into());
+        let http = super::super::http::HttpClient::new(crate::net::tor::Transport::Direct, super::super::http::CookieJar::for_site("https://example.invalid"), "t".into());
         let p = |id: &str, name: &str| Principal { uuid: id.into(), name: name.into(), ..Default::default() };
         publish_presence(&state, &http, "example.invalid", "sneedchat:t", "#fishtank", &[p("2", "bob"), p("1", "Amy")]);
         let list = state.runtime.get_presence(&crate::model::buffer_id("sneedchat:t", "#fishtank")).unwrap();

@@ -150,7 +150,7 @@ pub async fn upload_to_postimg_reporting(
     } else {
         Transport::Direct
     };
-    let http = http::HttpClient::new(transport, http::CookieJar::new(), DEFAULT_USER_AGENT.to_string());
+    let http = http::HttpClient::new(transport, http::CookieJar::for_site(POSTIMG_ORIGIN), DEFAULT_USER_AGENT.to_string());
     let session = postimg_upload_session();
     let bytes = Bytes::from(bytes);
     let fields = [

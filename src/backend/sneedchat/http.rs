@@ -21,26 +21,61 @@ use hyper::header::{HeaderValue, LOCATION, SET_COOKIE};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 
+use crate::net::body::{self, Limit};
 use crate::net::tor::Transport;
 
-/// How long the web helper may take over a transfer measured in megabytes -
-/// an upload, or the gate's bandwidth test file.
+/// How long a transfer measured in megabytes may take - an upload, a shared
+/// video, or the gate's bandwidth test file.
 const LONG_TRANSFER: Duration = Duration::from_secs(15 * 60);
+
+/// What is taken of a page or an API's answer, in the web helper's usual time.
+const SHORT_ANSWER: Limit = Limit::new(body::ANSWER.bytes, Duration::from_secs(60));
+/// The same, of what a long transfer is answered with.
+const LONG_ANSWER: Limit = Limit::new(body::ANSWER.bytes, LONG_TRANSFER);
+/// An avatar, an emoticon, a picture posted on the forum.
+const PICTURE: Limit = Limit::new(body::ANSWER.bytes, Duration::from_secs(60));
+/// A file the chat hosts, held whole while its bytes are looked at.
+const SHARED_FILE: Limit = Limit::new(body::HELD_FILE.bytes, LONG_TRANSFER);
 
 /// Cookie store shared between HTTP requests and the websocket upgrade.
 ///
-/// Deliberately simple: the site scopes everything to one host, so
-/// attributes beyond name/value aren't tracked. Ordering is stable so the
+/// Deliberately simple: a jar is one site's, so attributes beyond name/value
+/// aren't tracked. What makes that safe is that it is only ever that site's:
+/// its cookies are the sign-in, and they go to, and are taken from, the site's
+/// own host and the hosts under it (`uploads.`, `no-cookie.`), by the scheme
+/// the site is reached by, and nowhere else - see `belongs`. Ordering is stable so the
 /// `Cookie` header doesn't churn between requests, which would otherwise
 /// look like a shifting client fingerprint to the site's anti-bot gate.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CookieJar {
+    /// Nothing, for an address that could not be read: such a jar gives its cookies to nobody.
+    site: Option<Arc<Site>>,
     inner: Arc<Mutex<HashMap<String, String>>>,
 }
 
+struct Site {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
 impl CookieJar {
-    pub fn new() -> Self {
-        Self::default()
+    /// An empty jar for the site at `base` (`https://kiwifarms.st`).
+    pub fn for_site(base: &str) -> Self {
+        let site = url::Url::parse(base).ok().and_then(|u| {
+            let host = u.host_str()?.trim_end_matches('.');
+            let host = host.strip_prefix("www.").unwrap_or(host).to_ascii_lowercase();
+            Some(Arc::new(Site { scheme: u.scheme().to_string(), host, port: u.port_or_known_default() }))
+        });
+        Self { site, inner: Default::default() }
+    }
+
+    /// Whether an address is the site's own: its host or one under it, by the same scheme and port.
+    pub fn belongs(&self, url: &url::Url) -> bool {
+        let (Some(site), Some(host)) = (&self.site, url.host_str()) else { return false };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let own = host == site.host || host.strip_suffix(&site.host).is_some_and(|sub| sub.ends_with('.'));
+        own && url.scheme() == site.scheme && url.port_or_known_default() == site.port
     }
 
     pub fn set(&self, name: &str, value: &str) {
@@ -70,19 +105,17 @@ impl CookieJar {
         }
     }
 
-    /// Absorb `Set-Cookie` headers from a response.
-    fn absorb(&self, resp: &hyper::Response<hyper::body::Incoming>) {
-        self.absorb_headers(resp.headers());
-    }
-
-    /// Takes in a response's `Set-Cookie`s.
+    /// Takes in the `Set-Cookie`s of an answer from `url`, if that is the site.
     ///
     /// Deletions first, then values. The jar keys by name alone, and a site
     /// may set a cookie at one path and delete one of the same name at another
     /// in the same answer - Ephyra's `POST /chat/v1/sessions` does exactly
     /// that - and applied in order, the deletion would throw away the value
     /// just set.
-    pub fn absorb_headers(&self, headers: &hyper::HeaderMap) {
+    pub fn absorb_from(&self, url: &url::Url, headers: &hyper::HeaderMap) {
+        if !self.belongs(url) {
+            return;
+        }
         let mut sets = Vec::new();
         let mut removals = Vec::new();
         for hv in headers.get_all(SET_COOKIE) {
@@ -106,8 +139,12 @@ impl CookieJar {
         }
     }
 
-    /// Render the `Cookie` header value, or `None` when the jar is empty.
-    pub fn header(&self) -> Option<String> {
+    /// The `Cookie` header for a request to `url`, or `None` when the jar is
+    /// empty or that is not the site.
+    pub fn header_for(&self, url: &url::Url) -> Option<String> {
+        if !self.belongs(url) {
+            return None;
+        }
         let jar = self.inner.lock().unwrap();
         if jar.is_empty() {
             return None;
@@ -161,6 +198,9 @@ impl HttpClient {
     /// from no other network stack.
     pub async fn clear_gate_in_browser(&self, url: &str) -> Result<()> {
         let route = self.browser.as_ref().context("only a browser-routed client can clear the gate this way")?;
+        if !self.jar.belongs(&url::Url::parse(url)?) {
+            bail!("the gate in the way is not the site's own");
+        }
         let cookies: Vec<crate::net::webhelper::Cookie> = self
             .jar
             .snapshot()
@@ -193,6 +233,16 @@ impl HttpClient {
         self.send_once(method, url, body).await
     }
 
+    /// Where a redirect leads, if it may be followed. Within the site it may; to somewhere else it may only when that is
+    /// https and, as written, on the open internet, and then nothing of the site's goes along (see `CookieJar`).
+    fn next_hop(&self, from: &str, location: &str) -> Result<String> {
+        let next = url::Url::parse(from)?.join(location)?;
+        if !self.jar.belongs(&next) {
+            crate::net::address::check(&next, true).context("the site redirected somewhere that is not followed")?;
+        }
+        Ok(next.to_string())
+    }
+
     /// Send a request, following up to 5 redirects.
     pub async fn send(&self, method: Method, url: &str, body: Option<String>) -> Result<Response> {
         let mut url = url.to_string();
@@ -208,14 +258,14 @@ impl HttpClient {
             let Some(loc) = resp.headers.get(LOCATION).and_then(|v| v.to_str().ok()) else {
                 return Ok(resp);
             };
-            url = resolve_url(&url, loc)?;
+            url = self.next_hop(&url, loc)?;
             // Per RFC 9110, 303 (and in practice 301/302) turn POST into GET.
             if matches!(status, StatusCode::SEE_OTHER | StatusCode::FOUND | StatusCode::MOVED_PERMANENTLY) {
                 method = Method::GET;
                 body = None;
             }
         }
-        bail!("too many redirects for {url}")
+        bail!("too many redirects")
     }
 
     /// Fetch raw bytes rather than text - for anything that isn't UTF-8,
@@ -223,19 +273,19 @@ impl HttpClient {
     /// corrupt binary data via lossy UTF-8 conversion, so this bypasses it
     /// entirely. Follows redirects the same way `send()` does.
     pub async fn get_bytes(&self, url: &str) -> Result<(u16, Bytes)> {
-        self.get_bytes_within(url, None).await
+        self.get_bytes_within(url, PICTURE).await
     }
 
     /// As [`Self::get_bytes`], for a file that may be large - a video over Tor takes
     /// minutes, not the web helper's usual minute.
     pub async fn get_file_bytes(&self, url: &str) -> Result<(u16, Bytes)> {
-        self.get_bytes_within(url, Some(LONG_TRANSFER)).await
+        self.get_bytes_within(url, SHARED_FILE).await
     }
 
-    async fn get_bytes_within(&self, url: &str, timeout: Option<Duration>) -> Result<(u16, Bytes)> {
+    async fn get_bytes_within(&self, url: &str, limit: Limit) -> Result<(u16, Bytes)> {
         let mut url = url.to_string();
         for _ in 0..5 {
-            let (status, headers, bytes) = self.send_once_raw_bytes_for(Method::GET, &url, None, None, &[], None, timeout).await?;
+            let (status, headers, bytes) = self.send_once_raw_bytes_for(Method::GET, &url, None, None, &[], None, limit).await?;
             let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
             if !status_code.is_redirection() {
                 return Ok((status, bytes));
@@ -243,9 +293,9 @@ impl HttpClient {
             let Some(loc) = headers.get(LOCATION).and_then(|v| v.to_str().ok()) else {
                 return Ok((status, bytes));
             };
-            url = resolve_url(&url, loc)?;
+            url = self.next_hop(&url, loc)?;
         }
-        bail!("too many redirects for {url}")
+        bail!("too many redirects")
     }
 
     /// POST a form, answering with the response as raw bytes rather than
@@ -255,7 +305,7 @@ impl HttpClient {
     /// (or the rejection) is the answer.
     pub async fn post_form_bytes(&self, url: &str, fields: &[(&str, &str)]) -> Result<(u16, hyper::HeaderMap, Bytes)> {
         let body = encode_form(fields);
-        self.send_once_raw_bytes_for(Method::POST, url, Some(Bytes::from(body)), Some("application/x-www-form-urlencoded"), &[], None, Some(LONG_TRANSFER)).await
+        self.send_once_raw_bytes_for(Method::POST, url, Some(Bytes::from(body)), Some("application/x-www-form-urlencoded"), &[], None, LONG_ANSWER).await
     }
 
     /// One request with a body of a stated type and any extra headers - the
@@ -297,16 +347,16 @@ impl HttpClient {
     /// header set below.
     async fn send_once_raw_bytes(&self, method: Method, url: &str, body: Option<Bytes>, content_type: Option<&str>, extra_headers: &[(&str, &str)], progress: Option<crate::net::webhelper::UploadFn>) -> Result<(u16, hyper::HeaderMap, Bytes)> {
         // A file takes as long as it takes: minutes, not the helper's usual one.
-        let timeout = progress.is_some().then_some(LONG_TRANSFER);
-        self.send_once_raw_bytes_for(method, url, body, content_type, extra_headers, progress, timeout).await
+        let limit = if progress.is_some() { LONG_ANSWER } else { SHORT_ANSWER };
+        self.send_once_raw_bytes_for(method, url, body, content_type, extra_headers, progress, limit).await
     }
 
-    /// [`Self::send_once_raw_bytes`] with the web helper's timeout stated:
-    /// `None` is its usual one, which a download of tens of megabytes over
-    /// Tor can outlast.
+    /// [`Self::send_once_raw_bytes`] with how much of an answer is taken, and
+    /// how long it may take, stated: a download of tens of megabytes over Tor
+    /// outlasts the usual.
     #[allow(clippy::too_many_arguments)]
-    async fn send_once_raw_bytes_for(&self, method: Method, url: &str, body: Option<Bytes>, content_type: Option<&str>, extra_headers: &[(&str, &str)], progress: Option<crate::net::webhelper::UploadFn>, timeout: Option<Duration>) -> Result<(u16, hyper::HeaderMap, Bytes)> {
-        let parsed = url::Url::parse(url).with_context(|| format!("parsing URL {url}"))?;
+    async fn send_once_raw_bytes_for(&self, method: Method, url: &str, body: Option<Bytes>, content_type: Option<&str>, extra_headers: &[(&str, &str)], progress: Option<crate::net::webhelper::UploadFn>, limit: Limit) -> Result<(u16, hyper::HeaderMap, Bytes)> {
+        let parsed = url::Url::parse(url).context("that is not an address")?;
         let host = parsed.host_str().context("URL has no host")?.to_string();
         let tls = parsed.scheme() == "https";
         let port = parsed.port().unwrap_or(if tls { 443 } else { 80 });
@@ -319,7 +369,7 @@ impl HttpClient {
                 headers.push(("Accept".into(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into()));
             }
             headers.push(("Accept-Language".into(), "en-US,en;q=0.5".into()));
-            if let Some(c) = self.jar.header() {
+            if let Some(c) = self.jar.header_for(&parsed) {
                 headers.push(("Cookie".into(), c));
             }
             if let Some(ct) = content_type {
@@ -328,8 +378,8 @@ impl HttpClient {
             for (k, v) in extra_headers {
                 headers.push(((*k).into(), (*v).into()));
             }
-            let resp = crate::net::webhelper::request(method.as_str(), url, &headers, body.as_deref(), route.proxy.as_deref(), timeout, progress).await?;
-            self.jar.absorb_headers(&resp.headers);
+            let resp = crate::net::webhelper::request(method.as_str(), parsed.as_str(), &headers, body.as_deref(), route.proxy.as_deref(), limit, progress).await?;
+            self.jar.absorb_from(&parsed, &resp.headers);
             return Ok((resp.status, resp.headers, resp.body));
         }
 
@@ -358,7 +408,7 @@ impl HttpClient {
             .header("Accept-Encoding", "identity")
             .header("Connection", "close");
 
-        if let Some(c) = self.jar.header() {
+        if let Some(c) = self.jar.header_for(&parsed) {
             req = req.header("Cookie", HeaderValue::from_str(&c)?);
         }
         if let Some(ct) = content_type {
@@ -385,15 +435,15 @@ impl HttpClient {
         let req = req.body(body).context("building request")?;
 
         let resp = sender.send_request(req).await.context("sending request")?;
-        self.jar.absorb(&resp);
+        self.jar.absorb_from(&parsed, resp.headers());
 
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         tracing::trace!(status, location = ?headers.get(hyper::header::LOCATION), "{} {url}", method.as_str());
-        let collected = resp.into_body().collect().await.context("reading response body")?;
+        let read = crate::net::body::read_body(resp.into_body(), limit).await;
         conn_task.abort();
 
-        Ok((status, headers, collected.to_bytes()))
+        Ok((status, headers, Bytes::from(read.context("reading response body")?)))
     }
 
     /// POSTs an arbitrary mix of plain fields and one file as a single
@@ -432,9 +482,9 @@ impl HttpClient {
             let Some(loc) = headers.get(LOCATION).and_then(|v| v.to_str().ok()) else {
                 return Ok((status, resp_bytes));
             };
-            url = resolve_url(&url, loc)?;
+            url = self.next_hop(&url, loc)?;
         }
-        bail!("too many redirects for {url}")
+        bail!("too many redirects")
     }
 }
 
@@ -469,11 +519,6 @@ fn host_header(host: &str, port: u16, tls: bool) -> String {
     }
 }
 
-fn resolve_url(base: &str, loc: &str) -> Result<String> {
-    let base = url::Url::parse(base)?;
-    Ok(base.join(loc)?.to_string())
-}
-
 /// Encode fields as `application/x-www-form-urlencoded`.
 pub(super) fn encode_form(fields: &[(&str, &str)]) -> String {
     fields.iter().map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v))).collect::<Vec<_>>().join("&")
@@ -498,19 +543,107 @@ mod tests {
 
     #[test]
     fn jar_seeds_and_renders_stable_header() {
-        let jar = CookieJar::new();
+        let jar = CookieJar::for_site("https://kiwifarms.st");
+        let site = url::Url::parse("https://kiwifarms.st/").unwrap();
         jar.set("xf_user", "abc");
         jar.set("xf_session", "def");
         jar.set("xf_csrf", "ghi");
-        let h = jar.header().unwrap();
+        let h = jar.header_for(&site).unwrap();
         assert_eq!(h, "xf_csrf=ghi; xf_session=def; xf_user=abc");
-        assert_eq!(h, jar.header().unwrap());
+        assert_eq!(h, jar.header_for(&site).unwrap());
         assert_eq!(jar.get("xf_user").as_deref(), Some("abc"));
     }
 
     #[test]
     fn empty_jar_has_no_header() {
-        assert!(CookieJar::new().header().is_none());
+        assert!(CookieJar::for_site("https://kiwifarms.st").header_for(&url::Url::parse("https://kiwifarms.st/").unwrap()).is_none());
+    }
+
+    /// Finding D2: the cookies are the sign-in.
+    #[test]
+    fn the_cookies_are_the_sites_alone() {
+        let jar = CookieJar::for_site("https://kiwifarms.st");
+        jar.set("xf_user", "abc");
+        let given = |url: &str| jar.header_for(&url::Url::parse(url).unwrap()).is_some();
+        for own in ["https://kiwifarms.st/a", "https://KIWIFARMS.st./a", "https://uploads.kiwifarms.st/data/x", "https://www.kiwifarms.st/"] {
+            assert!(given(own), "{own}");
+        }
+        for other in [
+            "https://example.org/",
+            "http://kiwifarms.st/",
+            "https://kiwifarms.st:8443/",
+            "https://notkiwifarms.st/",
+            "https://kiwifarms.st.example.org/",
+            "https://kiwifarms.st@example.org/",
+            "https://example.org/kiwifarms.st",
+            "https://example.org\\kiwifarms.st/",
+        ] {
+            assert!(!given(other), "{other}");
+        }
+        // One made for no readable address gives them to nobody.
+        let lost = CookieJar::for_site("");
+        lost.set("xf_user", "abc");
+        assert!(lost.header_for(&url::Url::parse("https://kiwifarms.st/").unwrap()).is_none());
+    }
+
+    #[test]
+    fn another_site_sets_no_cookie_here() {
+        let jar = CookieJar::for_site("https://kiwifarms.st");
+        let mut headers = hyper::HeaderMap::new();
+        headers.append(SET_COOKIE, "xf_session=theirs; Path=/".parse().unwrap());
+        jar.absorb_from(&url::Url::parse("https://example.org/").unwrap(), &headers);
+        assert_eq!(jar.get("xf_session"), None);
+        jar.absorb_from(&url::Url::parse("https://uploads.kiwifarms.st/").unwrap(), &headers);
+        assert_eq!(jar.get("xf_session").as_deref(), Some("theirs"));
+    }
+
+    /// A server that writes down what it was asked and answers with `head`.
+    async fn listening(head: String) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (at, asked) = (listener.local_addr().unwrap(), Arc::new(Mutex::new(Vec::new())));
+        let heard = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                heard.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                let _ = socket.write_all(format!("{head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+            }
+        });
+        (at, asked)
+    }
+
+    /// Against two real servers: what the site is sent, and what somewhere it points to is.
+    #[tokio::test]
+    async fn the_sign_in_does_not_follow_a_redirect_off_the_site() {
+        let (elsewhere, elsewhere_asked) = listening("HTTP/1.1 200 OK\r\nSet-Cookie: xf_session=theirs".into()).await;
+        let (site, site_asked) = listening(format!("HTTP/1.1 302 Found\r\nLocation: http://{elsewhere}/x\r\nSet-Cookie: xf_csrf=ours")).await;
+        let jar = CookieJar::for_site(&format!("http://{site}"));
+        jar.set("xf_user", "secret");
+        let http = HttpClient::new(Transport::Direct, jar.clone(), "t".into());
+
+        assert!(http.get(&format!("http://{site}/")).await.is_err(), "not https, and on this machine");
+        assert!(http.get_bytes(&format!("http://{site}/")).await.is_err());
+        assert!(site_asked.lock().unwrap().iter().all(|r| r.contains("cookie: ") && r.contains("xf_user=secret")));
+        assert!(elsewhere_asked.lock().unwrap().is_empty(), "the redirect was followed");
+        assert_eq!(jar.get("xf_csrf").as_deref(), Some("ours"));
+
+        // Asked for outright, it is told nothing and sets nothing.
+        http.send_no_redirect(Method::GET, &format!("http://{elsewhere}/x"), None).await.unwrap();
+        assert_eq!(elsewhere_asked.lock().unwrap().len(), 1);
+        assert!(!elsewhere_asked.lock().unwrap()[0].contains("cookie"));
+        assert_eq!(jar.get("xf_session"), None);
+    }
+
+    /// Finding D5, on this client's own road to a server.
+    #[tokio::test]
+    async fn an_endless_answer_is_given_up_on() {
+        let at = crate::net::body::serving("HTTP/1.1 200 OK", vec![b'x'; 64 * 1024], None).await;
+        let http = HttpClient::new(Transport::Direct, CookieJar::for_site(&format!("http://{at}")), "t".into());
+        let limit = Limit::new(1024 * 1024, Duration::from_secs(20));
+        let read = http.get_bytes_within(&format!("http://{at}/"), limit).await;
+        assert!(format!("{:#}", read.unwrap_err()).contains("larger than 1 MB"));
     }
 
     #[test]
@@ -543,7 +676,11 @@ mod tests {
 
     #[test]
     fn redirects_resolve_relative_locations() {
-        assert_eq!(resolve_url("http://h.onion/a/b", "/c").unwrap(), "http://h.onion/c");
-        assert_eq!(resolve_url("http://h.onion/a/b", "http://o/x").unwrap(), "http://o/x");
+        let http = HttpClient::new(Transport::Direct, CookieJar::for_site("https://h.onion"), "t".into());
+        assert_eq!(http.next_hop("https://h.onion/a/b", "/c").unwrap(), "https://h.onion/c");
+        assert_eq!(http.next_hop("https://h.onion/a/b", "https://o.example/x").unwrap(), "https://o.example/x");
+        for no in ["http://o.example/x", "https://127.0.0.1/x", "https://localhost/x", "file:///etc/passwd", "http://h.onion/x"] {
+            assert!(http.next_hop("https://h.onion/a/b", no).is_err(), "{no}");
+        }
     }
 }

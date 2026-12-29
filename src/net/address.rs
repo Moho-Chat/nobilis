@@ -174,6 +174,12 @@ fn judge(url: &url::Url, own: &OwnServers, https_only: bool) -> Result<Trust> {
     Ok(Trust::Stranger)
 }
 
+/// Whether an address may be asked for at all, for a client that goes there some other way: a web address (https, when
+/// only that will do) that is not, as written, on this machine or its network.
+pub fn check(url: &url::Url, https_only: bool) -> Result<()> {
+    judge(url, &OwnServers::default(), https_only).map(|_| ())
+}
+
 /// GETs an address that came from somebody else, following redirects, with each stop held to the rules above.
 ///
 /// `client` gives the client for each: built with `prepare`, and otherwise as the service builds its own. Nothing but

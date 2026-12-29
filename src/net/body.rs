@@ -160,6 +160,27 @@ impl Bounded for reqwest::Response {
     }
 }
 
+/// A body from a connection of our own (hyper), read within a limit as a response's is.
+pub async fn read_body<B>(mut body: B, limit: Limit) -> Result<Vec<u8>, BodyError>
+where
+    B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    use http_body_util::BodyExt;
+    let until = tokio::time::Instant::now() + limit.within;
+    let mut held = Vec::new();
+    loop {
+        let patience = until.min(tokio::time::Instant::now() + STALLED);
+        let frame = tokio::time::timeout_at(patience, body.frame()).await.map_err(|_| BodyError::TooSlow)?;
+        let Some(frame) = frame else { return Ok(held) };
+        let Ok(piece) = frame.map_err(|e| BodyError::Broken(e.to_string()))?.into_data() else { continue };
+        if held.len() as u64 + piece.len() as u64 > limit.bytes {
+            return Err(BodyError::TooLarge(limit.bytes));
+        }
+        held.extend_from_slice(&piece);
+    }
+}
+
 /// A server on this machine that answers every request with the same bytes, for tests: `head` is the status line and
 /// headers without the blank line, and `body` is sent `times` over (or, with `None`, until the other end hangs up).
 #[cfg(test)]

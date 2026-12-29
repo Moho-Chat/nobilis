@@ -93,7 +93,7 @@ async fn ask(transport: &Transport, host: &str) -> Outage {
         }
     }
 
-    let http = http::HttpClient::new(transport.clone(), http::CookieJar::new(), DEFAULT_USER_AGENT.to_string());
+    let http = http::HttpClient::new(transport.clone(), http::CookieJar::for_site(&format!("https://{host}")), DEFAULT_USER_AGENT.to_string());
     let front = tokio::time::timeout(Duration::from_secs(30), http.get_bytes(&format!("https://{host}/"))).await;
     match front {
         // The anti-bot gate is the forum answering too.
