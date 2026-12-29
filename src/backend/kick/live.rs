@@ -265,7 +265,7 @@ pub(super) async fn refresh_uncovered_live(
         if state.runtime.get_buffer(&buffer_id).is_none() {
             continue;
         }
-        match api::channel(http, slug).await {
+        match api::channel_in_background(http, slug).await {
             Ok(fresh) => {
                 if let Some(avatar) = fresh.avatar_url.as_deref().filter(|a| !a.is_empty()) {
                     state.runtime.set_buffer_avatar(state, &buffer_id, avatar);

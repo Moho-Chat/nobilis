@@ -359,6 +359,16 @@ async fn paced_inner(request: reqwest::RequestBuilder, priority: Priority) -> re
 /// because that is how handles work everywhere else, in the wrong case. All of
 /// those name the same channel, so all of them are accepted; see `normalise_slug`.
 pub async fn channel(http: &reqwest::Client, slug: &str) -> Result<Channel> {
+    channel_as(http, slug, Priority::Chat).await
+}
+
+/// The same lookup for keeping a live dot current: it stands aside for a
+/// channel somebody is waiting to open.
+pub async fn channel_in_background(http: &reqwest::Client, slug: &str) -> Result<Channel> {
+    channel_as(http, slug, Priority::Background).await
+}
+
+async fn channel_as(http: &reqwest::Client, slug: &str, priority: Priority) -> Result<Channel> {
     let slug = normalise_slug(slug);
     if slug.is_empty() {
         bail!("that is not a Kick handle");
@@ -369,7 +379,7 @@ pub async fn channel(http: &reqwest::Client, slug: &str) -> Result<Channel> {
     // starting up rather than a failure. Answered by waiting: a channel
     // dropped here is a channel missing from the list until the next
     // restart, which is a far worse outcome than a slower connect.
-    let res = paced(http.get(&url).header("Accept", "application/json"), Priority::Chat).await.context("asking Kick about that channel")?;
+    let res = paced(http.get(&url).header("Accept", "application/json"), priority).await.context("asking Kick about that channel")?;
     if res.status() == reqwest::StatusCode::NOT_FOUND {
         // Kick's own answer, not just the status: a 404 page from something in
         // between is not Kick saying the channel is gone, and this one leads
