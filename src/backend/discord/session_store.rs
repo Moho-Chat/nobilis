@@ -124,6 +124,14 @@ impl SessionFile {
         }
     }
 
+    /// The order and folders of the servers after a change to them, kept with READY: a resume does not say them again.
+    pub fn folders(&mut self, list: Vec<Value>) {
+        if let Some(state) = self.state.as_mut() {
+            state.ready[super::folders::KEPT] = Value::Array(list);
+            self.state_dirty = true;
+        }
+    }
+
     pub fn guild(&mut self, id: &str, payload: &Value) {
         if let Some(state) = self.state.as_mut() {
             state.guilds.insert(id.to_string(), payload.clone());
@@ -291,6 +299,22 @@ mod tests {
 
     fn in_dir(dir: &std::path::Path) -> SessionFile {
         SessionFile { root: Some(dir.to_path_buf()), ..SessionFile::new("discord:7", "7", "tok") }
+    }
+
+    #[test]
+    fn a_change_to_the_folders_is_in_the_ready_that_is_replayed() {
+        let dir = Scratch::new("folders");
+        let mut first = in_dir(dir.path());
+        first.ready("s", "wss://x", 3, json!({ "session_id": "s", "user_settings_proto": "" }));
+        first.folders(vec![json!({ "guild_ids": ["1", "2"], "id": 5, "name": "Games" })]);
+        first.acked(4);
+        let (_, replay) = in_dir(dir.path()).load("tok", chrono::Utc::now().timestamp()).expect("fresh enough");
+        assert_eq!(replay[0]["d"][crate::backend::discord::folders::KEPT][0]["name"], "Games");
+
+        // Replayed, it is the change that is read, and not what READY said before it.
+        let state = crate::backend::kick::testkit::simulated_daemon("discord-folders-replay");
+        crate::backend::discord::folders::note_ready(&state, "discord:7", &replay[0]["d"]);
+        assert_eq!(state.runtime.rail_folders("discord:7")[0]["members"], json!(["discord:7|guild:1", "discord:7|guild:2"]));
     }
 
     #[test]

@@ -294,7 +294,8 @@ impl Store {
         // connected - see Runtime::restore_layout.
         let _ = conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS known_buffers (id TEXT PRIMARY KEY, data TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS known_groups (id TEXT PRIMARY KEY, data TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS known_groups (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS known_folders (account_id TEXT PRIMARY KEY, data TEXT NOT NULL);",
         );
 
         // A warning the service put on a conversation, and whether it has been
@@ -1378,6 +1379,26 @@ impl Store {
         let buffers = read("known_buffers")?.iter().filter_map(|d| serde_json::from_str(d).ok()).collect();
         let groups = read("known_groups")?.iter().filter_map(|d| serde_json::from_str(d).ok()).collect();
         Ok((buffers, groups))
+    }
+
+    /// Replaces the saved folders of every account's rail entries, which are part of the layout.
+    pub fn save_folders(&self, folders: &std::collections::HashMap<String, Vec<serde_json::Value>>) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM known_folders", [])?;
+        for (account, list) in folders.iter().filter(|(_, l)| !l.is_empty()) {
+            tx.execute("INSERT INTO known_folders (account_id, data) VALUES (?1, ?2)", params![account, serde_json::to_string(list)?])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The saved folders by account, as last written.
+    pub fn load_folders(&self) -> Result<Vec<(String, Vec<serde_json::Value>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT account_id, data FROM known_folders")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).filter_map(|(account, data)| Some((account, serde_json::from_str(&data).ok()?))).collect())
     }
 
     /// What the people on a Steam account were last called, by account number.
@@ -2508,5 +2529,11 @@ mod dedupe_tests {
         s.save_layout(&[], &[]).unwrap();
         let (buffers, groups) = s.load_layout().unwrap();
         assert!(buffers.is_empty() && groups.is_empty());
+
+        let folder = serde_json::json!({ "id": "acct|folder:5", "name": "Games", "members": ["acct|guild:1"] });
+        s.save_folders(&[("acct".to_string(), vec![folder.clone()]), ("other".to_string(), vec![])].into()).unwrap();
+        assert_eq!(s.load_folders().unwrap(), vec![("acct".to_string(), vec![folder])]);
+        s.save_folders(&Default::default()).unwrap();
+        assert!(s.load_folders().unwrap().is_empty());
     }
 }

@@ -26,6 +26,10 @@ pub struct VoiceChannelEntry {
     pub name: String,
     /// 0 is no limit.
     pub user_limit: u64,
+    /// The heading it is under, by the name the guild's text channels carry as theirs (`Buffer::category`), and its
+    /// place in the list, in the same numbers as theirs (`Buffer::position`).
+    pub category: Option<String>,
+    pub position: i64,
     /// A stage (type 13): speakers and an audience, rather than a room
     /// everybody talks in.
     pub stage: bool,
@@ -564,6 +568,13 @@ pub struct Runtime {
     discord_stage_topics: Mutex<HashMap<(String, String), String>>,
     /// Each Discord account's `premium_type`, as READY gave it.
     discord_premium: Mutex<HashMap<String, u8>>,
+    /// The order and folders each Discord account keeps its servers in: see backend/discord/folders.rs.
+    discord_arrangements: Mutex<HashMap<String, crate::backend::discord::folders::Arrangement>>,
+    /// When a Discord account joined each of its servers, by (account, guild).
+    discord_joined: Mutex<HashMap<(String, String), String>>,
+    /// The folders a service keeps an account's rail entries in, as the window draws them. Saved with the layout, so
+    /// that a start shows them before the account has connected.
+    rail_folders: Mutex<HashMap<String, Vec<Value>>>,
     /// Which Kick livestreams each account is claiming to watch, by buffer -
     /// see backend/kick/watch.rs.
     kick_watching: Mutex<HashMap<String, crate::backend::kick::watch::Watching>>,
@@ -714,7 +725,7 @@ pub struct Runtime {
     /// said: what turns an account that is online into one that is idle.
     user_idle: std::sync::atomic::AtomicBool,
     discord_member_list_targets: Mutex<HashMap<(String, String), String>>,
-    /// (account, guild) -> that guild's voice channels, as (id, name, limit).
+    /// (account, guild) -> that guild's voice channels, in the order they are listed.
     discord_voice_channels: Mutex<HashMap<(String, String), Vec<VoiceChannelEntry>>>,
     /// (account, user) -> the voice channel they are in. Absent means not in
     /// one; this is the only record of who is where, since Discord reports
@@ -1179,6 +1190,9 @@ impl Runtime {
             emoji_catalogue: Mutex::new(HashMap::new()),
             emoji_unrestricted: Mutex::new(std::collections::HashSet::new()),
             discord_premium: Mutex::new(HashMap::new()),
+            discord_arrangements: Mutex::new(HashMap::new()),
+            discord_joined: Mutex::new(HashMap::new()),
+            rail_folders: Mutex::new(HashMap::new()),
             discord_stage_topics: Mutex::new(HashMap::new()),
             kick_watching: Mutex::new(HashMap::new()),
             matrix_emoticons: Mutex::new(HashMap::new()),
@@ -1479,6 +1493,11 @@ impl Runtime {
                 live.entry(group.id.clone()).or_insert(group);
             }
         }
+        for (account, folders) in state.store.load_folders().unwrap_or_default() {
+            if known(&account) {
+                self.rail_folders.lock().unwrap().entry(account).or_insert(folders);
+            }
+        }
         if restored > 0 {
             tracing::info!("layout: restored {restored} conversation(s) from the last run");
         }
@@ -1523,6 +1542,10 @@ impl Runtime {
             self.buffer_groups.lock().unwrap().values().map(|g| serde_json::to_string(g).unwrap_or_default()).collect();
         groups.sort();
         groups.hash(&mut h);
+        let mut folders: Vec<String> =
+            self.rail_folders.lock().unwrap().iter().map(|(account, f)| format!("{account} {}", serde_json::to_string(f).unwrap_or_default())).collect();
+        folders.sort();
+        folders.hash(&mut h);
         h.finish()
     }
 
@@ -1532,6 +1555,10 @@ impl Runtime {
         let groups: Vec<crate::model::BufferGroup> = self.buffer_groups.lock().unwrap().values().cloned().collect();
         if let Err(e) = state.store.save_layout(&buffers, &groups) {
             tracing::debug!("layout: saving it failed: {e:#}");
+        }
+        let folders = self.rail_folders.lock().unwrap().clone();
+        if let Err(e) = state.store.save_folders(&folders) {
+            tracing::debug!("layout: saving the folders failed: {e:#}");
         }
     }
 
@@ -1613,6 +1640,51 @@ impl Runtime {
             groups.insert(group.id.clone(), group.clone());
         }
         state.events.emit("bufferGroupChange", serde_json::to_value(&group).unwrap());
+    }
+
+    /// Changes a rail entry that is there, announcing it when that made a difference. One that is not is left gone.
+    pub fn update_buffer_group(&self, state: &AppState, group_id: &str, change: impl FnOnce(&mut crate::model::BufferGroup)) {
+        let updated = {
+            let mut groups = self.buffer_groups.lock().unwrap();
+            let Some(group) = groups.get_mut(group_id) else { return };
+            let before = group.clone();
+            change(group);
+            (*group != before).then(|| group.clone())
+        };
+        if let Some(group) = updated {
+            state.events.emit("bufferGroupChange", serde_json::to_value(&group).unwrap());
+        }
+    }
+
+    pub fn discord_arrangement(&self, account_id: &str) -> Option<crate::backend::discord::folders::Arrangement> {
+        self.discord_arrangements.lock().unwrap().get(account_id).cloned()
+    }
+
+    pub fn set_discord_arrangement(&self, account_id: &str, arrangement: crate::backend::discord::folders::Arrangement) {
+        self.discord_arrangements.lock().unwrap().insert(account_id.to_string(), arrangement);
+    }
+
+    pub fn discord_joined_at(&self, account_id: &str, guild_id: &str) -> Option<String> {
+        self.discord_joined.lock().unwrap().get(&(account_id.to_string(), guild_id.to_string())).cloned()
+    }
+
+    pub fn note_discord_joined(&self, account_id: &str, guild_id: &str, at: &str) {
+        self.discord_joined.lock().unwrap().insert((account_id.to_string(), guild_id.to_string()), at.to_string());
+    }
+
+    /// The folders a service keeps this account's rail entries in: `{ id, name, colour?, members }`, members being
+    /// rail entries' ids.
+    pub fn rail_folders(&self, account_id: &str) -> Vec<Value> {
+        self.rail_folders.lock().unwrap().get(account_id).cloned().unwrap_or_default()
+    }
+
+    /// Whether they are now others than they were.
+    pub fn set_rail_folders(&self, account_id: &str, folders: Vec<Value>) -> bool {
+        let mut all = self.rail_folders.lock().unwrap();
+        let held = all.entry(account_id.to_string()).or_default();
+        let changed = *held != folders;
+        *held = folders;
+        changed
     }
 
     /// Lifts the "you cannot speak here yet" flag on a guild.
@@ -2384,8 +2456,13 @@ impl Runtime {
         self.discord_member_list_targets.lock().unwrap().get(&(account_id.to_string(), guild_id.to_string())).cloned()
     }
 
-    pub fn set_discord_voice_channels(&self, account_id: &str, guild_id: &str, channels: Vec<VoiceChannelEntry>) {
-        self.discord_voice_channels.lock().unwrap().insert((account_id.to_string(), guild_id.to_string()), channels);
+    /// Whether the list is now another one than it was.
+    pub fn set_discord_voice_channels(&self, account_id: &str, guild_id: &str, channels: Vec<VoiceChannelEntry>) -> bool {
+        let mut all = self.discord_voice_channels.lock().unwrap();
+        let held = all.entry((account_id.to_string(), guild_id.to_string())).or_default();
+        let changed = *held != channels;
+        *held = channels;
+        changed
     }
 
     pub fn discord_voice_channels(&self, account_id: &str, guild_id: &str) -> Vec<VoiceChannelEntry> {
@@ -6257,7 +6334,7 @@ impl Runtime {
             matrix_ignored, matrix_verification_peers,
             matrix_push_rules, irc_away, kick_pins,
             matrix_server_facts, irc_isupport, sneedchat_rooms,
-            discord_premium, notify_held,
+            discord_premium, notify_held, discord_arrangements, rail_folders,
         );
         // Keyed by (account, something) or (buffer, something): the first
         // element carries the account either way.
@@ -6270,7 +6347,7 @@ impl Runtime {
             matrix_room_members, matrix_read_receipts,
             irc_whois, irc_keys, discord_mutes, matrix_presence,
             matrix_own_reactions, irc_splits, matrix_widgets,
-            matrix_directs, discord_stage_topics, matrix_verifications,
+            matrix_directs, discord_stage_topics, matrix_verifications, discord_joined,
         );
         sweep_set!(
             discord_history_inflight, matrix_encrypted_rooms, matrix_backup_enabled,

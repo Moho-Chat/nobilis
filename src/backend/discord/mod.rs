@@ -27,6 +27,7 @@
 //! - `http` - one client, its pacing, and how a rate limit is obeyed
 //! - `messages` - turning what arrives into ours; `send` goes the other way
 //! - `guilds` - servers, channels, roles, and what this account may do
+//! - `folders` - the order and folders the account keeps its servers in
 //! - `people` - direct messages, friends, blocks, profiles
 //! - `presence` - who is here, and what this account is shown as
 //! - `history` - reading backwards through a conversation
@@ -78,6 +79,7 @@ pub mod send;
 pub mod stickers;
 pub mod soundboard;
 pub mod events;
+pub mod folders;
 pub mod forums;
 pub mod gifpicker;
 

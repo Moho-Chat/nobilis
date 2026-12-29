@@ -181,10 +181,7 @@ pub async fn accept_member_verification(state: &AppState, account_id: &str, guil
 /// says is visible is added, and anything held for this guild that it no
 /// longer lists - deleted, or no longer permitted - is taken away.
 ///
-/// Two requests, since a guild's channels do not come with it. The position
-/// comes from the rail entry rather than either: it is the order somebody
-/// dragged their servers into, which REST does not know and which would
-/// silently reshuffle the column if rebuilt as zero.
+/// Two requests, since a guild's channels do not come with it.
 pub(super) fn resync_guild(state: &AppState, config: &DiscordAccountConfig, guild_id: &str, inbox: &ResyncSender) {
     // A burst - one event per channel while a server is rearranged - becomes
     // one pass and at most one more that sees the settled result.
@@ -267,7 +264,7 @@ pub(super) async fn finish_guild_resync(
 pub(super) fn merge_guild_snapshot(existing: &mut Value, refreshed: &Value) {
     let Some(dst) = existing.as_object_mut() else { return };
     let Some(src) = refreshed.as_object() else { return };
-    for key in ["channels", "roles", "name", "owner_id", "emojis", "stickers", "position"] {
+    for key in ["channels", "roles", "name", "owner_id", "emojis", "stickers"] {
         if let Some(v) = src.get(key) {
             if !v.is_null() {
                 dst.insert(key.to_string(), v.clone());
@@ -401,9 +398,6 @@ async fn apply_guild_snapshot(
     persist: &mut super::session_store::SessionFile,
 ) {
     let account_id = config.account_id();
-    if let Some(group) = state.runtime.get_buffer_group(&guild_group_id(&account_id, guild_id)) {
-        guild["position"] = serde_json::json!(group.position);
-    }
     // Carry known threads forward so active threads under still-visible
     // channels survive a resync, while threads under hidden channels are
     // dropped because their parent is no longer visible.
@@ -624,8 +618,41 @@ pub(super) fn remove_guild_channel(guild: &mut Value, channel_id: &str) -> bool 
     list.len() != before
 }
 
-/// The voice (type 2) and stage (type 13) channels in `channels` that this
-/// account may see, ordered by Discord's category and channel position.
+/// Where each of a guild's channels goes in its list: the heading it is under, and its place, in one numbering for
+/// every kind of channel.
+///
+/// As Discord draws it. The channels under no heading come first, then the headings in their order; under each, the
+/// text channels (and announcements, forums and media) come before the voice channels and stages, whatever their
+/// positions say, and each of the two goes by position. Where two positions are the same the older channel is first.
+/// There is room after each for the threads under it (`register_thread`).
+fn channel_places(channels: &[Value]) -> HashMap<String, (Option<String>, i64)> {
+    let by_position = |c: &&Value| (c["position"].as_i64().unwrap_or(0), c["id"].as_str().and_then(|i| i.parse::<u64>().ok()).unwrap_or(0));
+    let mut headings: Vec<&Value> = channels.iter().filter(|c| c["type"].as_i64() == Some(4)).collect();
+    headings.sort_by_key(by_position);
+    let mut rest: Vec<&Value> = channels.iter().filter(|c| c["type"].as_i64() != Some(4)).collect();
+    rest.sort_by_key(by_position);
+    let mut out = HashMap::new();
+    let mut before: HashMap<(i64, bool), i64> = HashMap::new();
+    for channel in rest {
+        let Some(id) = channel["id"].as_str() else { continue };
+        let heading = channel["parent_id"].as_str().and_then(|p| headings.iter().position(|h| h["id"].as_str() == Some(p)));
+        let band = heading.map_or(0, |at| at as i64 + 1);
+        let voice = is_voice(channel);
+        let nth = before.entry((band, voice)).or_default();
+        // A guild has at most 500 channels, so neither half of a heading's run reaches the next.
+        let place = band * 10_000 + if voice { 5_000 } else { 0 } + *nth * 10;
+        *nth += 1;
+        out.insert(id.to_string(), (heading.map(|at| headings[at]["name"].as_str().unwrap_or("category").to_string()), place));
+    }
+    out
+}
+
+/// A voice channel (type 2) or a stage (type 13).
+fn is_voice(channel: &Value) -> bool {
+    matches!(channel["type"].as_i64(), Some(2) | Some(13))
+}
+
+/// The voice and stage channels in `channels` that this account may see, in the order they are listed.
 pub(super) fn collect_voice_channels(
     channels: &[Value],
     is_owner: bool,
@@ -634,35 +661,26 @@ pub(super) fn collect_voice_channels(
     member_role_ids: &[String],
     user_id: &str,
 ) -> Vec<crate::runtime::VoiceChannelEntry> {
-    let categories: HashMap<&str, i64> = channels
+    let places = channel_places(channels);
+    let mut listed: Vec<crate::runtime::VoiceChannelEntry> = channels
         .iter()
-        .filter(|c| c["type"].as_i64() == Some(4))
-        .filter_map(|c| Some((c["id"].as_str()?, c["position"].as_i64().unwrap_or(0))))
-        .collect();
-    let mut ranked: Vec<(i64, crate::runtime::VoiceChannelEntry)> = channels
-        .iter()
-        .filter(|c| matches!(c["type"].as_i64(), Some(2) | Some(13)))
+        .filter(|c| is_voice(c))
         .filter(|c| can_view_channel(is_owner, guild_id, roles, member_role_ids, user_id, c))
         .filter_map(|c| {
             let id = c["id"].as_str()?.to_string();
-            let pos = c["position"].as_i64().unwrap_or(0);
-            let sort = match c["parent_id"].as_str().and_then(|p| categories.get(p)) {
-                Some(&cat_pos) => (cat_pos + 1) * 10_000 + pos,
-                None => pos,
-            };
-            Some((
-                sort,
-                crate::runtime::VoiceChannelEntry {
-                    id,
-                    name: c["name"].as_str().unwrap_or("voice").to_string(),
-                    user_limit: c["user_limit"].as_u64().unwrap_or(0),
-                    stage: c["type"].as_i64() == Some(13),
-                },
-            ))
+            let (category, position) = places.get(&id).cloned()?;
+            Some(crate::runtime::VoiceChannelEntry {
+                id,
+                name: c["name"].as_str().unwrap_or("voice").to_string(),
+                user_limit: c["user_limit"].as_u64().unwrap_or(0),
+                stage: c["type"].as_i64() == Some(13),
+                category,
+                position,
+            })
         })
         .collect();
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
-    ranked.into_iter().map(|(_, entry)| entry).collect()
+    listed.sort_by_key(|c| c.position);
+    listed
 }
 
 /// Shared by both READY's embedded `guilds` array and live GUILD_CREATE
@@ -732,7 +750,7 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
             state.runtime.set_discord_stage_topic(&config.account_id(), channel, stage["topic"].as_str());
         }
     }
-    state.runtime.set_discord_voice_channels(&account_id, guild_id, voice);
+    let voice_changed = state.runtime.set_discord_voice_channels(&account_id, guild_id, voice);
 
     // Whatever the guild told us about who its people are. Recorded before
     // the voice states below, so anyone already in a channel has a name.
@@ -764,10 +782,16 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
         }
     }
 
+    // Which voice channels there are, and where: said when it changes, as who is in them is. A window open on this guild
+    // since before the account connected has asked already, and was told there were none.
+    if voice_changed {
+        announce_voice_membership(state, &account_id, Some(guild_id), None);
+    }
+
     // The guild's own rail entry. Registered before its channels so a
     // frontend never briefly sees a buffer pointing at a group it has not
-    // heard of. Discord's `position` is the order the user themselves put
-    // their servers in, which is worth preserving.
+    // heard of. Its place is where it already is, until `folders::place`
+    // puts the account's servers in the order kept on Discord.
     let group_id = guild_group_id(&account_id, guild_id);
     // Remembered separately from the flag below, which is about what to
     // show: this is what says the channel list will need rebuilding when the
@@ -790,7 +814,7 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
             // Filled in by the background fetch below once it lands; the rail
             // shows initials until then rather than waiting on the network.
             icon_url: cached_guild_icon(guild_id, guild["icon"].as_str()).await,
-            position: guild["position"].as_i64().unwrap_or(0),
+            position: state.runtime.get_buffer_group(&group_id).map_or(0, |g| g.position),
             // Joined, but not yet able to speak: a server with membership
             // screening turned on leaves a new member pending until they
             // agree to its rules.
@@ -801,23 +825,19 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
         state.clone(),
         account_id.clone(),
         guild_id.to_string(),
-        guild_name.clone(),
         guild["icon"].as_str().map(str::to_string),
-        guild["position"].as_i64().unwrap_or(0),
-        is_pending,
     );
+    if let Some(at) = guild["joined_at"].as_str() {
+        state.runtime.note_discord_joined(&account_id, guild_id, at);
+    }
+    super::folders::place(state, &account_id);
 
-    // Type 4 is a category: not a channel anyone talks in, but the heading
-    // the others are filed under, and it carries its own ordering.
     // Which channel each thread hangs under, by id: its name for the heading
     // and its place for the ordering, so a thread sits with its channel
     // rather than at the end of the list.
     let mut parents: HashMap<String, (String, i64)> = HashMap::new();
-    let categories: HashMap<&str, (&str, i64)> = channels
-        .iter()
-        .filter(|c| c["type"].as_i64() == Some(4))
-        .filter_map(|c| Some((c["id"].as_str()?, (c["name"].as_str().unwrap_or("category"), c["position"].as_i64().unwrap_or(0)))))
-        .collect();
+    // The heading each channel is filed under, and where in the list it goes.
+    let places = channel_places(channels);
 
     for ch in channels {
         // 0 = GUILD_TEXT, 5 = GUILD_ANNOUNCEMENT - the only channel types
@@ -834,15 +854,7 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
         visible.insert(channel_id.to_string());
         let chan_name = ch["name"].as_str().unwrap_or("channel");
         let name = format!("{guild_name}/#{chan_name}");
-        // Where Discord itself puts this channel. Uncategorised channels sit
-        // above every heading, which is where Discord shows them, so they take
-        // a category rank below any real one.
-        let parent = ch["parent_id"].as_str().and_then(|p| categories.get(p));
-        let channel_pos = ch["position"].as_i64().unwrap_or(0);
-        let sort = match parent {
-            Some((_, cat_pos)) => (cat_pos + 1) * 10_000 + channel_pos,
-            None => channel_pos,
-        };
+        let (heading, sort) = places.get(channel_id).cloned().unwrap_or_default();
         // Always record the parent so active threads under already-registered
         // channels remain visible across resyncs.
         parents.insert(channel_id.to_string(), (chan_name.to_string(), sort));
@@ -857,7 +869,7 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
                 state.runtime.set_discord_channel(state, &buf.id, channel_id);
                 state.runtime.set_discord_guild(&buf.id, guild_id);
                 state.runtime.set_buffer_group(state, &buf.id, &group_id);
-                state.runtime.set_buffer_category(state, &buf.id, parent.map(|(n, _)| *n), sort);
+                state.runtime.set_buffer_category(state, &buf.id, heading.as_deref(), sort);
                 state.runtime.set_buffer_topic(state, &buf.id, ch["topic"].as_str().unwrap_or_default());
                 super::send_guard::note_channel(state, &buf.id, ch, permissions, is_owner);
                 super::send_guard::set_permission(state, &account_id, &buf.id, read_only);
@@ -873,7 +885,7 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
         super::send_guard::note_channel(state, &buf.id, ch, permissions, is_owner);
         super::send_guard::set_permission(state, &account_id, &buf.id, read_only);
         state.runtime.set_buffer_group(state, &buf.id, &group_id);
-        state.runtime.set_buffer_category(state, &buf.id, parent.map(|(name, _)| *name), sort);
+        state.runtime.set_buffer_category(state, &buf.id, heading.as_deref(), sort);
         // What the channel says it is for, which Discord sends with the channel.
         state.runtime.set_buffer_topic(state, &buf.id, ch["topic"].as_str().unwrap_or_default());
 
@@ -915,12 +927,7 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
         }
         visible.insert(channel_id.to_string());
         let chan_name = ch["name"].as_str().unwrap_or("forum").to_string();
-        let parent = ch["parent_id"].as_str().and_then(|p| categories.get(p));
-        let channel_pos = ch["position"].as_i64().unwrap_or(0);
-        let sort = match parent {
-            Some((_, cat_pos)) => (cat_pos + 1) * 10_000 + channel_pos,
-            None => channel_pos,
-        };
+        let (heading, sort) = places.get(channel_id).cloned().unwrap_or_default();
         // Also a place in the list in its own right, opened as the list of posts
         // it is. It has no history of its own to read - what it holds is the
         // threads - so it is not backfilled, and what can be said in it is said in
@@ -930,7 +937,7 @@ pub(super) async fn register_guild_channels(state: &AppState, config: &DiscordAc
         state.runtime.set_discord_channel(state, &buf.id, channel_id);
         state.runtime.set_discord_guild(&buf.id, guild_id);
         state.runtime.set_buffer_group(state, &buf.id, &group_id);
-        state.runtime.set_buffer_category(state, &buf.id, parent.map(|(n, _)| *n), sort);
+        state.runtime.set_buffer_category(state, &buf.id, heading.as_deref(), sort);
         state.runtime.set_buffer_forum(state, &buf.id, true);
         state.runtime.set_buffer_topic(state, &buf.id, ch["topic"].as_str().unwrap_or_default());
         state.runtime.set_discord_forum_tags(&account_id, channel_id, ch["available_tags"].as_array().cloned().unwrap_or_default());
@@ -1679,6 +1686,53 @@ mod voice_channel_tests {
         // The guild owner sees the restricted channel too, in its position before VC-1.
         let owned = collect_voice_channels(&channels, true, GUILD, &r, &[], "me");
         assert!(owned.iter().any(|c| c.id == "secret"));
+    }
+
+    /// A guild as Discord sends one: positions count over the whole guild and separately for text and voice, two
+    /// headings can have the same one, and nothing arrives in order.
+    #[test]
+    fn voice_channels_are_placed_in_their_heading_after_its_text_channels() {
+        let channels = vec![
+            json!({ "id": "31", "type": 2, "name": "Workshop", "parent_id": "20", "position": 0 }),
+            json!({ "id": "32", "type": 0, "name": "plans", "parent_id": "20", "position": 9 }),
+            json!({ "id": "33", "type": 15, "name": "ideas", "parent_id": "20", "position": 3 }),
+            json!({ "id": "34", "type": 13, "name": "Talks", "parent_id": "20", "position": 1 }),
+            json!({ "id": "20", "type": 4, "name": "Projects", "position": 1 }),
+            json!({ "id": "10", "type": 4, "name": "Lounge", "position": 1 }),
+            json!({ "id": "11", "type": 2, "name": "Sofa", "parent_id": "10", "position": 4 }),
+            json!({ "id": "1", "type": 2, "name": "Lobby", "position": 0 }),
+            json!({ "id": "2", "type": 0, "name": "welcome", "position": 6 }),
+            json!({ "id": "3", "type": 0, "name": "rules", "parent_id": "gone", "position": 7 }),
+        ];
+        let places = channel_places(&channels);
+        let mut listed: Vec<(&str, Option<&str>, i64)> = channels
+            .iter()
+            .filter_map(|c| places.get(c["id"].as_str()?).map(|(h, at)| (c["name"].as_str().unwrap(), h.as_deref(), *at)))
+            .collect();
+        listed.sort_by_key(|c| c.2);
+        let order: Vec<(&str, Option<&str>)> = listed.iter().map(|c| (c.0, c.1)).collect();
+        assert_eq!(
+            order,
+            [
+                ("welcome", None),
+                ("rules", None),
+                ("Lobby", None),
+                ("Sofa", Some("Lounge")),
+                ("ideas", Some("Projects")),
+                ("plans", Some("Projects")),
+                ("Workshop", Some("Projects")),
+                ("Talks", Some("Projects")),
+            ]
+        );
+        // A thread goes one after its channel, and that is still before the next one.
+        assert!(listed.windows(2).all(|w| w[0].2 + 1 < w[1].2));
+
+        // What the window is told of the voice ones is the same.
+        let voice = collect_voice_channels(&channels, true, GUILD, &[], &[], "me");
+        assert_eq!(
+            voice.iter().map(|v| (v.name.as_str(), v.category.as_deref(), v.position)).collect::<Vec<_>>(),
+            listed.iter().filter(|c| ["Lobby", "Sofa", "Workshop", "Talks"].contains(&c.0)).copied().collect::<Vec<_>>()
+        );
     }
 
     #[test]

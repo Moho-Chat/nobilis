@@ -4119,7 +4119,7 @@ pub async fn dispatch(
                 .discord_voice_channels(account_id, guild_id)
                 .into_iter()
                 .map(|channel| {
-                    let crate::runtime::VoiceChannelEntry { id, name, user_limit: limit, stage } = channel;
+                    let crate::runtime::VoiceChannelEntry { id, name, user_limit: limit, stage, category, position } = channel;
                     let others = state.runtime.discord_voice_occupants(account_id, &id, &own);
                     // Everyone including us, since a channel list has to show
                     // you your own presence; `empty` deliberately still means
@@ -4135,6 +4135,10 @@ pub async fn dispatch(
                         "name": name,
                         "userLimit": limit,
                         "stage": stage,
+                        // Where it goes among the text channels: the heading by name, and the place in the numbers
+                        // their buffers carry as `position`.
+                        "category": category,
+                        "position": position,
                         // Only while the stage is live.
                         "topic": if stage { state.runtime.discord_stage_topic(account_id, &id) } else { None },
                         "occupants": others.len(),
@@ -9350,6 +9354,19 @@ pub async fn dispatch(
                 by_account.insert(handle.account_id, serde_json::Value::Array(folders));
             }
             (Some(serde_json::Value::Object(by_account)), None)
+        }
+
+        // The folders each Discord account keeps its servers in (backend/discord/folders.rs), by account. The order of
+        // the servers is their rail entries' `position`.
+        "discordGuildFolders" => {
+            let by_account: serde_json::Map<String, Value> = state
+                .accounts
+                .all_discord()
+                .into_iter()
+                .map(|c| c.account_id())
+                .map(|id| { let folders = state.runtime.rail_folders(&id); (id, Value::Array(folders)) })
+                .collect();
+            (Some(Value::Object(by_account)), None)
         }
 
         // An account's chat folders, which the window shows as categories on the account's page, and the changes it

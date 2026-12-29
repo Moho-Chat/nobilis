@@ -583,13 +583,10 @@ pub(super) async fn cached_guild_icon(guild_id: &str, icon_hash: Option<&str>) -
 /// thirty servers should not wait on thirty image fetches before any of their
 /// channels appear. A guild with no icon set is not an error - the rail draws
 /// initials for it, the same as Discord does.
-/// `pending` is carried through rather than defaulted. This rebuilds the
-/// whole rail entry once the picture lands, so anything it does not know is
-/// silently reset - which is exactly what happened to the membership flag:
-/// it was set correctly on connect and wiped moments later by the icon
-/// arriving.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn cache_guild_icon(state: AppState, account_id: String, guild_id: String, name: String, icon_hash: Option<String>, position: i64, pending: bool) {
+/// Only the picture is changed when it lands. The rail entry was once rebuilt
+/// from what was known when the fetch began, which put back whatever had
+/// changed since: the membership flag, and the place in the rail.
+pub(super) fn cache_guild_icon(state: AppState, account_id: String, guild_id: String, icon_hash: Option<String>) {
     let Some(hash) = icon_hash else { return };
     tokio::spawn(async move {
         let dir = guild_icon_cache_dir();
@@ -612,19 +609,7 @@ pub(super) fn cache_guild_icon(state: AppState, account_id: String, guild_id: St
                 return;
             }
         }
-        state.runtime.upsert_buffer_group(
-            &state,
-            crate::model::BufferGroup {
-                id: guild_group_id(&account_id, &guild_id),
-                account_id,
-                service: "discord".to_string(),
-                kind: "guild".to_string(),
-                name,
-                icon_url: Some(format!("file://{}", path.display())),
-                position,
-                pending,
-            },
-        );
+        state.runtime.update_buffer_group(&state, &guild_group_id(&account_id, &guild_id), |g| g.icon_url = Some(format!("file://{}", path.display())));
     });
 }
 

@@ -937,6 +937,8 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                                 }
                             }
                         }
+                        // The order and folders the account keeps them in.
+                        super::folders::note_ready(state, &account_id, d);
                         if !replaying && !guild_context.is_empty() {
                             next_poll = tokio::time::Instant::now() + poller.next_delay(guild_context.len());
                         }
@@ -1125,9 +1127,6 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                                 }
                                 let visible = register_guild_channels(state, config, &updated, channel_map).await;
                                 prune_guild_buffers(state, &account_id, guild_id, &visible, channel_map);
-                                if matches!(d["type"].as_i64(), Some(2) | Some(13)) {
-                                    announce_voice_membership(state, &account_id, Some(guild_id), Some(channel_id));
-                                }
                                 // A channel made while connected inherits its
                                 // guild's mute, which is already known - so
                                 // it arrives quiet rather than becoming quiet
@@ -1263,7 +1262,6 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                                     let updated = guild.clone();
                                     state.runtime.set_discord_stage_topic(&account_id, channel_id, None);
                                     register_guild_channels(state, config, &updated, channel_map).await;
-                                    announce_voice_membership(state, &account_id, Some(guild_id), Some(channel_id));
                                 }
                             }
                         }
@@ -1335,6 +1333,7 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                             state.runtime.remove_buffer(state, &buffer_id);
                         }
                         state.runtime.remove_buffer_group(state, &guild_group_id(&account_id, guild_id));
+                        super::folders::place(state, &account_id);
                     }
                     "MESSAGE_CREATE" => {
                         let channel_id = d["channel_id"].as_str().unwrap_or_default();
@@ -1632,6 +1631,19 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                     // client. One entry, carrying that guild's whole setting.
                     "USER_GUILD_SETTINGS_UPDATE" => {
                         mutes::note_settings(state, &account_id, d);
+                    }
+
+                    // The account's settings, changed in another client: read for the order and folders of its servers.
+                    // Kept for a resume, which does not send READY again.
+                    "USER_SETTINGS_PROTO_UPDATE" => {
+                        if let Some(list) = super::folders::proto_updated(state, &account_id, d) {
+                            persist.folders(list);
+                        }
+                    }
+                    "USER_SETTINGS_UPDATE" => {
+                        if let Some(list) = super::folders::json_updated(state, &account_id, d) {
+                            persist.folders(list);
+                        }
                     }
 
                     // Not a reason to ask for the list again: the list is subscribed to, and Discord sends what changes in
