@@ -1006,4 +1006,14 @@ mod tests {
         assert_eq!(embeds[0].url.as_deref(), Some("https://example.com"));
         assert!(!resign_embeds(&mut embeds, &fresh));
     }
+
+    /// Finding D12: a server's id and its icon's hash make a file name only when they are what those are.
+    #[test]
+    fn a_guild_icon_is_only_ever_in_its_folder() {
+        let kept = guild_icon_file("81384788765712384", "a_1269e74af4df7417b13759eae50c83dc").unwrap();
+        assert_eq!(kept.parent(), Some(guild_icon_cache_dir().as_path()));
+        for (id, hash) in [("../../x", "a"), ("1", "../../../x"), ("1", "a/b"), ("1", "a\\b"), ("", "a"), ("1", ""), ("1", "a:b")] {
+            assert!(guild_icon_file(id, hash).is_none(), "{id:?} {hash:?}");
+        }
+    }
 }

@@ -7,8 +7,6 @@
 //!
 //! `reqwest`'s own `bytes`, `text` and `json` are refused by Clippy (see clippy.toml), so that a new caller finds its
 //! way here.
-// Some of its users come in the commits after the one that added it.
-#![allow(dead_code)]
 
 use crate::files::Partial;
 use serde::de::DeserializeOwned;

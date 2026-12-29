@@ -58,6 +58,18 @@ pub fn cached(account_id: &str, dir: &str, url: &str, name: Option<&str>, conten
     format!("file://{}", path.display())
 }
 
+/// A file this account shared, kept in the cache as anybody else's is: the message then names a file of the daemon's own,
+/// which the window can draw, and not where the original is on this computer. Without a copy, the window is given the
+/// address and fetches it as it would for another.
+pub async fn cached_sent(account_id: &str, url: &str, original: &str, name: &str, content_type: &str) -> String {
+    let kept = cached(account_id, MEDIA, url, Some(name), Some(content_type));
+    let to = std::path::PathBuf::from(kept.trim_start_matches("file://"));
+    if let Err(e) = crate::files::copy(Path::new(original.trim_start_matches("file://")), &to).await {
+        tracing::debug!("xmpp[{account_id}]: keeping a copy of what was sent: {e}");
+    }
+    kept
+}
+
 /// The attachment a shared file is in a message.
 pub fn attachment(account_id: &str, f: &super::incoming::FileRef) -> Attachment {
     let kind = kind_of(f.media_type.as_deref(), f.name.as_deref());

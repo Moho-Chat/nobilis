@@ -413,4 +413,14 @@ mod tests {
         assert!(!is_gif(b"\x89PNG\r\n\x1a\n"));
         assert!(!is_gif(b""));
     }
+
+    /// Finding D12: the id comes out of a message's text and names a file.
+    #[tokio::test]
+    async fn an_emotes_id_is_a_number_and_nothing_else_is_looked_for() {
+        assert!(is_emote_id("1082364"));
+        for no in ["", "../x", "1/2", "1a", "1.png", "-1", "\u{661}", "123456789012345678901"] {
+            assert!(!is_emote_id(no), "{no:?}");
+            assert_eq!(local_copy(&reqwest::Client::new(), no).await, None);
+        }
+    }
 }

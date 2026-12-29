@@ -10,8 +10,6 @@
 //!   called travels on the attachment, and is what it is saved as.
 //! - `keep` and `keep_now`: written whole beside the place it goes, marked as coming from the network, and renamed there.
 //! - `mark_from_network`: the mark itself, for a file written some other way.
-// Some of its users come in the commits after the one that added it.
-#![allow(dead_code)]
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -209,6 +207,25 @@ pub async fn keep(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut partial = Partial::create(path).await?;
     partial.write(bytes).await?;
     partial.finish().await
+}
+
+/// A copy of a file here, written as `keep` writes. Answers how many bytes it was.
+pub async fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+    use tokio::io::AsyncReadExt;
+    let mut source = tokio::fs::File::open(from).await?;
+    let mut partial = Partial::create(to).await?;
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut copied = 0;
+    loop {
+        let read = source.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        partial.write(&buffer[..read]).await?;
+        copied += read as u64;
+    }
+    partial.finish().await?;
+    Ok(copied)
 }
 
 /// `keep`, for a caller that is not async.

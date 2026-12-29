@@ -141,8 +141,11 @@ fn from_tenor_page(html: &str, url: &str) -> Option<Embed> {
 }
 
 fn is_tenor_media(url: &str) -> bool {
-    let host = url.strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or("");
-    host == "tenor.com" || host.ends_with(".tenor.com")
+    // Read as the window will read it: what looks like Tenor to a search for a slash can be the end of another host's
+    // address.
+    let Ok(url) = url::Url::parse(url) else { return false };
+    let host = url.host_str().unwrap_or("");
+    url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none() && (host == "tenor.com" || host.ends_with(".tenor.com"))
 }
 
 /// A Giphy GIF, from its id alone.
@@ -313,6 +316,11 @@ mod tests {
         let page = r#"<meta property="og:video" content="https://tenor.com.evil.example/x.mp4">"#;
         assert!(from_tenor_page(page, "https://tenor.com/view/x-gif-1").is_none());
         assert!(from_tenor_page("<html></html>", "https://tenor.com/view/x-gif-1").is_none());
+        // Finding D12: read as an address, not up to the first slash.
+        for elsewhere in ["https://evil.example#.tenor.com/x.mp4", "https://evil.example?.tenor.com/x.mp4", "https://evil.example\\.tenor.com/x.mp4", "https://tenor.com@evil.example/x.mp4", "https://media.tenor.com:8443/x.mp4", "http://media.tenor.com/x.mp4", "file://media.tenor.com/x.mp4", "media.tenor.com/x.mp4"] {
+            assert!(!is_tenor_media(elsewhere), "{elsewhere}");
+        }
+        assert!(is_tenor_media("https://media1.tenor.com/m/a/b.gif"));
     }
 
     #[test]

@@ -4043,7 +4043,7 @@ pub async fn dispatch_for_client(
             let (Some(id), Some(url)) = (p_str_opt(params, "id"), p_str_opt(params, "url")) else {
                 return (None, Some("fetchExportMedia requires \"id\" and \"url\"".to_string()));
             };
-            match crate::export::fetch_media(state, id, url).await {
+            match crate::export::fetch_media(state, id, url, p_str_opt(params, "messageId")).await {
                 Ok(v) => (Some(v), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }

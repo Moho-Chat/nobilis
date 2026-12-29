@@ -1645,6 +1645,9 @@ async fn negotiate_resume(
 pub fn cancel(state: &AppState, id: &str, why: &str) {
     let Some(transfer) = state.runtime.dcc_transfer(id) else { return };
     transfer.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    if transfer.kind == crate::runtime::TransferKind::Export {
+        return crate::export::cancelled(state, id);
+    }
     // A transfer already running ends through its own error path, which is
     // what removes the part file; only an unanswered offer is closed here.
     if transfer.state == crate::runtime::DccState::Offered {

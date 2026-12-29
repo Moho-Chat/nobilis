@@ -424,12 +424,15 @@ pub async fn send(state: &AppState, handle: &Handle, buffer: &crate::model::Buff
         let _ = handle.request(Some(to.clone()), true, terminate(&sid, if result.is_ok() { "success" } else { "failed-transport" })).await;
     }
     result?;
+    // Named by the copy kept here, not by where the original is on this computer.
+    let kept = place_for(&file, &data);
+    let kept = crate::files::keep(&kept, &data).await.is_ok().then(|| format!("file://{}", kept.display()));
     let attachment = crate::model::Attachment {
         kind: super::media::kind_of(Some(&file.media_type), Some(&name)).to_string(),
         mimetype: Some(file.media_type.clone()),
         filename: Some(name),
         size: Some(file.size),
-        path: Some(format!("file://{path}")),
+        path: kept,
         ..Default::default()
     };
     let own = handle.own().to_string();

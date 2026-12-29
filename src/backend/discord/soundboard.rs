@@ -219,7 +219,7 @@ const LARGEST_BYTES: usize = 1024 * 1024;
 
 /// The sound's file, kept: a sound id names one recording for good.
 async fn fetch(token: &str, id: &str) -> Result<Vec<u8>> {
-    if !id.bytes().all(|b| b.is_ascii_digit()) {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         bail!("that is not a sound id");
     }
     let path = cache_dir().join(id);

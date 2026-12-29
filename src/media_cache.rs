@@ -213,6 +213,23 @@ pub async fn clear(state: &AppState, group: &str) -> Result<()> {
     Ok(())
 }
 
+/// Files that arrived straight from somebody and are kept nowhere else, so they are no cache: not swept, and not fetched
+/// again.
+const RECEIVED: &str = "xmpp-files";
+
+/// The path, when it names a file directly in one of the daemon's own folders.
+pub fn own_file(raw: &str) -> Option<PathBuf> {
+    own_file_in(&root(), raw)
+}
+
+fn own_file_in(root: &Path, raw: &str) -> Option<PathBuf> {
+    if let Ok((_, path)) = cache_for(root, raw) {
+        return Some(path);
+    }
+    let path = Path::new(raw.strip_prefix("file://").unwrap_or(raw));
+    crate::files::in_folder(&root.join(RECEIVED), path.file_name()?.to_str()?).filter(|here| here == path)
+}
+
 /// Where a file scrollback names by an ending the caches no longer keep goes now, if it is one of those.
 ///
 /// A cache is not somewhere a file should be runnable from, so only pictures, sound and video keep their endings; the
@@ -311,7 +328,12 @@ mod tests {
         assert_eq!(cache.dir, "matrix-media");
         assert_eq!(path, root.join("matrix-media/a.org_xyz.png"));
 
+        assert!(own_file_in(root, "file:///home/someone/.cache/nobilis/xmpp-files/0a1b.png").is_some());
+        assert!(own_file_in(root, "file:///home/someone/.cache/nobilis/slack-media/0a1b.png").is_some());
         for refused in [
+            "/home/someone/.cache/nobilis/xmpp-files/../x",
+            "/home/someone/.cache/nobilis/signal-media/viewonce/a.jpg",
+            "//elsewhere/share/slack-media/a.png",
             "/etc/passwd",
             "/home/someone/.cache/nobilis/accounts.toml",
             "/home/someone/.cache/nobilis/matrix-media/../../x",
@@ -320,6 +342,7 @@ mod tests {
             "/home/someone/.cache/nobilis/not-a-cache/a.png",
         ] {
             assert!(cache_for(root, refused).is_err(), "{refused} should be refused");
+            assert!(own_file_in(root, refused).is_none(), "{refused} is not one of ours");
         }
     }
 

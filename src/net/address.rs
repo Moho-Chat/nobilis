@@ -12,8 +12,6 @@
 //!
 //! The one exception is a server the person has an account on, by its exact host and port: somebody who runs one at home
 //! sees its pictures.
-// Some of its users come in the commits after the one that added it.
-#![allow(dead_code)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
