@@ -140,6 +140,16 @@ async fn playback_for(state: &AppState, account_id: &str, buffer_id: &str, http:
 /// call only for a channel whose address is not yet held or is running out:
 /// one that is good for a while yet is kept as it is.
 pub async fn refresh(state: &AppState, account_id: &str, logins: &[String]) {
+    refresh_with(state, account_id, logins, false).await
+}
+
+/// Same as [`refresh`], with `force_playback` deciding whether idle channels
+/// also ask for a signed video URL (true when somebody opens a channel or
+/// presses Watch; false during background live-dot polling across all channels).
+pub async fn refresh_with(state: &AppState, account_id: &str, logins: &[String], force_playback: bool) {
+    if logins.is_empty() {
+        return;
+    }
     let Ok(http) = super::client() else { return };
     let rows = match channels(&http, gql::ROOT, logins).await {
         Ok(rows) => rows,
@@ -153,7 +163,29 @@ pub async fn refresh(state: &AppState, account_id: &str, logins: &[String]) {
         let Some(channel) = row else { continue };
         let before = state.runtime.kick_stream(&buffer_id);
         let was_live = before.as_ref().map(|s| s["live"].as_bool().unwrap_or(false));
-        let (playback, why_not) = if channel.live.is_some() { playback_for(state, account_id, &buffer_id, &http, login).await } else { (None, None) };
+        let is_connected = state.runtime.channel_state_of(&buffer_id) == Some(crate::model::ChannelState::Connected);
+        let (playback, why_not) = if channel.live.is_some() {
+            if force_playback || is_connected {
+                playback_for(state, account_id, &buffer_id, &http, login).await
+            } else {
+                // Keep a still-valid playback URL if one is cached, without
+                // spending extra GQL/Usher calls on idle background channels.
+                let now = chrono::Utc::now().timestamp();
+                let cached = before.as_ref().and_then(|have| {
+                    let url = have["playbackUrl"].as_str()?;
+                    let expires = have["playbackExpires"].as_i64()?;
+                    (expires - now > RENEW_BEFORE).then(|| Playback {
+                        url: url.to_string(),
+                        expires,
+                        hide_ads: have["adFree"].as_bool().unwrap_or(false),
+                        restricted: Vec::new(),
+                    })
+                });
+                (cached, None)
+            }
+        } else {
+            (None, None)
+        };
         let next = stream_event(&buffer_id, &channel, playback.as_ref(), why_not.as_deref());
         if before.as_ref() != Some(&next) {
             state.runtime.set_kick_stream(&buffer_id, next.clone());
@@ -162,11 +194,28 @@ pub async fn refresh(state: &AppState, account_id: &str, logins: &[String]) {
         if let Some(avatar) = channel.avatar.as_deref() {
             state.runtime.set_buffer_avatar(state, &buffer_id, avatar);
         }
-        // Said in the channel when it changes, never on first sight of a
-        // channel (which would announce every channel as it is joined).
-        if let (Some(was), now) = (was_live, channel.live.is_some()) {
-            if was != now {
-                say_live_change(state, account_id, &channel, now);
+        let stream_id = channel.live.as_ref().map(|l| l.id).filter(|id| *id != 0).map(|id| id.to_string());
+        let title = channel.live.as_ref().map(|l| l.title.as_str());
+        let category = channel.live.as_ref().and_then(|l| l.category.as_deref());
+        state.runtime.observe_live_status(
+            state,
+            account_id,
+            &buffer_id,
+            &channel.display_name,
+            channel.live.is_some(),
+            stream_id.as_deref(),
+            title,
+            category,
+            channel.avatar.as_deref(),
+        );
+        // Said in the channel when it changes and chat is connected, never on
+        // first sight or into an idle channel (which would make an idle channel
+        // look unread).
+        if is_connected {
+            if let (Some(was), now) = (was_live, channel.live.is_some()) {
+                if was != now {
+                    say_live_change(state, account_id, &channel, now);
+                }
             }
         }
     }
@@ -206,7 +255,7 @@ pub async fn refresh_one(state: &AppState, buffer_id: &str) {
     if !buffer.account_id.starts_with("twitch:") {
         return;
     }
-    refresh(state, &buffer.account_id, std::slice::from_ref(&buffer.name)).await
+    refresh_with(state, &buffer.account_id, std::slice::from_ref(&buffer.name), true).await
 }
 
 #[cfg(test)]

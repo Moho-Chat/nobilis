@@ -12,14 +12,18 @@ use super::*;
 /// because the socket is owned by its own task and these arrive from RPC.
 #[derive(Debug)]
 pub enum Command {
-    /// Watch a channel, by whatever the user typed as a handle. With a
-    /// reply when somebody is waiting to hear how it went: a join that
-    /// fails on a connected account has nowhere else to say so.
+    /// Add and watch a new channel by handle (from the Join panel).
     Join(String, Option<tokio::sync::oneshot::Sender<Result<(), String>>>),
+    /// Connect an existing idle/failed channel on demand, reusing cached
+    /// channel IDs and emotes when already known.
+    Connect(String, Option<tokio::sync::oneshot::Sender<Result<(), String>>>),
+    /// Disconnect an on-demand channel's chat subscriptions and return it to
+    /// idle while keeping its buffer, scrollback, and cached channel IDs.
+    GoIdle(String),
     /// Try a channel Kick refused for the rate limit again, counting the
     /// attempts so this cannot become a connection that asks forever.
     Rejoin(String, u8),
-    /// Stop watching one.
+    /// Permanently stop watching and forget a channel.
     Part(String),
 }
 
@@ -60,6 +64,7 @@ fn forget_missing(state: &AppState, account_id: &str, slug: &str) {
         }
     }
     // Its placeholder too, put up while it was being looked up.
+    let _ = state.accounts.forget_channel_flags(account_id, &gone);
     state.runtime.remove_buffer(state, &crate::model::buffer_id(account_id, &gone));
     tracing::info!("kick[{account_id}]: a saved channel is not a Kick channel any more; taken off the list");
     state.runtime.report_progress(state, account_id, &format!("{gone} is not on Kick any more - taken off your channels"));
@@ -197,14 +202,11 @@ pub(super) async fn run(state: &AppState, config: &KickAccountConfig, account_id
                         }
                     }
                     let added = channels.len() - before;
-                    // Opened below like any other channel, and saved by that
-                    // when Kick answers for each - not written to the list
-                    // here, where a handle Kick no longer knows would be kept
-                    // for good with nothing on screen to close it by.
-                    let _ = state.accounts.mark_kick_follows_synced(account_id);
                     if added > 0 {
-                        state.runtime.report_progress(state, account_id, &format!("opened {added} channels you follow on Kick"));
+                        let _ = state.accounts.set_kick_channels(account_id, channels.clone());
+                        state.runtime.report_progress(state, account_id, &format!("added {added} channels you follow on Kick"));
                     }
+                    let _ = state.accounts.mark_kick_follows_synced(account_id);
                 }
                 // Not fatal, and not retried on the next connect either -
                 // marking it done anyway would be worse, since a person who
@@ -246,48 +248,56 @@ pub(super) async fn run(state: &AppState, config: &KickAccountConfig, account_id
     // makes one map look like it works.
     let mut watched = Watched::default();
 
-    // Several at a time rather than one after another.
-    //
-    // Each channel needs its own `/channels/<handle>` before it can be
-    // subscribed to - the chatroom and channel ids the Pusher subscription is
-    // addressed with are there and nowhere else, so the bulk follow lists
-    // cannot stand in for it. But nothing about them has to happen in order:
-    // done one at a time, an account following thirty channels spent half a
-    // minute watching its own list appear a row at a time.
-    //
-    // Subscribing stays serial, because the socket is one thing and only one
-    // subscription can be written to it at a time. It is the waiting that is
-    // parallel, not the writing.
-    // A reconnect, for every channel this daemon has already joined: its ids
-    // are known and never change, so it is subscribed again at once, with no
-    // request to Kick at all. Asking `/channels/<handle>` again for each - and
-    // its emotes, its standing, its history - on every dropped socket was most
-    // of the 429s in a day's log, and none of it told us anything new. The
-    // one thing a reconnect does need is what was said while it was down: one
-    // page of history each, through the same pacing as everything else.
-    let mut fresh = Vec::new();
+    // Every saved channel gets its buffer immediately (with its stored history
+    // and live dot), and starts idle unless autojoin is on, a window is already
+    // showing it, or it was within its one-hour grace period across a reconnect.
     for slug in &channels {
-        // On screen from the start, marked as connecting, rather than
-        // appearing one by one as their lookups land - and a channel Kick is
-        // slow to answer for was otherwise not there at all.
         let name = api::normalise_slug(slug);
         if !name.is_empty() {
-            let id = state.runtime.ensure_buffer(state, account_id, &name, "channel").id;
-            if state.runtime.kick_channel(&id).is_none() {
-                state.runtime.set_buffer_link(state, &id, Some(crate::model::BufferLink::connecting()));
-            }
+            state.runtime.ensure_buffer(state, account_id, &name, "channel");
+            state.runtime.demand_register(state, account_id, &name);
         }
-        let buffer_id = crate::model::buffer_id(account_id, &api::normalise_slug(slug));
+    }
+    let want_connected: std::collections::HashSet<String> =
+        state.runtime.demand_should_be_connected(account_id).into_iter().collect();
+
+    // Initial live-status baseline for ALL channels (idle or connected) so
+    // live dots appear immediately and already-live channels do not notify.
+    let live_token = config.token.clone().filter(|t| !t.is_empty());
+    {
+        let (state, http, account_id, token) = (state.clone(), http.clone(), account_id.to_string(), live_token.clone());
+        let saved: Vec<String> = channels.iter().map(|s| api::normalise_slug(s)).filter(|s| !s.is_empty()).collect();
+        tokio::spawn(async move {
+            let covered = match token.as_deref() {
+                Some(tok) => refresh_followed_live(&state, &http, &account_id, tok).await,
+                None => std::collections::HashSet::new(),
+            };
+            let uncovered: Vec<String> = saved.into_iter().filter(|s| !covered.contains(s)).collect();
+            if !uncovered.is_empty() {
+                refresh_uncovered_live(&state, &http, &account_id, &uncovered).await;
+            }
+        });
+    }
+
+    let mut fresh = Vec::new();
+    for slug in &channels {
+        let name = api::normalise_slug(slug);
+        if name.is_empty() {
+            continue;
+        }
+        let buffer_id = crate::model::buffer_id(account_id, &name);
+        if !want_connected.contains(&buffer_id) {
+            continue;
+        }
+        state.runtime.demand_mark_connecting(state, &buffer_id);
         let Some(known) = state.runtime.kick_channel(&buffer_id) else {
-            fresh.push(slug.clone());
+            fresh.push(name);
             continue;
         };
         subscribe(&mut socket, known.chatroom_id, known.channel_id).await?;
         watched.add_ids(&known.slug, known.chatroom_id, known.channel_id);
-        let (state, http, account_id) = (state.clone(), http.clone(), account_id.to_string());
-        tokio::spawn(async move {
-            backfill(&state, &http, &account_id, &known.slug, known.channel_id, None).await;
-        });
+        state.runtime.demand_mark_connected(state, &buffer_id);
+        spawn_connected_extras(state, &http, account_id, &buffer_id, &known);
     }
 
     let queue: Vec<_> = fresh
@@ -305,14 +315,14 @@ pub(super) async fn run(state: &AppState, config: &KickAccountConfig, account_id
 
     let mut refused = Vec::new();
     while let Some((slug, prepared)) = prepares.next().await {
+        let buffer_id = crate::model::buffer_id(account_id, &api::normalise_slug(&slug));
         match prepared {
             Ok(channel) => {
                 subscribe(&mut socket, channel.chatroom_id, channel.id).await?;
                 watched.add(&channel);
-                // Saved now that Kick has answered for it - which is what
-                // keeps the follows read in on a first connect from being
-                // written to the list before anybody knew they existed.
                 remember(state, account_id, &channel.slug);
+                state.runtime.demand_mark_connected(state, &buffer_id);
+                spawn_channel_cards_and_pin(state, &buffer_id);
             }
             // One bad handle in a saved list must not stop the other twenty
             // from connecting - a channel can be renamed or banned between
@@ -331,8 +341,7 @@ pub(super) async fn run(state: &AppState, config: &KickAccountConfig, account_id
                     refused.push(slug);
                 } else {
                     state.runtime.report_progress(state, account_id, &format!("{slug}: {words}"));
-                    let id = crate::model::buffer_id(account_id, &api::normalise_slug(&slug));
-                    state.runtime.set_buffer_link(state, &id, Some(crate::model::BufferLink::down("refused", words)));
+                    state.runtime.demand_mark_failed(state, &buffer_id, words);
                 }
             }
         }
@@ -358,92 +367,211 @@ pub(super) async fn run(state: &AppState, config: &KickAccountConfig, account_id
     let mut renew = tokio::time::interval(token_ttl);
     renew.tick().await;
 
-    // Who is live, and how many people are watching. Kick pushes the start and
-    // the stop of a stream but never the count, so the only way to keep the
-    // channel list honest is to ask - once for every followed channel at a
-    // time, which is what Kick's own Following panel does.
-    let live_token = config.token.clone().filter(|t| !t.is_empty());
+    // Who is live, and how many people are watching. Polled for EVERY saved
+    // channel regardless of chat state (bulk follow list first, then a small
+    // paced round-robin batch for any unfollowed or signed-out channels).
     let mut live_poll = tokio::time::interval(LIVE_POLL);
     live_poll.tick().await;
+    let mut uncovered_cursor = 0usize;
+
+    // Async channel preparation queue so on-demand connects and autojoin-all
+    // bursts never stall the websocket keepalive loop.
+    struct PreparedChannel {
+        slug: String,
+        remember_on_ok: bool,
+        result: Result<api::Channel>,
+    }
+    let (prep_tx, mut prep_rx) = tokio::sync::mpsc::unbounded_channel::<PreparedChannel>();
+    let prep_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(CONNECT_CONCURRENCY));
+    let mut pending_connects: HashMap<String, Vec<tokio::sync::oneshot::Sender<Result<(), String>>>> = HashMap::new();
 
     loop {
         tokio::select! {
             command = rx.recv() => match command {
                 None => return Ok(()),
-                Some(Command::Join(handle, reply)) => {
-                    match prepare(state, &http, config, account_id, &handle).await {
-                        Ok(channel) => {
-                            // Propagated, not reported: a subscribe that will
-                            // not go out means this socket is finished, and
-                            // reconnecting re-subscribes everything including
-                            // the channel just asked for.
-                            subscribe(&mut socket, channel.chatroom_id, channel.id).await?;
-                            watched.add(&channel);
-                            remember(state, account_id, &channel.slug);
-                            if let Some(reply) = reply {
-                                let _ = reply.send(Ok(()));
-                            }
+                Some(Command::Join(handle, reply)) | Some(Command::Connect(handle, reply)) => {
+                    let remember_on_ok = matches!(
+                        state.accounts.get_kick(account_id).map(|c| c.channels.iter().any(|s| api::normalise_slug(s) == api::normalise_slug(&handle))),
+                        Some(false) | None
+                    );
+                    let slug = api::normalise_slug(&handle);
+                    if slug.is_empty() {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(format!("\"{handle}\" is not a Kick handle")));
                         }
-                        // Said, and not saved: a typo stays a typo rather
-                        // than becoming a channel asked for on every connect.
-                        //
-                        // Said to whoever asked. report_progress only speaks
-                        // while an account is connecting, and a join is asked
-                        // of a connected one - so every failed join, a typo or
-                        // Kick refusing the request, used to vanish: the join
-                        // page sat there and nothing appeared.
-                        Err(e) => {
-                            tracing::warn!("kick[{account_id}]: could not watch a channel: {e:#}");
-                            match reply {
-                                Some(reply) => {
-                                    let _ = reply.send(Err(format!("{e:#}")));
-                                }
-                                None => state.runtime.report_progress(state, account_id, &format!("{e:#}")),
-                            }
-                        }
+                        continue;
                     }
+                    let buffer_id = crate::model::buffer_id(account_id, &slug);
+                    if watched.by_chatroom.values().any(|s| s == &slug) {
+                        state.runtime.demand_mark_connected(state, &buffer_id);
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Ok(()));
+                        }
+                        continue;
+                    }
+                    if let Some(waiters) = pending_connects.get_mut(&slug) {
+                        if let Some(reply) = reply {
+                            waiters.push(reply);
+                        }
+                        continue;
+                    }
+                    // Fast path: IDs and emotes are already cached from an
+                    // earlier connect in this daemon run, so reconnect costs
+                    // zero `/channels/<slug>` or `/emotes/<slug>` HTTP calls.
+                    if let Some(known) = state.runtime.kick_channel(&buffer_id) {
+                        state.runtime.ensure_buffer(state, account_id, &known.slug, "channel");
+                        state.runtime.demand_mark_connecting(state, &buffer_id);
+                        subscribe(&mut socket, known.chatroom_id, known.channel_id).await?;
+                        watched.add_ids(&known.slug, known.chatroom_id, known.channel_id);
+                        if remember_on_ok {
+                            remember(state, account_id, &known.slug);
+                        }
+                        state.runtime.demand_register(state, account_id, &known.slug);
+                        state.runtime.demand_mark_connected(state, &buffer_id);
+                        spawn_connected_extras(state, &http, account_id, &buffer_id, &known);
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Ok(()));
+                        }
+                        continue;
+                    }
+                    if !remember_on_ok {
+                        state.runtime.demand_mark_connecting(state, &buffer_id);
+                    }
+                    let mut waiters = Vec::new();
+                    if let Some(reply) = reply {
+                        waiters.push(reply);
+                    }
+                    pending_connects.insert(slug.clone(), waiters);
+                    let (state, http, cfg, account_id, prep_tx, slots) = (
+                        state.clone(),
+                        http.clone(),
+                        state.accounts.get_kick(account_id).unwrap_or_else(|| config.clone()),
+                        account_id.to_string(),
+                        prep_tx.clone(),
+                        prep_slots.clone(),
+                    );
+                    tokio::spawn(async move {
+                        let _permit = slots.acquire_owned().await;
+                        let result = prepare(&state, &http, &cfg, &account_id, &slug).await;
+                        let _ = prep_tx.send(PreparedChannel { slug, remember_on_ok, result });
+                    });
+                }
+                Some(Command::GoIdle(slug)) => {
+                    let slug = api::normalise_slug(&slug);
+                    for name in watched.remove(&slug) {
+                        let _ = socket.send(WsMessage::Text(realtime::unsubscribe(&name).to_string())).await;
+                    }
+                    // Keep `kick_channel` cached in runtime so reconnecting
+                    // avoids repeating `/channels/<slug>` and `/emotes/<slug>`.
+                    let buffer_id = crate::model::buffer_id(account_id, &slug);
+                    state.runtime.demand_mark_idle(state, &buffer_id);
                 }
                 Some(Command::Rejoin(handle, attempt)) => {
-                    match prepare(state, &http, config, account_id, &handle).await {
+                    let slug = api::normalise_slug(&handle);
+                    let buffer_id = crate::model::buffer_id(account_id, &slug);
+                    if watched.by_chatroom.values().any(|s| s == &slug)
+                        || state.runtime.channel_state_of(&buffer_id) == Some(crate::model::ChannelState::Idle)
+                    {
+                        continue;
+                    }
+                    match prepare(state, &http, config, account_id, &slug).await {
                         Ok(channel) => {
                             subscribe(&mut socket, channel.chatroom_id, channel.id).await?;
                             watched.add(&channel);
                             remember(state, account_id, &channel.slug);
+                            state.runtime.demand_mark_connected(state, &buffer_id);
+                            spawn_channel_cards_and_pin(state, &buffer_id);
                         }
-                        Err(e) if no_such_channel(&e) => forget_missing(state, account_id, &handle),
+                        Err(e) if no_such_channel(&e) => forget_missing(state, account_id, &slug),
                         Err(e) => {
                             let words = format!("{e:#}");
-                            // Still being told to slow down: wait longer and
-                            // ask again, a few times, rather than leaving a
-                            // channel silently missing from the list for the
-                            // rest of the session.
                             if words.contains("429") && attempt < REJOIN_ATTEMPTS {
-                                retry_later(state, account_id, handle, attempt + 1);
+                                retry_later(state, account_id, slug, attempt + 1);
                             } else {
-                                state.runtime.report_progress(state, account_id, &format!("{handle}: {words}"));
-                                let id = crate::model::buffer_id(account_id, &api::normalise_slug(&handle));
-                                state.runtime.set_buffer_link(state, &id, Some(crate::model::BufferLink::down(
-                                    "refused",
-                                    format!("Kick wouldn't answer for {handle} - it will be tried again when the account reconnects"),
-                                )));
+                                state.runtime.report_progress(state, account_id, &format!("{slug}: {words}"));
+                                state.runtime.demand_mark_failed(
+                                    state,
+                                    &buffer_id,
+                                    format!("Kick would not answer for {slug}"),
+                                );
                             }
                         }
                     }
                 }
                 Some(Command::Part(slug)) => {
+                    let slug = api::normalise_slug(&slug);
+                    pending_connects.remove(&slug);
                     for name in watched.remove(&slug) {
                         let _ = socket.send(WsMessage::Text(realtime::unsubscribe(&name).to_string())).await;
                     }
                     state.runtime.forget_kick_channel(&format!("{account_id}|{slug}"));
                 }
             },
-            _ = live_poll.tick(), if live_token.is_some() => {
-                // Not awaited in the loop: the socket has a ping to send and
-                // frames to read, and neither should wait on an HTTP round
-                // trip to somebody else's API.
+            Some(done) = prep_rx.recv() => {
+                let waiters = pending_connects.remove(&done.slug).unwrap_or_default();
+                let buffer_id = crate::model::buffer_id(account_id, &done.slug);
+                match done.result {
+                    Ok(channel) => {
+                        subscribe(&mut socket, channel.chatroom_id, channel.id).await?;
+                        watched.add(&channel);
+                        if done.remember_on_ok {
+                            remember(state, account_id, &channel.slug);
+                        }
+                        state.runtime.demand_register(state, account_id, &channel.slug);
+                        state.runtime.demand_mark_connected(state, &buffer_id);
+                        spawn_channel_cards_and_pin(state, &buffer_id);
+                        for reply in waiters {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    Err(e) if no_such_channel(&e) && !done.remember_on_ok => {
+                        let msg = format!("{e:#}");
+                        forget_missing(state, account_id, &done.slug);
+                        for reply in waiters {
+                            let _ = reply.send(Err(msg.clone()));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        tracing::warn!("kick[{account_id}]: could not watch a channel: {msg}");
+                        if state.runtime.get_buffer(&buffer_id).is_some() {
+                            state.runtime.demand_mark_failed(state, &buffer_id, msg.clone());
+                        }
+                        if waiters.is_empty() {
+                            state.runtime.report_progress(state, account_id, &msg);
+                        } else {
+                            for reply in waiters {
+                                let _ = reply.send(Err(msg.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            _ = live_poll.tick() => {
                 let (state, http) = (state.clone(), http.clone());
-                let (account_id, token) = (account_id.to_string(), live_token.clone().unwrap_or_default());
-                tokio::spawn(async move { refresh_followed_live(&state, &http, &account_id, &token).await });
+                let account_id = account_id.to_string();
+                let token = state.accounts.get_kick(&account_id).and_then(|c| c.token).filter(|t| !t.is_empty());
+                let saved: Vec<String> = state
+                    .accounts
+                    .get_kick(&account_id)
+                    .map(|c| c.channels.into_iter().map(|s| api::normalise_slug(&s)).filter(|s| !s.is_empty()).collect())
+                    .unwrap_or_default();
+                let cursor = uncovered_cursor;
+                uncovered_cursor = uncovered_cursor.wrapping_add(UNCOVERED_LIVE_BATCH);
+                tokio::spawn(async move {
+                    let covered = match token.as_deref() {
+                        Some(tok) => refresh_followed_live(&state, &http, &account_id, tok).await,
+                        None => std::collections::HashSet::new(),
+                    };
+                    let uncovered: Vec<String> = saved.into_iter().filter(|s| !covered.contains(s)).collect();
+                    if !uncovered.is_empty() {
+                        let start = cursor % uncovered.len();
+                        let batch: Vec<String> = (0..uncovered.len().min(UNCOVERED_LIVE_BATCH))
+                            .map(|i| uncovered[(start + i) % uncovered.len()].clone())
+                            .collect();
+                        refresh_uncovered_live(&state, &http, &account_id, &batch).await;
+                    }
+                });
             }
             _ = renew.tick() => {
                 let token = realtime::token(&http, &realtime_client, None).await.context("renewing the chat connection's token")?;
@@ -655,6 +783,46 @@ async fn prepare(
     });
 
     Ok(channel)
+}
+
+/// Refreshes active poll, prediction and pinned message for a Kick channel
+/// that just connected.
+fn spawn_channel_cards_and_pin(state: &AppState, buffer_id: &str) {
+    let (state, buffer_id) = (state.clone(), buffer_id.to_string());
+    tokio::spawn(async move {
+        refresh_poll(&state, &buffer_id).await;
+        refresh_prediction(&state, &buffer_id).await;
+        pins::refresh_pin(&state, &buffer_id).await;
+    });
+}
+
+/// Re-hydrates a Kick channel on reconnect from idle using its already-cached
+/// IDs and emotes: backfills recent chat, refreshes poll/prediction/pin, and
+/// throttles a stream metadata check without repeating `/channels/<slug>` or
+/// `/emotes/<slug>` when already known.
+fn spawn_connected_extras(
+    state: &AppState,
+    http: &reqwest::Client,
+    account_id: &str,
+    buffer_id: &str,
+    known: &crate::runtime::KickChannel,
+) {
+    let (state, http, account_id, buffer_id, slug, channel_id) = (
+        state.clone(),
+        http.clone(),
+        account_id.to_string(),
+        buffer_id.to_string(),
+        known.slug.clone(),
+        known.channel_id,
+    );
+    tokio::spawn(async move {
+        let next = backfill(&state, &http, &account_id, &slug, channel_id, None).await;
+        state.runtime.set_kick_history_cursor(&buffer_id, next);
+        refresh_stream(&state, &buffer_id).await;
+        refresh_poll(&state, &buffer_id).await;
+        refresh_prediction(&state, &buffer_id).await;
+        pins::refresh_pin(&state, &buffer_id).await;
+    });
 }
 
 /// Asks the socket for everything that happens in a channel's chat.

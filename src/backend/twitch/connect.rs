@@ -42,10 +42,14 @@ pub type JoinReply = oneshot::Sender<std::result::Result<(), String>>;
 
 /// What the window asks the connection to do.
 pub enum Command {
-    /// Open a channel: join it, make its conversation, remember it. Answers
-    /// when Twitch has said the channel is there, or that it is not.
+    /// Open a brand-new channel: join it, make its conversation, remember it.
+    /// Answers when Twitch has said the channel is there, or that it is not.
     Join(String, Option<JoinReply>),
-    /// Close one.
+    /// Connect an existing idle/failed channel on demand.
+    Connect(String, Option<JoinReply>),
+    /// Part a channel and return it to idle while keeping its buffer and history.
+    GoIdle(String),
+    /// Close and forget a channel permanently.
     Part(String),
     /// Say something in one, optionally as a reply to a message by its id.
     Say { channel: String, text: String, reply_to: Option<String>, respond: oneshot::Sender<std::result::Result<(), String>> },
@@ -238,8 +242,14 @@ async fn chat_loop(state: &AppState, account_id: &str, mut rx: mpsc::UnboundedRe
 }
 
 /// Somebody asked for a channel and is waiting to hear it is there: its login,
-/// when to give up, and who to tell.
-type Waiting = (String, tokio::time::Instant, Option<oneshot::Sender<std::result::Result<(), String>>>);
+/// when to give up, whether it is a brand-new Join (whose buffer should be
+/// dropped on timeout) vs an existing Connect, and who to tell.
+struct Waiting {
+    channel: String,
+    deadline: tokio::time::Instant,
+    is_new_join: bool,
+    reply: Option<oneshot::Sender<std::result::Result<(), String>>>,
+}
 
 /// What a limit on sending says to a person, in seconds to wait.
 fn send_wait(sent: &VecDeque<std::time::Instant>, limit: usize) -> Option<u64> {
@@ -287,8 +297,15 @@ async fn session(state: &AppState, account_id: &str, rx: &mut mpsc::UnboundedRec
     let mut waiting: Vec<Waiting> = Vec::new();
     let mut sent: VecDeque<std::time::Instant> = VecDeque::new();
     let mut welcomed = false;
-    let mut pace = tokio::time::interval(timing.join_every);
-    // What is on air, asked for every channel this connection has open, once a
+    let mut pacer = crate::channel_demand::JoinPacer::new(
+        20,
+        10_000,
+        timing.join_every.as_millis() as u64,
+        3,
+    );
+    let tick_every = timing.join_every.min(Duration::from_millis(50)).max(Duration::from_millis(10));
+    let mut pace = tokio::time::interval(tick_every);
+    // What is on air, asked for every saved channel (idle or connected), once a
     // minute: Twitch tells nobody when a stream starts or how many are watching.
     let mut poll = tokio::time::interval(timing.poll_every);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -313,10 +330,34 @@ async fn session(state: &AppState, account_id: &str, rx: &mut mpsc::UnboundedRec
                                 // What was open last time, and - the first time a signed-in account connects - what it follows.
                                 let mut channels = state.accounts.get_twitch(account_id).map(|a| a.channels).unwrap_or_default();
                                 open_follows(state, account_id, helix, &mut channels).await;
-                                for channel in channels {
-                                    state.runtime.ensure_buffer(state, account_id, &channel, "channel");
-                                    waiting.push((channel.clone(), tokio::time::Instant::now() + timing.join_patience + timing.join_every * queue.len() as u32, None));
-                                    queue.push_back(channel);
+                                for channel in &channels {
+                                    state.runtime.ensure_buffer(state, account_id, channel, "channel");
+                                    state.runtime.demand_register(state, account_id, channel);
+                                }
+                                let want_connected: HashSet<String> =
+                                    state.runtime.demand_should_be_connected(account_id).into_iter().collect();
+                                for channel in &channels {
+                                    let buffer_id = crate::model::buffer_id(account_id, channel);
+                                    if !want_connected.contains(&buffer_id) {
+                                        continue;
+                                    }
+                                    state.runtime.demand_mark_connecting(state, &buffer_id);
+                                    waiting.push(Waiting {
+                                        channel: channel.clone(),
+                                        deadline: tokio::time::Instant::now() + timing.join_patience + timing.join_every * queue.len() as u32,
+                                        is_new_join: false,
+                                        reply: None,
+                                    });
+                                    if !queue.contains(channel) {
+                                        queue.push_back(channel.clone());
+                                    }
+                                }
+                                // Initial batched live-status baseline for ALL channels
+                                // (idle or connected) so live dots appear at once and
+                                // already-live channels do not notify.
+                                if timing.watch_streams && !channels.is_empty() {
+                                    let (state, account_id) = (state.clone(), account_id.to_string());
+                                    tokio::spawn(async move { super::stream::refresh(&state, &account_id, &channels).await });
                                 }
                                 continue;
                             }
@@ -331,33 +372,40 @@ async fn session(state: &AppState, account_id: &str, rx: &mut mpsc::UnboundedRec
                             if let Some(channel) = outcome.joined {
                                 joined.insert(channel.clone());
                                 remember(state, account_id, &channel);
+                                let buffer_id = crate::model::buffer_id(account_id, &channel);
+                                state.runtime.demand_register(state, account_id, &channel);
+                                state.runtime.demand_mark_connected(state, &buffer_id);
                                 // What it is broadcasting, now: the header and the Watch button have nothing until this answers.
                                 // And what its chat is written in: the badge pictures and the other services' emotes.
                                 if timing.watch_streams {
-                                    let (state, account_id, channel) = (state.clone(), account_id.to_string(), channel.clone());
+                                    let (state, account_id, channel, buffer_id) = (state.clone(), account_id.to_string(), channel.clone(), buffer_id.clone());
                                     let room = rooms.room_ids.get(&channel).cloned();
                                     if let Some(room) = room.as_deref() {
                                         super::realtime::watch(&account_id, &channel, room);
                                     }
                                     tokio::spawn(async move {
-                                        let (refreshing, extras) = (super::stream::refresh(&state, &account_id, std::slice::from_ref(&channel)), load_extras(&state, &account_id, &channel, room.as_deref()));
+                                        let (refreshing, extras) = (super::stream::refresh_one(&state, &buffer_id), load_extras(&state, &account_id, &channel, room.as_deref()));
                                         tokio::join!(refreshing, extras);
                                     });
                                 }
-                                for (_, _, reply) in waiting.iter_mut().filter(|w| w.0 == channel) {
-                                    if let Some(reply) = reply.take() {
+                                for w in waiting.iter_mut().filter(|w| w.channel == channel) {
+                                    if let Some(reply) = w.reply.take() {
                                         let _ = reply.send(Ok(()));
                                     }
                                 }
-                                waiting.retain(|w| w.0 != channel);
+                                waiting.retain(|w| w.channel != channel);
                             }
                             if let Some((channel, why)) = outcome.barred {
-                                for (_, _, reply) in waiting.iter_mut().filter(|w| w.0 == channel) {
-                                    if let Some(reply) = reply.take() {
+                                let buffer_id = crate::model::buffer_id(account_id, &channel);
+                                if state.runtime.get_buffer(&buffer_id).is_some() {
+                                    state.runtime.demand_mark_failed(state, &buffer_id, why.clone());
+                                }
+                                for w in waiting.iter_mut().filter(|w| w.channel == channel) {
+                                    if let Some(reply) = w.reply.take() {
                                         let _ = reply.send(Err(why.clone()));
                                     }
                                 }
-                                waiting.retain(|w| w.0 != channel);
+                                waiting.retain(|w| w.channel != channel);
                             }
                         }
                     }
@@ -375,19 +423,71 @@ async fn session(state: &AppState, account_id: &str, rx: &mut mpsc::UnboundedRec
                             if let Some(reply) = reply { let _ = reply.send(Err(format!("\"{login}\" cannot be a Twitch channel"))); }
                             continue;
                         };
+                        let buffer_id = crate::model::buffer_id(account_id, &channel);
                         if joined.contains(&channel) {
                             state.runtime.ensure_buffer(state, account_id, &channel, "channel");
+                            state.runtime.demand_register(state, account_id, &channel);
+                            state.runtime.demand_mark_connected(state, &buffer_id);
                             if let Some(reply) = reply { let _ = reply.send(Ok(())); }
                             continue;
                         }
                         state.runtime.ensure_buffer(state, account_id, &channel, "channel");
-                        waiting.push((channel.clone(), tokio::time::Instant::now() + timing.join_patience + timing.join_every * queue.len() as u32, reply));
-                        queue.push_back(channel);
+                        state.runtime.demand_register(state, account_id, &channel);
+                        state.runtime.demand_mark_connecting(state, &buffer_id);
+                        waiting.push(Waiting {
+                            channel: channel.clone(),
+                            deadline: tokio::time::Instant::now() + timing.join_patience + timing.join_every * queue.len() as u32,
+                            is_new_join: true,
+                            reply,
+                        });
+                        if !queue.contains(&channel) {
+                            queue.push_back(channel);
+                        }
+                    }
+                    Command::Connect(login, reply) => {
+                        let Some(channel) = normalise_login(&login) else {
+                            if let Some(reply) = reply { let _ = reply.send(Err(format!("\"{login}\" cannot be a Twitch channel"))); }
+                            continue;
+                        };
+                        let buffer_id = crate::model::buffer_id(account_id, &channel);
+                        if joined.contains(&channel) {
+                            state.runtime.demand_mark_connected(state, &buffer_id);
+                            if let Some(reply) = reply { let _ = reply.send(Ok(())); }
+                            continue;
+                        }
+                        state.runtime.ensure_buffer(state, account_id, &channel, "channel");
+                        state.runtime.demand_mark_connecting(state, &buffer_id);
+                        waiting.push(Waiting {
+                            channel: channel.clone(),
+                            deadline: tokio::time::Instant::now() + timing.join_patience + timing.join_every * queue.len() as u32,
+                            is_new_join: false,
+                            reply,
+                        });
+                        if !queue.contains(&channel) {
+                            queue.push_back(channel);
+                        }
+                    }
+                    Command::GoIdle(login) => {
+                        let Some(channel) = normalise_login(&login) else { continue };
+                        queue.retain(|c| *c != channel);
+                        for w in waiting.iter_mut().filter(|w| w.channel == channel) {
+                            if let Some(reply) = w.reply.take() {
+                                let _ = reply.send(Err("channel went idle".into()));
+                            }
+                        }
+                        waiting.retain(|w| w.channel != channel);
+                        if joined.remove(&channel) {
+                            socket.send(WsMessage::Text(format!("PART #{channel}\r\n"))).await?;
+                        }
+                        rooms.forget_channel(&channel);
+                        super::realtime::unwatch(account_id, &channel);
+                        let buffer_id = crate::model::buffer_id(account_id, &channel);
+                        state.runtime.demand_mark_idle(state, &buffer_id);
                     }
                     Command::Part(login) => {
                         let Some(channel) = normalise_login(&login) else { continue };
                         queue.retain(|c| *c != channel);
-                        waiting.retain(|w| w.0 != channel);
+                        waiting.retain(|w| w.channel != channel);
                         if joined.remove(&channel) {
                             socket.send(WsMessage::Text(format!("PART #{channel}\r\n"))).await?;
                         }
@@ -395,6 +495,7 @@ async fn session(state: &AppState, account_id: &str, rx: &mut mpsc::UnboundedRec
                         super::realtime::unwatch(account_id, &channel);
                         super::badges::forget(&channel);
                         let _ = state.accounts.mutate_twitch(account_id, |a| a.channels.retain(|c| *c != channel));
+                        let _ = state.accounts.forget_channel_flags(account_id, &channel);
                     }
                     Command::Act { channel, action, target_id, respond } => {
                         let result = act(state, account_id, &mut rooms, &channel, &action, target_id.as_deref(), helix).await;
@@ -409,37 +510,58 @@ async fn session(state: &AppState, account_id: &str, rx: &mut mpsc::UnboundedRec
             }
 
             _ = poll.tick() => {
-                if welcomed && !joined.is_empty() && timing.watch_streams {
-                    let (state, account_id, logins) = (state.clone(), account_id.to_string(), joined.iter().cloned().collect::<Vec<_>>());
-                    tokio::spawn(async move { super::stream::refresh(&state, &account_id, &logins).await });
+                if welcomed && timing.watch_streams {
+                    let logins: Vec<String> = state
+                        .accounts
+                        .get_twitch(account_id)
+                        .map(|a| a.channels)
+                        .unwrap_or_default();
+                    if !logins.is_empty() {
+                        let (state, account_id) = (state.clone(), account_id.to_string());
+                        tokio::spawn(async move { super::stream::refresh(&state, &account_id, &logins).await });
+                    }
                 }
             }
 
             _ = pace.tick() => {
-                if welcomed {
-                    if let Some(channel) = queue.pop_front() {
-                        socket.send(WsMessage::Text(format!("JOIN #{channel}\r\n"))).await?;
-                    }
-                }
-                // A join Twitch never answered is a channel that is not there.
-                let now = tokio::time::Instant::now();
-                let due: Vec<String> = waiting.iter().filter(|w| w.1 <= now && !queue.contains(&w.0)).map(|w| w.0.clone()).collect();
-                for channel in due {
-                    let mut asked = false;
-                    for (_, _, reply) in waiting.iter_mut().filter(|w| w.0 == channel) {
-                        if let Some(reply) = reply.take() {
-                            asked = true;
-                            let _ = reply.send(Err(format!("Twitch has no channel called {channel}")));
+                if welcomed && !queue.is_empty() {
+                    let now_ms = crate::channel_demand::monotonic_ms();
+                    if pacer.wait_ms(now_ms) == 0 {
+                        if let Some(channel) = queue.pop_front() {
+                            socket.send(WsMessage::Text(format!("JOIN #{channel}\r\n"))).await?;
+                            pacer.record(now_ms);
                         }
                     }
-                    waiting.retain(|w| w.0 != channel);
-                    if asked {
-                        // Asked for by a person: it is not a channel, so it is not kept.
-                        state.runtime.remove_buffer(state, &crate::model::buffer_id(account_id, &channel));
+                }
+                // A join Twitch never answered is a channel that is not there (or timed out).
+                let now = tokio::time::Instant::now();
+                let due: Vec<String> = waiting.iter().filter(|w| w.deadline <= now && !queue.contains(&w.channel)).map(|w| w.channel.clone()).collect();
+                for channel in due {
+                    let mut remove_buffer = false;
+                    for w in waiting.iter_mut().filter(|w| w.channel == channel) {
+                        if w.is_new_join {
+                            remove_buffer = true;
+                        }
+                        if let Some(reply) = w.reply.take() {
+                            let msg = if w.is_new_join {
+                                format!("Twitch has no channel called {channel}")
+                            } else {
+                                format!("Twitch did not answer for {channel}")
+                            };
+                            let _ = reply.send(Err(msg));
+                        }
+                    }
+                    waiting.retain(|w| w.channel != channel);
+                    let buffer_id = crate::model::buffer_id(account_id, &channel);
+                    if remove_buffer {
+                        // Asked for by a person as a new channel: it does not exist, so it is not kept.
+                        state.runtime.remove_buffer(state, &buffer_id);
                         let _ = socket.send(WsMessage::Text(format!("PART #{channel}\r\n"))).await;
                     } else {
-                        // Remembered from before: left alone, and said once.
-                        state.runtime.report_progress(state, account_id, &format!("Twitch did not answer for {channel}"));
+                        // Saved channel that timed out on connect: stay in list as Failed.
+                        let msg = format!("Twitch did not answer for {channel}");
+                        state.runtime.demand_mark_failed(state, &buffer_id, msg.clone());
+                        state.runtime.report_progress(state, account_id, &msg);
                     }
                 }
                 if last_heard.elapsed() > SILENCE {
@@ -481,10 +603,13 @@ async fn open_follows(state: &AppState, account_id: &str, helix: &str, channels:
             channels.push(login);
         }
     }
-    let _ = state.accounts.mutate_twitch(account_id, |a| a.followed_synced = true);
+    let _ = state.accounts.mutate_twitch(account_id, |a| {
+        a.channels = channels.clone();
+        a.followed_synced = true;
+    });
     let added = channels.len() - before;
     if added > 0 {
-        state.runtime.report_progress(state, account_id, &format!("opened {added} channels you follow on Twitch"));
+        state.runtime.report_progress(state, account_id, &format!("added {added} channels you follow on Twitch"));
     }
 }
 
@@ -1369,7 +1494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_first_time_a_signed_in_account_connects_the_channels_it_follows_are_opened_and_never_again() {
+    async fn the_first_time_a_signed_in_account_connects_the_channels_it_follows_are_listed_idle_and_only_autojoin_joins() {
         let state = testkit::simulated_daemon("twitch-follows-open");
         state
             .accounts
@@ -1381,38 +1506,122 @@ mod tests {
                 expires_at: chrono::Utc::now().timestamp() + 10_000,
                 scopes: vec!["chat:read".into(), "user:read:follows".into()],
                 channels: vec!["already".into()],
+                autojoin_channels: vec!["already".into()],
                 ..Default::default()
             })
             .unwrap();
         let (helix, seen) = fake_helix(200, r#"{"data":[{"broadcaster_login":"Alpha"},{"broadcaster_login":"beta"},{"broadcaster_login":"already"}]}"#).await;
         let got = Arc::new(Mutex::new(Vec::new()));
         let url = fake_twitch(Fake { exists: vec!["alpha", "beta", "already"], got: got.clone(), ..Default::default() }).await;
-        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let (s, id) = (state.clone(), "twitch:someone");
         let task = tokio::spawn(async move { session(&s, id, &mut rx, &url, &helix, quick()).await });
         for _ in 0..100 {
-            if got.lock().unwrap().iter().filter(|l| l.starts_with("JOIN #")).count() >= 3 {
+            if state.runtime.get_buffer("twitch:someone|beta").is_some()
+                && state.runtime.channel_state_of("twitch:someone|already") == Some(crate::model::ChannelState::Connected)
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        task.abort();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Only the autojoined channel joined over IRC; follows are listed as Idle.
         let joined: Vec<String> = got.lock().unwrap().iter().filter_map(|l| l.strip_prefix("JOIN #").map(str::to_string)).collect();
-        assert_eq!(joined, vec!["already", "alpha", "beta"], "what was open, then the follows, each once");
+        assert_eq!(joined, vec!["already"], "only autojoin channel connects on startup");
+        assert_eq!(state.runtime.channel_state_of("twitch:someone|alpha"), Some(crate::model::ChannelState::Idle));
+        assert_eq!(state.runtime.channel_state_of("twitch:someone|beta"), Some(crate::model::ChannelState::Idle));
         let requests = seen.lock().unwrap().clone();
         assert!(requests.iter().any(|r| r.contains("streams/followed")) && requests.iter().any(|r| r.contains("channels/followed")), "{requests:?}");
         assert!(state.accounts.get_twitch("twitch:someone").unwrap().followed_synced);
 
-        // The next connection opens what is saved and asks about no one.
+        // Connecting an idle channel on demand joins it, then GoIdle parts it while keeping its buffer.
+        let (reply, answer) = oneshot::channel();
+        tx.send(Command::Connect("alpha".into(), Some(reply))).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), answer).await.unwrap().unwrap().unwrap();
+        assert_eq!(state.runtime.channel_state_of("twitch:someone|alpha"), Some(crate::model::ChannelState::Connected));
+        tx.send(Command::GoIdle("alpha".into())).unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(got.lock().unwrap().iter().any(|l| l == "PART #alpha"));
+        assert_eq!(state.runtime.channel_state_of("twitch:someone|alpha"), Some(crate::model::ChannelState::Idle));
+        assert!(state.runtime.get_buffer("twitch:someone|alpha").is_some(), "idle channel stays in the list");
+        task.abort();
+
+        // Turning autojoin-all ON connects all saved channels on the next connection without re-reading follows.
+        state.accounts.set_channel_prefs(None, Some(true)).unwrap();
         let (helix2, seen2) = fake_helix(200, r#"{"data":[{"broadcaster_login":"gamma"}]}"#).await;
         let got2 = Arc::new(Mutex::new(Vec::new()));
         let url2 = fake_twitch(Fake { exists: vec!["gamma", "already", "alpha", "beta"], got: got2.clone(), ..Default::default() }).await;
         let (_tx2, mut rx2) = mpsc::unbounded_channel();
         let (s2, id2) = (state.clone(), "twitch:someone");
         let task2 = tokio::spawn(async move { session(&s2, id2, &mut rx2, &url2, &helix2, quick()).await });
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        for _ in 0..100 {
+            if got2.lock().unwrap().iter().filter(|l| l.starts_with("JOIN #")).count() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
         task2.abort();
+        let joined2: Vec<String> = got2.lock().unwrap().iter().filter_map(|l| l.strip_prefix("JOIN #").map(str::to_string)).collect();
+        assert_eq!(joined2, vec!["already", "alpha", "beta"]);
         assert!(!got2.lock().unwrap().iter().any(|l| l == "JOIN #gamma"));
         assert!(seen2.lock().unwrap().is_empty(), "the follows are not read again");
+    }
+
+    #[tokio::test]
+    async fn sending_in_an_idle_twitch_channel_connects_first_then_sends_once() {
+        let state = testkit::simulated_daemon("twitch-send-on-idle");
+        state
+            .accounts
+            .add_twitch(TwitchAccountConfig {
+                login: "someone".into(),
+                user_id: "42".into(),
+                access_token: "tok".into(),
+                refresh_token: "r".into(),
+                expires_at: chrono::Utc::now().timestamp() + 10_000,
+                channels: vec!["xqc".into()],
+                followed_synced: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let url = fake_twitch(Fake { exists: vec!["xqc"], got: got.clone(), ..Default::default() }).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state.runtime.set_twitch_sender("twitch:someone", tx);
+        let (s, id) = (state.clone(), "twitch:someone");
+        let task = tokio::spawn(async move { session(&s, id, &mut rx, &url, "http://127.0.0.1:9", quick()).await });
+
+        // Wait for welcome; xqc must start Idle without sending JOIN.
+        for _ in 0..100 {
+            if state.runtime.get_buffer("twitch:someone|xqc").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(state.runtime.channel_state_of("twitch:someone|xqc"), Some(crate::model::ChannelState::Idle));
+        assert!(!got.lock().unwrap().iter().any(|l| l == "JOIN #xqc"));
+
+        // Sending via sendMessage connects first, then sends once.
+        let subs: crate::rpc::Subscriptions = Default::default();
+        let (_, err) = crate::rpc::methods::dispatch(
+            &state,
+            "sendMessage",
+            &serde_json::json!({ "bufferId": "twitch:someone|xqc", "body": "hello from idle" }),
+            &subs,
+        )
+        .await;
+        assert!(err.is_none(), "sendMessage failed: {err:?}");
+        for _ in 0..100 {
+            if got.lock().unwrap().iter().any(|l| l == "PRIVMSG #xqc :hello from idle") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sent = got.lock().unwrap().clone();
+        assert_eq!(sent.iter().filter(|l| l.as_str() == "JOIN #xqc").count(), 1);
+        assert_eq!(sent.iter().filter(|l| l.as_str() == "PRIVMSG #xqc :hello from idle").count(), 1);
+        assert_eq!(state.runtime.channel_state_of("twitch:someone|xqc"), Some(crate::model::ChannelState::Connected));
+        task.abort();
     }
 }

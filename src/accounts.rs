@@ -351,6 +351,14 @@ pub struct KickAccountConfig {
     pub token: Option<String>,
     #[serde(default)]
     pub channels: Vec<String>,
+    /// Channels this account connects to on startup and keeps connected even
+    /// when no window is showing them. Empty by default so existing profiles
+    /// come up with autojoin off for every channel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub autojoin_channels: Vec<String>,
+    /// Channels this account notifies about when they transition from off to live.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notify_live_channels: Vec<String>,
     /// Whether this account's follows have been read into `channels` yet.
     ///
     /// Once, not on every connect, and that is the whole point of the flag: a
@@ -456,6 +464,14 @@ pub struct TwitchAccountConfig {
     /// The channels this account has open, by login, so they come back.
     #[serde(default)]
     pub channels: Vec<String>,
+    /// Channels this account connects to on startup and keeps connected even
+    /// when no window is showing them. Empty by default so existing profiles
+    /// come up with autojoin off for every channel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub autojoin_channels: Vec<String>,
+    /// Channels this account notifies about when they transition from off to live.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notify_live_channels: Vec<String>,
     /// The `auth-token` of a twitch.tv session this person signed in to for
     /// video, if they did. A credential of the same standing as the tokens
     /// above and kept the same way; it is what makes their Turbo or their
@@ -1079,6 +1095,12 @@ struct AccountsFile {
     /// across restarts until reconnected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disconnected: Vec<String>,
+    /// Whether every Kick channel connects automatically on startup instead of on demand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    kick_autojoin_all: bool,
+    /// Whether every Twitch channel connects automatically on startup instead of on demand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    twitch_autojoin_all: bool,
 }
 
 /// Account/credential persistence at ~/.config/nobilis/accounts.toml,
@@ -1118,6 +1140,15 @@ pub struct AccountStore {
     slack: Mutex<HashMap<String, SlackAccountConfig>>,
     /// Account ids the user explicitly disconnected.
     disconnected: Mutex<std::collections::BTreeSet<String>>,
+    /// Per-service autojoin-all flags for Kick and Twitch (both off by default).
+    channel_prefs: Mutex<ChannelPrefs>,
+}
+
+/// Daemon-wide on-demand channel settings shared across every frontend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelPrefs {
+    pub kick_autojoin_all: bool,
+    pub twitch_autojoin_all: bool,
 }
 
 impl AccountStore {
@@ -1128,7 +1159,7 @@ impl AccountStore {
     }
 
     pub fn open(path: PathBuf) -> Result<Self> {
-        let (irc, discord, sneedchat, matrix, kick, steam, twitch, telegram, stoat, xmpp, signal, fluxer, mattermost, rocketchat, googlechat, slack, disconnected) = if let Some(bytes) = crate::vault::read(&path, crate::vault::label::ACCOUNTS)? {
+        let (irc, discord, sneedchat, matrix, kick, steam, twitch, telegram, stoat, xmpp, signal, fluxer, mattermost, rocketchat, googlechat, slack, disconnected, channel_prefs) = if let Some(bytes) = crate::vault::read(&path, crate::vault::label::ACCOUNTS)? {
             // Sealed at rest (#357); a plaintext file from before is sealed as it is read.
             let bytes = zeroize::Zeroizing::new(bytes);
             let text = std::str::from_utf8(&bytes)
@@ -1152,9 +1183,13 @@ impl AccountStore {
             let googlechat = file.googlechat.into_iter().map(|a| (a.account_id(), a)).collect();
             let slack = file.slack.into_iter().map(|a| (a.account_id(), a)).collect();
             let disconnected = file.disconnected.into_iter().collect();
-            (irc, discord, sneedchat, matrix, kick, steam, twitch, telegram, stoat, xmpp, signal, fluxer, mattermost, rocketchat, googlechat, slack, disconnected)
+            let channel_prefs = ChannelPrefs {
+                kick_autojoin_all: file.kick_autojoin_all,
+                twitch_autojoin_all: file.twitch_autojoin_all,
+            };
+            (irc, discord, sneedchat, matrix, kick, steam, twitch, telegram, stoat, xmpp, signal, fluxer, mattermost, rocketchat, googlechat, slack, disconnected, channel_prefs)
         } else {
-            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), std::collections::BTreeSet::new())
+            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), std::collections::BTreeSet::new(), ChannelPrefs::default())
         };
         Ok(Self {
             path,
@@ -1175,6 +1210,7 @@ impl AccountStore {
             googlechat: Mutex::new(googlechat),
             slack: Mutex::new(slack),
             disconnected: Mutex::new(disconnected),
+            channel_prefs: Mutex::new(channel_prefs),
         })
     }
 
@@ -1189,6 +1225,7 @@ impl AccountStore {
         matrix: &HashMap<String, MatrixAccountConfig>,
         kick: &HashMap<String, KickAccountConfig>,
     ) -> Result<()> {
+        let channel_prefs = self.channel_prefs();
         let file = AccountsFile {
             irc: irc.values().cloned().collect(),
             discord: discord.values().cloned().collect(),
@@ -1207,6 +1244,8 @@ impl AccountStore {
             googlechat: self.googlechat.lock().unwrap().values().cloned().collect(),
             slack: self.slack.lock().unwrap().values().cloned().collect(),
             disconnected: self.disconnected.lock().unwrap().iter().cloned().collect(),
+            kick_autojoin_all: channel_prefs.kick_autojoin_all,
+            twitch_autojoin_all: channel_prefs.twitch_autojoin_all,
         };
         let text = zeroize::Zeroizing::new(toml::to_string_pretty(&file)?);
         // Sealed (#357), through a private temporary file renamed over the
@@ -1890,6 +1929,184 @@ impl AccountStore {
         config.channels = channels;
         self.persist(&self.irc.lock().unwrap(), &self.discord.lock().unwrap(), &self.sneedchat.lock().unwrap(), &self.matrix.lock().unwrap(), &kick)?;
         Ok(true)
+    }
+
+    pub fn channel_prefs(&self) -> ChannelPrefs {
+        *self.channel_prefs.lock().unwrap()
+    }
+
+    pub fn set_channel_prefs(&self, kick_autojoin_all: Option<bool>, twitch_autojoin_all: Option<bool>) -> Result<ChannelPrefs> {
+        let next = {
+            let mut prefs = self.channel_prefs.lock().unwrap();
+            if let Some(v) = kick_autojoin_all {
+                prefs.kick_autojoin_all = v;
+            }
+            if let Some(v) = twitch_autojoin_all {
+                prefs.twitch_autojoin_all = v;
+            }
+            *prefs
+        };
+        self.persist(
+            &self.irc.lock().unwrap(),
+            &self.discord.lock().unwrap(),
+            &self.sneedchat.lock().unwrap(),
+            &self.matrix.lock().unwrap(),
+            &self.kick.lock().unwrap(),
+        )?;
+        Ok(next)
+    }
+
+    pub fn is_channel_autojoin(&self, account_id: &str, channel: &str) -> bool {
+        let key = channel.trim().to_lowercase();
+        if account_id.starts_with("kick:") {
+            self.kick.lock().unwrap().get(account_id).is_some_and(|a| a.autojoin_channels.iter().any(|c| c.eq_ignore_ascii_case(&key)))
+        } else if account_id.starts_with("twitch:") {
+            self.twitch.lock().unwrap().get(account_id).is_some_and(|a| a.autojoin_channels.iter().any(|c| c.eq_ignore_ascii_case(&key)))
+        } else {
+            false
+        }
+    }
+
+    pub fn is_effective_autojoin(&self, account_id: &str, channel: &str) -> bool {
+        let prefs = self.channel_prefs();
+        if account_id.starts_with("kick:") {
+            prefs.kick_autojoin_all || self.is_channel_autojoin(account_id, channel)
+        } else if account_id.starts_with("twitch:") {
+            prefs.twitch_autojoin_all || self.is_channel_autojoin(account_id, channel)
+        } else {
+            false
+        }
+    }
+
+    pub fn is_channel_notify_live(&self, account_id: &str, channel: &str) -> bool {
+        let key = channel.trim().to_lowercase();
+        if account_id.starts_with("kick:") {
+            self.kick.lock().unwrap().get(account_id).is_some_and(|a| a.notify_live_channels.iter().any(|c| c.eq_ignore_ascii_case(&key)))
+        } else if account_id.starts_with("twitch:") {
+            self.twitch.lock().unwrap().get(account_id).is_some_and(|a| a.notify_live_channels.iter().any(|c| c.eq_ignore_ascii_case(&key)))
+        } else {
+            false
+        }
+    }
+
+    pub fn set_channel_autojoin(&self, account_id: &str, channel: &str, on: bool) -> Result<bool> {
+        let key = channel.trim().to_lowercase();
+        if account_id.starts_with("kick:") {
+            let changed = {
+                let mut kick = self.kick.lock().unwrap();
+                let Some(cfg) = kick.get_mut(account_id) else { return Ok(false) };
+                let had = cfg.autojoin_channels.iter().any(|c| c.eq_ignore_ascii_case(&key));
+                if had == on {
+                    false
+                } else {
+                    if on {
+                        cfg.autojoin_channels.push(key);
+                    } else {
+                        cfg.autojoin_channels.retain(|c| !c.eq_ignore_ascii_case(&key));
+                    }
+                    true
+                }
+            };
+            if changed {
+                self.persist(
+                    &self.irc.lock().unwrap(),
+                    &self.discord.lock().unwrap(),
+                    &self.sneedchat.lock().unwrap(),
+                    &self.matrix.lock().unwrap(),
+                    &self.kick.lock().unwrap(),
+                )?;
+            }
+            Ok(true)
+        } else if account_id.starts_with("twitch:") {
+            self.mutate_twitch(account_id, |cfg| {
+                if on {
+                    if !cfg.autojoin_channels.iter().any(|c| c.eq_ignore_ascii_case(&key)) {
+                        cfg.autojoin_channels.push(key.clone());
+                    }
+                } else {
+                    cfg.autojoin_channels.retain(|c| !c.eq_ignore_ascii_case(&key));
+                }
+            })
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn set_channel_notify_live(&self, account_id: &str, channel: &str, on: bool) -> Result<bool> {
+        let key = channel.trim().to_lowercase();
+        if account_id.starts_with("kick:") {
+            let changed = {
+                let mut kick = self.kick.lock().unwrap();
+                let Some(cfg) = kick.get_mut(account_id) else { return Ok(false) };
+                let had = cfg.notify_live_channels.iter().any(|c| c.eq_ignore_ascii_case(&key));
+                if had == on {
+                    false
+                } else {
+                    if on {
+                        cfg.notify_live_channels.push(key);
+                    } else {
+                        cfg.notify_live_channels.retain(|c| !c.eq_ignore_ascii_case(&key));
+                    }
+                    true
+                }
+            };
+            if changed {
+                self.persist(
+                    &self.irc.lock().unwrap(),
+                    &self.discord.lock().unwrap(),
+                    &self.sneedchat.lock().unwrap(),
+                    &self.matrix.lock().unwrap(),
+                    &self.kick.lock().unwrap(),
+                )?;
+            }
+            Ok(true)
+        } else if account_id.starts_with("twitch:") {
+            self.mutate_twitch(account_id, |cfg| {
+                if on {
+                    if !cfg.notify_live_channels.iter().any(|c| c.eq_ignore_ascii_case(&key)) {
+                        cfg.notify_live_channels.push(key.clone());
+                    }
+                } else {
+                    cfg.notify_live_channels.retain(|c| !c.eq_ignore_ascii_case(&key));
+                }
+            })
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Removes a channel from an account's per-channel autojoin and live-notify lists
+    /// (called when closing or forgetting a channel).
+    pub fn forget_channel_flags(&self, account_id: &str, channel: &str) -> Result<bool> {
+        let key = channel.trim().to_lowercase();
+        if account_id.starts_with("kick:") {
+            let changed = {
+                let mut kick = self.kick.lock().unwrap();
+                let Some(cfg) = kick.get_mut(account_id) else { return Ok(false) };
+                let before_a = cfg.autojoin_channels.len();
+                let before_n = cfg.notify_live_channels.len();
+                cfg.autojoin_channels.retain(|c| !c.eq_ignore_ascii_case(&key));
+                cfg.notify_live_channels.retain(|c| !c.eq_ignore_ascii_case(&key));
+                cfg.autojoin_channels.len() != before_a || cfg.notify_live_channels.len() != before_n
+            };
+            if changed {
+                self.persist(
+                    &self.irc.lock().unwrap(),
+                    &self.discord.lock().unwrap(),
+                    &self.sneedchat.lock().unwrap(),
+                    &self.matrix.lock().unwrap(),
+                    &self.kick.lock().unwrap(),
+                )?;
+            }
+            Ok(true)
+        } else if account_id.starts_with("twitch:") {
+            self.mutate_twitch(account_id, |cfg| {
+                cfg.autojoin_channels.retain(|c| !c.eq_ignore_ascii_case(&key));
+                cfg.notify_live_channels.retain(|c| !c.eq_ignore_ascii_case(&key));
+            })
+        } else {
+            Ok(false)
+        }
     }
 
     /// Called after a re-login (expired/rejected access_token) refreshes

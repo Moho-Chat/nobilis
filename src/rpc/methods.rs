@@ -202,6 +202,16 @@ pub async fn dispatch(
     params: &Value,
     subscriptions: &super::Subscriptions,
 ) -> (Option<Value>, Option<String>) {
+    dispatch_for_client(state, 0, method, params, subscriptions).await
+}
+
+pub async fn dispatch_for_client(
+    state: &AppState,
+    client_id: u64,
+    method: &str,
+    params: &Value,
+    subscriptions: &super::Subscriptions,
+) -> (Option<Value>, Option<String>) {
     match method {
         "listAccounts" => (Some(serde_json::to_value(state.runtime.list_accounts(state)).unwrap()), None),
 
@@ -925,24 +935,150 @@ pub async fn dispatch(
                 // just opened it. Held rather than only broadcast, the same
                 // way a live poll card is.
                 backend::kick::pins::replay(state, buffer_id);
-                if state.runtime.get_buffer(buffer_id).is_some_and(|b| b.account_id.starts_with("kick:")) {
+                // Only refresh live Kick chat cards/pins/stream on subscribe when the
+                // channel is already connected: subscribing to every buffer at startup
+                // must not trigger per-channel HTTP bursts for idle channels. On-demand
+                // connect refreshes them as the channel comes up.
+                if state.runtime.get_buffer(buffer_id).is_some_and(|b| b.account_id.starts_with("kick:"))
+                    && state.runtime.channel_state_of(buffer_id) == Some(crate::model::ChannelState::Connected)
+                {
                     let (state, buffer_id) = (state.clone(), buffer_id.to_string());
                     tokio::spawn(async move {
                         backend::kick::refresh_stream(&state, &buffer_id).await;
                         backend::kick::refresh_poll(&state, &buffer_id).await;
-                        // And the prediction, which carries two things no
-                        // broadcast does: what this account has riding on it
-                        // and what it has left to bet.
                         backend::kick::refresh_prediction(&state, &buffer_id).await;
-                        // And what the channel has pinned, which the socket
-                        // only reports when it changes - a pin set before you
-                        // arrived is the ordinary case.
                         backend::kick::pins::refresh_pin(&state, &buffer_id).await;
                     });
                 }
                 (Some(ok_node()), None)
             }
         },
+
+        // Tells the daemon which on-demand Kick/Twitch channels a window or
+        // stream player is currently showing. Scoped to `(client_id, viewerId)`,
+        // and released automatically if this IPC client disconnects or crashes.
+        "setChannelViewing" => {
+            let viewer_id = p_str(params, "viewerId", "default");
+            let buffer_ids: std::collections::HashSet<String> = params
+                .get("bufferIds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .filter(|id| {
+                            state
+                                .runtime
+                                .get_buffer(id)
+                                .is_some_and(|b| crate::model::is_on_demand_channel(&b.account_id, &b.kind))
+                        })
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            state.runtime.demand_set_viewer(state, client_id, viewer_id, buffer_ids);
+            (Some(ok_node()), None)
+        }
+
+        // Per-channel autojoin for Kick and Twitch channels.
+        "setChannelAutojoin" => {
+            let Some(buffer_id) = p_str_opt(params, "bufferId") else {
+                return (None, Some("setChannelAutojoin requires \"bufferId\"".to_string()));
+            };
+            let Some(autojoin) = params.get("autojoin").and_then(|v| v.as_bool()) else {
+                return (None, Some("setChannelAutojoin requires boolean \"autojoin\"".to_string()));
+            };
+            let Some(buffer) = state.runtime.get_buffer(buffer_id) else {
+                return (None, Some("no such conversation".to_string()));
+            };
+            if !crate::model::is_on_demand_channel(&buffer.account_id, &buffer.kind) {
+                return (None, Some("autojoin is only for Kick and Twitch channels".to_string()));
+            }
+            if let Err(e) = state.accounts.set_channel_autojoin(&buffer.account_id, &buffer.name, autojoin) {
+                return (None, Some(format!("{e:#}")));
+            }
+            state.runtime.set_buffer_channel_flags(state, buffer_id, Some(autojoin), None);
+            let effective = state.accounts.is_effective_autojoin(&buffer.account_id, &buffer.name);
+            state.runtime.demand_set_autojoin(state, buffer_id, effective);
+            (Some(serde_json::json!({ "bufferId": buffer_id, "autojoin": autojoin })), None)
+        }
+
+        // Per-channel "Notify me when live" for Kick and Twitch channels.
+        "setChannelNotifyLive" => {
+            let Some(buffer_id) = p_str_opt(params, "bufferId") else {
+                return (None, Some("setChannelNotifyLive requires \"bufferId\"".to_string()));
+            };
+            let Some(notify_live) = params.get("notifyLive").and_then(|v| v.as_bool()) else {
+                return (None, Some("setChannelNotifyLive requires boolean \"notifyLive\"".to_string()));
+            };
+            let Some(buffer) = state.runtime.get_buffer(buffer_id) else {
+                return (None, Some("no such conversation".to_string()));
+            };
+            if !crate::model::is_on_demand_channel(&buffer.account_id, &buffer.kind) {
+                return (None, Some("live alerts are only for Kick and Twitch channels".to_string()));
+            }
+            if let Err(e) = state.accounts.set_channel_notify_live(&buffer.account_id, &buffer.name, notify_live) {
+                return (None, Some(format!("{e:#}")));
+            }
+            if notify_live {
+                // If already live when turned on, remember the current stream so
+                // toggling the entry on does not immediately fire a stale alert.
+                state.runtime.seed_live_notifier_if_live(buffer_id);
+            }
+            state.runtime.set_buffer_channel_flags(state, buffer_id, None, Some(notify_live));
+            (Some(serde_json::json!({ "bufferId": buffer_id, "notifyLive": notify_live })), None)
+        }
+
+        // Daemon-wide per-service autojoin-all switches for Kick and Twitch.
+        "getChannelPrefs" => {
+            let prefs = state.accounts.channel_prefs();
+            (
+                Some(serde_json::json!({
+                    "kickAutojoinAll": prefs.kick_autojoin_all,
+                    "twitchAutojoinAll": prefs.twitch_autojoin_all,
+                })),
+                None,
+            )
+        }
+
+        "setChannelPrefs" => {
+            let kick = params.get("kickAutojoinAll").and_then(|v| v.as_bool());
+            let twitch = params.get("twitchAutojoinAll").and_then(|v| v.as_bool());
+            match state.accounts.set_channel_prefs(kick, twitch) {
+                Ok(prefs) => {
+                    let payload = serde_json::json!({
+                        "kickAutojoinAll": prefs.kick_autojoin_all,
+                        "twitchAutojoinAll": prefs.twitch_autojoin_all,
+                    });
+                    state.events.emit("channelPrefsChanged", payload.clone());
+                    if kick.is_some() {
+                        state.runtime.demand_reconcile_service(state, "kick:");
+                    }
+                    if twitch.is_some() {
+                        state.runtime.demand_reconcile_service(state, "twitch:");
+                    }
+                    (Some(payload), None)
+                }
+                Err(e) => (None, Some(format!("{e:#}"))),
+            }
+        }
+
+        // Retries an on-demand Kick or Twitch channel that is failed or idle.
+        "retryChannelConnect" => {
+            let Some(buffer_id) = p_str_opt(params, "bufferId") else {
+                return (None, Some("retryChannelConnect requires \"bufferId\"".to_string()));
+            };
+            let Some(buffer) = state.runtime.get_buffer(buffer_id) else {
+                return (None, Some("no such conversation".to_string()));
+            };
+            if !crate::model::is_on_demand_channel(&buffer.account_id, &buffer.kind) {
+                return (None, Some("retryChannelConnect is only for Kick and Twitch channels".to_string()));
+            }
+            state.runtime.dispatch_demand_action(
+                state,
+                crate::channel_demand::DemandAction::Connect(buffer_id.to_string()),
+            );
+            (Some(ok_node()), None)
+        }
 
         "unsubscribe" => {
             if let Some(buffer_id) = p_str_opt(params, "bufferId") {
@@ -1019,6 +1155,7 @@ pub async fn dispatch(
                 state.highlights.forget(id);
                 state.ignores.forget(id);
                 state.notify_levels.forget_account(id);
+                state.runtime.demand_forget_account(id);
                 // And the Discord session kept for a restart to resume: a removed account must not leave its
                 // servers and friends in a file.
                 backend::discord::session_store::forget(id);
@@ -4392,6 +4529,7 @@ pub async fn dispatch(
                                 let left: Vec<String> = cfg.channels.into_iter().filter(|c| *c != buffer.name).collect();
                                 let _ = state.accounts.set_kick_channels(&buffer.account_id, left);
                             }
+                            let _ = state.accounts.forget_channel_flags(&buffer.account_id, &buffer.name);
                         } else if buffer.account_id.starts_with("twitch:") {
                             // As Kick's: nothing to leave, so it parts the
                             // connection's channel and forgets the handle.
@@ -4399,6 +4537,7 @@ pub async fn dispatch(
                                 let _ = sender.send(backend::twitch::Command::Part(buffer.name.clone()));
                             }
                             let _ = state.accounts.mutate_twitch(&buffer.account_id, |a| a.channels.retain(|c| *c != buffer.name));
+                            let _ = state.accounts.forget_channel_flags(&buffer.account_id, &buffer.name);
                         } else if buffer.account_id.starts_with("mattermost:") {
                             // A channel is left at the server (a direct message closed), which takes the buffer away.
                             let Some(handle) = state.runtime.mattermost_handle(&buffer.account_id) else {
@@ -4947,8 +5086,28 @@ pub async fn dispatch(
                     let Some(token) = cfg.token.as_deref().filter(|t| !t.is_empty()) else {
                         return (None, Some("sign in to Kick from Accounts to talk in chat".to_string()));
                     };
+                    // Sending in an idle or not-yet-connected Kick channel connects
+                    // it first, then sends once; an error is returned if it cannot.
+                    state.runtime.demand_touch_for_send(state, buffer_id);
+                    if state.runtime.channel_state_of(buffer_id) != Some(crate::model::ChannelState::Connected)
+                        || state.runtime.kick_channel(buffer_id).is_none()
+                    {
+                        let Some(sender) = state.runtime.kick_sender(&buffer.account_id) else {
+                            return (None, Some("that Kick account is not connected".to_string()));
+                        };
+                        let (reply, answer) = tokio::sync::oneshot::channel();
+                        if sender.send(backend::kick::Command::Connect(buffer.name.clone(), Some(reply))).is_err() {
+                            return (None, Some("that Kick account is not connected".to_string()));
+                        }
+                        match tokio::time::timeout(std::time::Duration::from_secs(30), answer).await {
+                            Ok(Ok(Ok(()))) => {}
+                            Ok(Ok(Err(e))) => return (None, Some(e)),
+                            Ok(Err(_)) => return (None, Some("the Kick connection dropped before the channel connected".to_string())),
+                            Err(_) => return (None, Some("Kick took too long to connect to that channel".to_string())),
+                        }
+                    }
                     let Some(channel) = state.runtime.kick_channel(buffer_id) else {
-                        return (None, Some("that channel is not being watched".to_string()));
+                        return (None, Some("that channel is not connected".to_string()));
                     };
                     // A reply needs the whole of what it answers, not just an
                     // id: Kick carries the original's text and author in the
@@ -4987,7 +5146,22 @@ pub async fn dispatch(
                     };
                     // A whisper is a conversation of its own and is sent by the official API.
                     if buffer.kind == "dm" {
-                        let (respond, answer) = tokio::sync::oneshot::channel();
+                        // Sending in an idle or not-yet-connected Twitch channel connects
+                    // it first, then sends once; an error is returned if it cannot.
+                    state.runtime.demand_touch_for_send(state, buffer_id);
+                    if state.runtime.channel_state_of(buffer_id) != Some(crate::model::ChannelState::Connected) {
+                        let (reply, answer) = tokio::sync::oneshot::channel();
+                        if sender.send(backend::twitch::Command::Connect(buffer.name.clone(), Some(reply))).is_err() {
+                            return (None, Some("that Twitch account is not connected".to_string()));
+                        }
+                        match tokio::time::timeout(std::time::Duration::from_secs(30), answer).await {
+                            Ok(Ok(Ok(()))) => {}
+                            Ok(Ok(Err(e))) => return (None, Some(e)),
+                            Ok(Err(_)) => return (None, Some("the Twitch connection dropped before the channel connected".to_string())),
+                            Err(_) => return (None, Some("Twitch took too long to connect to that channel".to_string())),
+                        }
+                    }
+                    let (respond, answer) = tokio::sync::oneshot::channel();
                         let command = backend::twitch::Command::Act {
                             channel: String::new(),
                             action: backend::twitch::moderation::Action::Whisper { to: buffer.name.trim_start_matches('@').to_string(), text: body.to_string() },
@@ -5003,6 +5177,21 @@ pub async fn dispatch(
                             Ok(Err(_)) => (None, Some("the Twitch connection dropped before the whisper was sent".to_string())),
                             Err(_) => (None, Some("Twitch took too long to take that whisper".to_string())),
                         };
+                    }
+                    // Sending in an idle or not-yet-connected Twitch channel connects
+                    // it first, then sends once; an error is returned if it cannot.
+                    state.runtime.demand_touch_for_send(state, buffer_id);
+                    if state.runtime.channel_state_of(buffer_id) != Some(crate::model::ChannelState::Connected) {
+                        let (reply, answer) = tokio::sync::oneshot::channel();
+                        if sender.send(backend::twitch::Command::Connect(buffer.name.clone(), Some(reply))).is_err() {
+                            return (None, Some("that Twitch account is not connected".to_string()));
+                        }
+                        match tokio::time::timeout(std::time::Duration::from_secs(30), answer).await {
+                            Ok(Ok(Ok(()))) => {}
+                            Ok(Ok(Err(e))) => return (None, Some(e)),
+                            Ok(Err(_)) => return (None, Some("the Twitch connection dropped before the channel connected".to_string())),
+                            Err(_) => return (None, Some("Twitch took too long to connect to that channel".to_string())),
+                        }
                     }
                     let (respond, answer) = tokio::sync::oneshot::channel();
                     let command = backend::twitch::Command::Say {
@@ -6095,9 +6284,27 @@ pub async fn dispatch(
             let who = backend::twitch::helix::Caller { root: backend::twitch::helix::API_ROOT, client_id: backend::twitch::auth::CLIENT_ID, token: &cfg.access_token };
             match backend::twitch::helix::followed(&http, &who, &cfg.user_id, live_only, 200).await {
                 Ok(logins) => {
-                    let count = logins.len();
-                    for login in logins {
-                        let _ = sender.send(backend::twitch::Command::Join(login, None));
+                    let mut added: Vec<String> = Vec::new();
+                    let _ = state.accounts.mutate_twitch(account_id, |a| {
+                        for login in &logins {
+                            if !a.channels.contains(login) {
+                                a.channels.push(login.clone());
+                                added.push(login.clone());
+                            }
+                        }
+                    });
+                    let count = added.len();
+                    for login in &added {
+                        state.runtime.ensure_buffer(state, account_id, login, "channel");
+                        if state.runtime.demand_register(state, account_id, login) {
+                            let _ = sender.send(backend::twitch::Command::Connect(login.clone(), None));
+                        }
+                    }
+                    if !added.is_empty() {
+                        let (state, account_id) = (state.clone(), account_id.to_string());
+                        tokio::spawn(async move {
+                            backend::twitch::stream::refresh(&state, &account_id, &added).await;
+                        });
                     }
                     (Some(serde_json::json!({ "count": count })), None)
                 }
@@ -8481,6 +8688,8 @@ pub async fn dispatch(
                 // Never strict at sign-in; the account store keeps an existing
                 // account's strict routing across a re-login.
                 strict_route: false,
+                autojoin_channels: existing.as_ref().map(|e| e.autojoin_channels.clone()).unwrap_or_default(),
+                notify_live_channels: existing.as_ref().map(|e| e.notify_live_channels.clone()).unwrap_or_default(),
                 channels: existing.map(|e| e.channels).unwrap_or_default(),
             };
             match state.accounts.add_kick(config) {
@@ -8517,18 +8726,29 @@ pub async fn dispatch(
                 Ok(pair) => pair,
                 Err(e) => return (None, Some(e)),
             };
-            let Some(channel) = state.runtime.kick_channel(buffer_id) else {
-                return (None, Some("that channel is not being watched".to_string()));
+            let Some(slug) = state
+                .runtime
+                .kick_channel(buffer_id)
+                .map(|c| c.slug)
+                .or_else(|| {
+                    state
+                        .runtime
+                        .get_buffer(buffer_id)
+                        .filter(|b| b.account_id.starts_with("kick:") && b.kind == "channel")
+                        .map(|b| b.name)
+                })
+            else {
+                return (None, Some("that channel is not a Kick channel".to_string()));
             };
             // A timeout is a ban with an end on it, which is Kick's own model
             // and the distinction a moderator actually means.
             let minutes = params.get("minutes").and_then(|v| v.as_u64()).map(|m| m as u32);
             let result = match action {
-                "ban" => backend::kick::api::ban(&http, &token, &channel.slug, username, None).await,
+                "ban" => backend::kick::api::ban(&http, &token, &slug, username, None).await,
                 "timeout" => {
-                    backend::kick::api::ban(&http, &token, &channel.slug, username, Some(minutes.unwrap_or(10))).await
+                    backend::kick::api::ban(&http, &token, &slug, username, Some(minutes.unwrap_or(10))).await
                 }
-                "unban" => backend::kick::api::unban(&http, &token, &channel.slug, username).await,
+                "unban" => backend::kick::api::unban(&http, &token, &slug, username).await,
                 other => return (None, Some(format!("moderateKickUser does not know \"{other}\""))),
             };
             match result {
@@ -8614,16 +8834,22 @@ pub async fn dispatch(
                 tokio::spawn(async move { backend::twitch::stream::refresh_one(&state, &buffer_id).await });
                 return (Some(ok_node()), None);
             }
-            if state.runtime.kick_channel(buffer_id).is_none() {
+            if !state
+                .runtime
+                .get_buffer(buffer_id)
+                .is_some_and(|b| b.account_id.starts_with("kick:") && b.kind == "channel")
+            {
                 return (None, Some("that is not a Kick channel".to_string()));
             }
             let (state, buffer_id) = (state.clone(), buffer_id.to_string());
-            // Throttled rather than forced. Every window showing a channel
-            // asks on its own minute, so popping one out doubled the rate on
-            // an endpoint Kick rate-limits readily - and being rate-limited is
-            // indistinguishable, from here, from being signed out. The
-            // throttle makes the cost of a second window nothing.
-            tokio::spawn(async move { backend::kick::refresh_stream(&state, &buffer_id).await });
+            let force = params.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            tokio::spawn(async move {
+                if force {
+                    backend::kick::refresh_stream_now(&state, &buffer_id).await;
+                } else {
+                    backend::kick::refresh_stream(&state, &buffer_id).await;
+                }
+            });
             (Some(ok_node()), None)
         }
 
@@ -8816,20 +9042,31 @@ pub async fn dispatch(
             let Some(buffer_id) = p_str_opt(params, "bufferId") else {
                 return (None, Some("listKickRewards requires \"bufferId\"".to_string()));
             };
-            let Some(channel) = state.runtime.kick_channel(buffer_id) else {
+            let Some(slug) = state
+                .runtime
+                .kick_channel(buffer_id)
+                .map(|c| c.slug)
+                .or_else(|| {
+                    state
+                        .runtime
+                        .get_buffer(buffer_id)
+                        .filter(|b| b.account_id.starts_with("kick:") && b.kind == "channel")
+                        .map(|b| b.name)
+                })
+            else {
                 return (None, Some("that is not a Kick channel".to_string()));
             };
             let (http, token) = match kick_credential(state, &channel_account(state, buffer_id)) {
                 Ok(pair) => pair,
                 Err(e) => return (None, Some(e)),
             };
-            let rewards = match backend::kick::api::rewards(&http, &channel.slug).await {
+            let rewards = match backend::kick::api::rewards(&http, &slug).await {
                 Ok(r) => r,
                 Err(e) => return (None, Some(format!("{e:#}"))),
             };
             // Best-effort: a balance that could not be read should not hide
             // the list of what it could have bought.
-            let points = backend::kick::api::points(&http, &token, &channel.slug).await.ok();
+            let points = backend::kick::api::points(&http, &token, &slug).await.ok();
             (Some(serde_json::json!({ "rewards": rewards, "points": points })), None)
         }
 
@@ -8917,14 +9154,25 @@ pub async fn dispatch(
             let Some(buffer_id) = p_str_opt(params, "bufferId") else {
                 return (None, Some("kickPoints requires \"bufferId\"".to_string()));
             };
-            let Some(channel) = state.runtime.kick_channel(buffer_id) else {
+            let Some(slug) = state
+                .runtime
+                .kick_channel(buffer_id)
+                .map(|c| c.slug)
+                .or_else(|| {
+                    state
+                        .runtime
+                        .get_buffer(buffer_id)
+                        .filter(|b| b.account_id.starts_with("kick:") && b.kind == "channel")
+                        .map(|b| b.name)
+                })
+            else {
                 return (None, Some("that is not a Kick channel".to_string()));
             };
             let (http, token) = match kick_credential(state, &channel_account(state, buffer_id)) {
                 Ok(pair) => pair,
                 Err(e) => return (None, Some(e)),
             };
-            match backend::kick::api::points(&http, &token, &channel.slug).await {
+            match backend::kick::api::points(&http, &token, &slug).await {
                 Ok(points) => (Some(serde_json::json!({ "points": points })), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -8934,7 +9182,18 @@ pub async fn dispatch(
             let (Some(buffer_id), Some(reward_id)) = (p_str_opt(params, "bufferId"), p_str_opt(params, "rewardId")) else {
                 return (None, Some("redeemKickReward requires \"bufferId\" and \"rewardId\"".to_string()));
             };
-            let Some(channel) = state.runtime.kick_channel(buffer_id) else {
+            let Some(slug) = state
+                .runtime
+                .kick_channel(buffer_id)
+                .map(|c| c.slug)
+                .or_else(|| {
+                    state
+                        .runtime
+                        .get_buffer(buffer_id)
+                        .filter(|b| b.account_id.starts_with("kick:") && b.kind == "channel")
+                        .map(|b| b.name)
+                })
+            else {
                 return (None, Some("that is not a Kick channel".to_string()));
             };
             let account_id = channel_account(state, buffer_id);
@@ -8947,9 +9206,9 @@ pub async fn dispatch(
                 Ok(pair) => pair,
                 Err(e) => return (None, Some(e)),
             };
-            match backend::kick::api::redeem(&http, &token, &channel.slug, reward_id).await {
+            match backend::kick::api::redeem(&http, &token, &slug, reward_id).await {
                 Ok(()) => {
-                    let points = backend::kick::api::points(&http, &token, &channel.slug).await.ok();
+                    let points = backend::kick::api::points(&http, &token, &slug).await.ok();
                     (Some(serde_json::json!({ "points": points })), None)
                 }
                 Err(e) => (None, Some(format!("{e:#}"))),
@@ -9101,35 +9360,32 @@ pub async fn dispatch(
                 }
             }
 
-            // Nothing is saved until Kick has answered for it. Connected, the
-            // live connection opens each and saves the ones that open; not
-            // connected, each is looked up here and only the channels that
-            // exist are kept. Saved first, a follow Kick no longer knows
-            // stayed in the list for good with nothing on screen to close it.
+            let mut channels = cfg.channels.clone();
+            for slug in &added {
+                channels.push(slug.clone());
+            }
+            if !added.is_empty() {
+                if let Err(e) = state.accounts.set_kick_channels(account_id, channels) {
+                    return (None, Some(format!("{e:#}")));
+                }
+            }
             let connected = match state.runtime.kick_sender(account_id) {
                 Some(sender) => {
                     for slug in &added {
-                        let _ = sender.send(backend::kick::Command::Join(slug.clone(), None));
+                        state.runtime.ensure_buffer(state, account_id, slug, "channel");
+                        if state.runtime.demand_register(state, account_id, slug) {
+                            let _ = sender.send(backend::kick::Command::Connect(slug.clone(), None));
+                        }
+                    }
+                    if !added.is_empty() {
+                        let (state, http, account_id, token) = (state.clone(), http.clone(), account_id.to_string(), token.to_string());
+                        tokio::spawn(async move {
+                            backend::kick::refresh_followed_live_now(&state, &http, &account_id, &token).await;
+                        });
                     }
                     true
                 }
-                None => {
-                    let mut channels = cfg.channels.clone();
-                    let mut kept = Vec::new();
-                    for slug in added {
-                        if let Ok(channel) = backend::kick::api::channel(&http, &slug).await {
-                            channels.push(channel.slug.clone());
-                            kept.push(channel.slug);
-                        }
-                    }
-                    if !kept.is_empty() {
-                        if let Err(e) = state.accounts.set_kick_channels(account_id, channels) {
-                            return (None, Some(format!("{e:#}")));
-                        }
-                    }
-                    added = kept;
-                    false
-                }
+                None => false,
             };
             (Some(serde_json::json!({ "added": added.len(), "channels": added, "connected": connected })), None)
         }

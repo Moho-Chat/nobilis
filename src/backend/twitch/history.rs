@@ -49,6 +49,8 @@ pub async fn load(state: &AppState, account_id: &str, channel: &str, root: &str)
     }
     let cfg = state.accounts.get_twitch(account_id);
     let mut rooms = Rooms::new(cfg.as_ref().map(|c| c.login.as_str()).unwrap_or(""), "");
+    let buffer_id = crate::model::buffer_id(account_id, channel);
+    state.runtime.set_replaying(&buffer_id, true);
     let mut read = 0;
     for raw in &answer.messages {
         let Some(line) = irc::parse(raw) else { continue };
@@ -60,6 +62,7 @@ pub async fn load(state: &AppState, account_id: &str, channel: &str, root: &str)
             read += 1;
         }
     }
+    state.runtime.set_replaying(&buffer_id, false);
     Ok(read)
 }
 

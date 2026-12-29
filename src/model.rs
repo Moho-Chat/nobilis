@@ -233,6 +233,38 @@ pub fn is_web_url(url: &str) -> bool {
     (lower.starts_with("https://") || lower.starts_with("http://")) && !url.chars().any(char::is_control)
 }
 
+/// On-demand chat connection state for a Kick or Twitch channel.
+///
+/// Channels on these services do not connect on startup unless autojoin is
+/// enabled: they stay idle (keeping their stored history and live dot) until a
+/// window shows them or somebody sends into them, then stay connected for one
+/// hour after the last viewer leaves.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelState {
+    Idle,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+/// Where stored chat ended right before an idle channel began connecting.
+///
+/// Anchored to the last stored message id and its timestamp so that even if
+/// recent messages are backfilled into the gap, frontends draw the marker
+/// where the earlier chat actually ended without duplicating it into scrollback.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PriorChatEnd {
+    #[serde(rename = "messageId")]
+    pub message_id: String,
+    pub ts: i64,
+}
+
+/// Whether a buffer uses on-demand channel connections (Kick and Twitch channels).
+pub fn is_on_demand_channel(account_id: &str, kind: &str) -> bool {
+    kind == "channel" && (account_id.starts_with("kick:") || account_id.starts_with("twitch:"))
+}
+
 /// Why a buffer is not receiving, when the account itself is fine.
 ///
 /// A Sneedchat room has its own connection, an IRC channel can refuse the
@@ -427,6 +459,26 @@ pub struct Buffer {
     /// How many of those mention this account.
     #[serde(rename = "mentionsSeed", default, skip_serializing_if = "is_zero")]
     pub mentions_seed: u32,
+    /// Kick and Twitch channels only: on-demand connection state
+    /// (`"idle"` | `"connecting"` | `"connected"` | `"failed"`). Absent for
+    /// services that do not connect channels on demand.
+    #[serde(rename = "channelState", default, skip_serializing_if = "Option::is_none")]
+    pub channel_state: Option<ChannelState>,
+    /// Why an on-demand channel failed to connect, when `channel_state` is `Failed`.
+    #[serde(rename = "channelStateError", default, skip_serializing_if = "Option::is_none")]
+    pub channel_state_error: Option<String>,
+    /// Where stored chat ended before the current connection began, so windows
+    /// can draw an ephemeral divider without saving markers into scrollback.
+    #[serde(rename = "priorChatEnd", default, skip_serializing_if = "Option::is_none")]
+    pub prior_chat_end: Option<PriorChatEnd>,
+    /// Kick and Twitch channels only: whether this channel connects automatically
+    /// on startup and stays connected when no window is showing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autojoin: bool,
+    /// Kick and Twitch channels only: whether to emit a notification when this
+    /// channel goes live.
+    #[serde(rename = "notifyLive", default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_live: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -1124,6 +1176,11 @@ mod tests {
             age_restricted: false,
             unread_seed: 0,
             mentions_seed: 0,
+            channel_state: None,
+            channel_state_error: None,
+            prior_chat_end: None,
+            autojoin: false,
+            notify_live: false,
         }
     }
 

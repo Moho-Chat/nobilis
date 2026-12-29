@@ -8,6 +8,7 @@ mod accounts;
 mod apm;
 mod audio;
 mod backend;
+mod channel_demand;
 mod commands;
 mod events;
 mod export;
@@ -507,6 +508,7 @@ async fn run() -> Result<()> {
 
     tokio::spawn(run_housekeeping(state.clone()));
     tokio::spawn(keep_layout(state.clone()));
+    tokio::spawn(reap_idle_channels(state.clone()));
 
     let socket_path = opts.socket_path.unwrap_or_else(rpc::default_socket_path);
     let rpc_state = state.clone();
@@ -537,6 +539,18 @@ async fn run() -> Result<()> {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             Ok(())
         }
+    }
+}
+
+/// Moves on-demand Kick and Twitch channels back to idle once an hour has
+/// passed after the last window stopped showing them (and no stream player is
+/// open on them).
+async fn reap_idle_channels(state: AppState) {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        state.runtime.demand_reap_idle(&state);
     }
 }
 

@@ -146,6 +146,8 @@ pub async fn flow(state: &AppState, login_id: &str, root: &str, stop: Arc<Notify
         // Signing in again keeps the channels that were open: a renewed
         // sign-in is not a reason to forget where the person was.
         followed_synced: existing.as_ref().map(|e| e.followed_synced).unwrap_or(false),
+        autojoin_channels: existing.as_ref().map(|e| e.autojoin_channels.clone()).unwrap_or_default(),
+        notify_live_channels: existing.as_ref().map(|e| e.notify_live_channels.clone()).unwrap_or_default(),
         channels: existing.map(|e| e.channels).unwrap_or_default(),
         web_token: String::new(),
         anonymous: false,

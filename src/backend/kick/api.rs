@@ -233,16 +233,11 @@ impl std::error::Error for NoSuchChannel {}
 /// down.
 const PACED_RETRIES: usize = 3;
 
-/// How long Kick asked us to wait, where it said.
-fn retry_after(res: &reqwest::Response) -> Option<Duration> {
+/// How long Kick asked us to wait, where it said (delta-seconds or HTTP-date).
+fn retry_after_secs(res: &reqwest::Response) -> Option<u64> {
     let said = res.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-    let seconds: u64 = said.trim().parse().ok()?;
-    // Capped: a client that obeys a ten-minute Retry-After during startup has
-    // hung, as far as anybody watching it can tell. The floor is the
-    // caller's - see `paced`: a refusal saying to wait no time at all spent
-    // all three retries in the same second (seen on a cold start, five
-    // channels refused within two seconds of connecting).
-    Some(Duration::from_secs(seconds.min(10)))
+    let now = chrono::Utc::now().timestamp();
+    crate::channel_demand::parse_retry_after(said, now)
 }
 
 /// When Kick said this client may ask again, if it has said to wait.
@@ -341,14 +336,14 @@ async fn paced_inner(request: reqwest::RequestBuilder, priority: Priority) -> re
             return Ok(res);
         }
         attempt += 1;
-        // Seconds rather than milliseconds: Kick's limit is measured in
-        // requests per window, and asking again immediately only spends the
-        // next window's budget on the same refusal.
-        // Never less than a growing floor, whatever Kick says: its window is
-        // longer than its Retry-After admits, and a retry that comes back as
-        // soon as it is told to is refused again.
-        let floor = Duration::from_secs(3 * attempt as u64);
-        let wait = retry_after(&res).map_or(floor, |said| said.max(floor));
+        // Honour Kick's Retry-After (seconds or HTTP-date) with an exponential
+        // floor and bounded jitter so retries never synchronize into a second
+        // burst against the same rate-limit window.
+        let wait = crate::channel_demand::backoff_with_jitter(
+            attempt as u32,
+            retry_after_secs(&res),
+            crate::channel_demand::jitter_unit(),
+        );
         let until = tokio::time::Instant::now() + wait;
         let mut shared = not_before().lock().unwrap();
         if shared.is_none_or(|t| t < until) {
@@ -709,13 +704,14 @@ async fn walk_follows(
             Some(c) => format!("{API_ROOT}{path}?cursor={}", urlencode(c)),
             None => format!("{API_ROOT}{path}"),
         };
-        let res = http
-            .get(&url)
-            .header("Accept", "application/json")
-            .bearer_auth(token)
-            .send()
-            .await
-            .context("asking Kick which channels this account follows")?;
+        let res = paced(
+            http.get(&url)
+                .header("Accept", "application/json")
+                .bearer_auth(token),
+            Priority::Background,
+        )
+        .await
+        .context("asking Kick which channels this account follows")?;
         if res.status() == reqwest::StatusCode::UNAUTHORIZED {
             bail!("Kick no longer accepts this sign-in - sign in again from Accounts");
         }
@@ -745,6 +741,8 @@ pub struct FollowedLive {
     pub title: Option<String>,
     pub category: Option<String>,
     pub viewers: Option<u64>,
+    pub livestream_id: Option<u64>,
+    pub avatar_url: Option<String>,
 }
 
 /// Live state and viewer counts for everything this account follows, in bulk.
@@ -777,6 +775,12 @@ pub async fn followed_live(http: &reqwest::Client, token: &str) -> Result<Vec<Fo
                     }
                     if existing.viewers.is_none() {
                         existing.viewers = row.viewers;
+                    }
+                    if existing.livestream_id.is_none() {
+                        existing.livestream_id = row.livestream_id;
+                    }
+                    if existing.avatar_url.is_none() {
+                        existing.avatar_url = row.avatar_url;
                     }
                 }
                 None => out.push(row),
@@ -818,6 +822,19 @@ fn live_rows(body: &serde_json::Value) -> Vec<FollowedLive> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
+        let livestream_id = item
+            .get("livestream_id")
+            .or_else(|| item.get("livestream").and_then(|l| l.get("id")))
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .filter(|_| live);
+        let avatar_url = text("profile_picture")
+            .or_else(|| {
+                item.get("user")
+                    .and_then(|u| u.get("profile_pic"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
         out.push(FollowedLive {
             slug,
             live,
@@ -830,6 +847,8 @@ fn live_rows(body: &serde_json::Value) -> Vec<FollowedLive> {
                 .get("viewer_count")
                 .and_then(|v| v.as_u64())
                 .filter(|_| live),
+            livestream_id,
+            avatar_url,
         });
     }
     out
@@ -1444,6 +1463,8 @@ mod tests {
                     title: Some("sleeping".into()),
                     category: Some("Just Chatting".into()),
                     viewers: Some(292),
+                    livestream_id: None,
+                    avatar_url: None,
                 },
                 FollowedLive {
                     slug: "winnerdog".into(),
@@ -1452,6 +1473,8 @@ mod tests {
                     category: None,
                     // Not Some(0): off air, Kick sends zero for "no answer".
                     viewers: None,
+                    livestream_id: None,
+                    avatar_url: None,
                 },
             ]
         );
