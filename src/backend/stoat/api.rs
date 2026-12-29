@@ -5,6 +5,7 @@
 //! so a refusal is the exception; a 429 that does come waits as long as it asks and is never taken as an answer. A 401
 //! means the session is over: nothing more is sent with it.
 
+use crate::net::body::{BodyError, Bounded as _, Limit, ANSWER};
 use anyhow::{anyhow, Result};
 use reqwest::Method;
 use serde_json::Value;
@@ -144,7 +145,7 @@ impl Api {
         }
         let response = request.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
         let status = response.status();
-        let text = response.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let text = response.read_text().await.map_err(|e| ApiError::Network(e.to_string()))?;
         let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status.as_u16() == 401 {
             self.halted.store(true, Ordering::Relaxed);
@@ -198,22 +199,15 @@ impl Api {
             if let Some(body) = body {
                 request = request.json(body);
             }
-            let mut response = request.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
+            let response = request.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
             self.learn(&key, response.headers());
             let status = response.status();
-            let text = match most {
-                None => response.text().await.map_err(|e| ApiError::Network(e.to_string()))?,
-                Some(most) => {
-                    // Read as it comes, and stopped the moment it is more than was wanted.
-                    let mut held: Vec<u8> = Vec::new();
-                    while let Some(chunk) = response.chunk().await.map_err(|e| ApiError::Network(e.to_string()))? {
-                        held.extend_from_slice(&chunk);
-                        if held.len() > most {
-                            return Err(ApiError::Refused { status: status.as_u16(), kind: "TooLarge".into(), detail: Value::Null });
-                        }
-                    }
-                    String::from_utf8_lossy(&held).into_owned()
-                }
+            // Read as it comes, and stopped the moment it is more than was wanted.
+            let limit = Limit { bytes: most.map_or(ANSWER.bytes, |most| most as u64), ..ANSWER };
+            let text = match response.read_bytes(limit).await {
+                Ok(held) => String::from_utf8_lossy(&held).into_owned(),
+                Err(BodyError::TooLarge(_)) => return Err(ApiError::Refused { status: status.as_u16(), kind: "TooLarge".into(), detail: Value::Null }),
+                Err(e) => return Err(ApiError::Network(e.to_string())),
             };
             let json: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::Null) };
             // A channel's slowmode is told in the same status, in seconds, and is not a rate limit to wait out and try again:

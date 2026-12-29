@@ -11,10 +11,9 @@
 //! bits and Fluxer's reach 54.
 
 use super::messages;
-use super::moderation::{colour_of, guild_of};
+use super::moderation::colour_of;
 use super::world::{self, Kind};
 use super::{media, Handle};
-use crate::model::Buffer;
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
 use reqwest::Method;
@@ -140,9 +139,15 @@ fn overwrite_lists(c: &Value, everyone: &str) -> (Vec<Value>, Value) {
     (roles, default)
 }
 
-/// Everything the settings window shows about the guild a conversation is in.
-pub async fn overview(handle: &Handle, buffer: &Buffer) -> Result<Value> {
-    let guild = guild_of(handle, buffer)?;
+/// The guild's id, when the account is in it: it goes into the address of every request here.
+fn known(handle: &Handle, guild_id: &str) -> Result<String> {
+    let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
+    world.guilds.contains_key(guild_id).then(|| guild_id.to_string()).ok_or_else(|| anyhow!("this account is not in that community"))
+}
+
+/// Everything the settings window shows about a guild.
+pub async fn overview(handle: &Handle, guild_id: &str) -> Result<Value> {
+    let guild = known(handle, guild_id)?;
     let (guild_path, channels_path, roles_path) = (format!("/guilds/{guild}"), format!("/guilds/{guild}/channels"), format!("/guilds/{guild}/roles"));
     let (fresh, channels, roles) = tokio::join!(handle.api.get(&guild_path, &[]), handle.api.get(&channels_path, &[]), handle.api.get(&roles_path, &[]));
     let (fresh, channels, roles) = (fresh.map_err(fail)?, channels.map_err(fail)?, roles.map_err(fail)?);
@@ -205,8 +210,8 @@ async fn data_uri(path: &str) -> Result<String> {
     Ok(format!("data:{};base64,{}", crate::backend::stoat::send::content_type_of(&name), base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
-pub async fn edit_guild(handle: &Handle, buffer: &Buffer, name: Option<&str>, description: Option<&str>, icon: Option<&str>) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn edit_guild(handle: &Handle, guild_id: &str, name: Option<&str>, description: Option<&str>, icon: Option<&str>) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     let mut body = json!({});
     if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
         body["name"] = json!(name);
@@ -222,8 +227,8 @@ pub async fn edit_guild(handle: &Handle, buffer: &Buffer, name: Option<&str>, de
     handle.api.patch(&format!("/guilds/{guild}"), &body).await.map(|_| ()).map_err(fail)
 }
 
-pub async fn create_channel(handle: &Handle, buffer: &Buffer, name: &str, voice: bool) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn create_channel(handle: &Handle, guild_id: &str, name: &str, voice: bool) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     let name = name.trim();
     if name.is_empty() {
         bail!("A channel needs a name");
@@ -255,8 +260,8 @@ pub async fn delete_channel(handle: &Handle, channel: &str) -> Result<()> {
 /// The headings as the window lays them out - each with a title and its channels in order - made true: a heading not
 /// there yet is made as a category channel, one renamed is renamed, one dropped is deleted, and every channel is put
 /// under its heading in its place.
-pub async fn set_categories(handle: &Handle, buffer: &Buffer, wanted: &Value) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn set_categories(handle: &Handle, guild_id: &str, wanted: &Value) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     let list = wanted.as_array().ok_or_else(|| anyhow!("the headings must be a list"))?;
     if list.iter().any(|c| c["title"].as_str().is_none_or(|t| t.trim().is_empty())) {
         bail!("Every heading needs a name");
@@ -297,13 +302,13 @@ pub async fn set_categories(handle: &Handle, buffer: &Buffer, wanted: &Value) ->
     Ok(())
 }
 
-pub async fn create_role(handle: &Handle, buffer: &Buffer, name: &str) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn create_role(handle: &Handle, guild_id: &str, name: &str) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     handle.api.post(&format!("/guilds/{guild}/roles"), &json!({ "name": name.trim(), "permissions": "0" })).await.map(|_| ()).map_err(fail)
 }
 
-pub async fn edit_role(handle: &Handle, buffer: &Buffer, role: &str, name: Option<&str>, colour: Option<&str>, hoist: Option<bool>) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn edit_role(handle: &Handle, guild_id: &str, role: &str, name: Option<&str>, colour: Option<&str>, hoist: Option<bool>) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     let mut body = json!({});
     if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
         body["name"] = json!(name);
@@ -317,8 +322,8 @@ pub async fn edit_role(handle: &Handle, buffer: &Buffer, role: &str, name: Optio
     handle.api.patch(&format!("/guilds/{guild}/roles/{role}"), &body).await.map(|_| ()).map_err(fail)
 }
 
-pub async fn delete_role(handle: &Handle, buffer: &Buffer, role: &str) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn delete_role(handle: &Handle, guild_id: &str, role: &str) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     handle.api.delete(&format!("/guilds/{guild}/roles/{role}")).await.map(|_| ()).map_err(fail)
 }
 
@@ -328,14 +333,14 @@ pub fn positions_for(order: &[String]) -> Value {
     json!(order.iter().enumerate().map(|(i, id)| json!({ "id": id, "position": n - i as i64 })).collect::<Vec<_>>())
 }
 
-pub async fn reorder_roles(handle: &Handle, buffer: &Buffer, order: &[String]) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn reorder_roles(handle: &Handle, guild_id: &str, order: &[String]) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     handle.api.request(Method::PATCH, &format!("/guilds/{guild}/roles"), &[], Some(&positions_for(order)), None).await.map(|_| ()).map_err(fail)
 }
 
 /// What a role allows (Fluxer's roles have no deny); with no role, what everybody may do (the everyone role).
-pub async fn set_role_permissions(handle: &Handle, buffer: &Buffer, role: Option<&str>, allow: &[String]) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn set_role_permissions(handle: &Handle, guild_id: &str, role: Option<&str>, allow: &[String]) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     let role = role.unwrap_or(&guild).to_string();
     let roles = handle.api.get(&format!("/guilds/{guild}/roles"), &[]).await.map_err(fail)?;
     let now = roles.as_array().into_iter().flatten().find(|r| r["id"].as_str() == Some(role.as_str())).map_or(0, |r| world::mask(&r["permissions"]));
@@ -343,8 +348,8 @@ pub async fn set_role_permissions(handle: &Handle, buffer: &Buffer, role: Option
 }
 
 /// Who may do what in one channel, for a role or (with none) for everybody; both lists empty takes the overwrite off.
-pub async fn set_channel_permissions(handle: &Handle, buffer: &Buffer, channel: &str, role: Option<&str>, allow: &[String], deny: &[String]) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn set_channel_permissions(handle: &Handle, guild_id: &str, channel: &str, role: Option<&str>, allow: &[String], deny: &[String]) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     let target = role.unwrap_or(&guild).to_string();
     let path = format!("/channels/{channel}/permissions/{target}");
     let now = handle.api.get(&format!("/channels/{channel}"), &[]).await.map_err(fail)?;
@@ -408,8 +413,8 @@ pub fn describe(world: &world::World, guild: &str, e: &Value) -> String {
     format!("{who} {what}{reason}")
 }
 
-pub async fn audit_log(handle: &Handle, buffer: &Buffer, before: Option<&str>) -> Result<Value> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn audit_log(handle: &Handle, guild_id: &str, before: Option<&str>) -> Result<Value> {
+    let guild = known(handle, guild_id)?;
     let mut query = vec![("limit", "50".to_string())];
     if let Some(b) = before.filter(|b| b.parse::<u64>().is_ok()) {
         query.push(("before", b.to_string()));
@@ -438,8 +443,8 @@ pub async fn webhooks(handle: &Handle, channel: &str) -> Result<Value> {
 
 /// Runs one action of the settings window; answers what it shows afterwards.
 /// The community's invites, newest first: who made each, where it leads, how often it was used and when it ends.
-pub async fn invites(handle: &Handle, buffer: &Buffer) -> Result<Value> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn invites(handle: &Handle, guild_id: &str) -> Result<Value> {
+    let guild = known(handle, guild_id)?;
     let list = handle.api.get(&format!("/guilds/{guild}/invites"), &[]).await.map_err(fail)?;
     let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
     let rows: Vec<Value> = list
@@ -460,8 +465,8 @@ pub async fn invites(handle: &Handle, buffer: &Buffer) -> Result<Value> {
 }
 
 /// Who is banned from the community, and why when a reason was given.
-pub async fn bans(handle: &Handle, buffer: &Buffer) -> Result<Value> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn bans(handle: &Handle, guild_id: &str) -> Result<Value> {
+    let guild = known(handle, guild_id)?;
     let list = handle.api.get(&format!("/guilds/{guild}/bans"), &[]).await.map_err(fail)?;
     let rows: Vec<Value> = list
         .as_array()
@@ -478,8 +483,8 @@ pub async fn bans(handle: &Handle, buffer: &Buffer) -> Result<Value> {
 }
 
 /// Sets or clears this account's own nickname in the community (`PATCH /guilds/{id}/members/@me`).
-pub async fn set_nickname(handle: &Handle, buffer: &Buffer, nick: &str) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn set_nickname(handle: &Handle, guild_id: &str, nick: &str) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     let trimmed = nick.trim();
     let value = if trimmed.is_empty() { Value::Null } else { json!(trimmed.chars().take(32).collect::<String>()) };
     handle.api.patch(&format!("/guilds/{guild}/members/@me"), &json!({ "nick": value })).await.map_err(fail)?;
@@ -492,8 +497,8 @@ pub async fn set_nickname(handle: &Handle, buffer: &Buffer, nick: &str) -> Resul
 }
 
 /// Custom emoji in this community.
-pub async fn emojis(handle: &Handle, buffer: &Buffer) -> Result<Value> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn emojis(handle: &Handle, guild_id: &str) -> Result<Value> {
+    let guild = known(handle, guild_id)?;
     let list = handle.api.get(&format!("/guilds/{guild}/emojis"), &[]).await.map_err(fail)?;
     let rows: Vec<Value> = list
         .as_array()
@@ -511,8 +516,8 @@ pub async fn emojis(handle: &Handle, buffer: &Buffer) -> Result<Value> {
 }
 
 /// Uploads a custom emoji to the community (`POST /guilds/{id}/emojis`).
-pub async fn create_emoji(handle: &Handle, buffer: &Buffer, name: &str, path: &str) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn create_emoji(handle: &Handle, guild_id: &str, name: &str, path: &str) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     let name: String = name.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(32).collect();
     if name.len() < 2 {
         bail!("An emoji name needs at least two letters, digits or underscores");
@@ -522,35 +527,35 @@ pub async fn create_emoji(handle: &Handle, buffer: &Buffer, name: &str, path: &s
 }
 
 /// Deletes a custom emoji from the community (`DELETE /guilds/{id}/emojis/{emoji}`).
-pub async fn delete_emoji(handle: &Handle, buffer: &Buffer, emoji_id: &str) -> Result<()> {
-    let guild = guild_of(handle, buffer)?;
+pub async fn delete_emoji(handle: &Handle, guild_id: &str, emoji_id: &str) -> Result<()> {
+    let guild = known(handle, guild_id)?;
     handle.api.delete(&format!("/guilds/{guild}/emojis/{emoji_id}")).await.map(|_| ()).map_err(fail)
 }
 
-pub async fn run(handle: &Handle, buffer: &Buffer, action: &str, p: &Value) -> Result<Value> {
+pub async fn run(handle: &Handle, guild_id: &str, action: &str, p: &Value) -> Result<Value> {
     let text = |k: &str| p[k].as_str();
     let id = |k: &str| p[k].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("{action} needs \"{k}\""));
     match action {
-        "overview" => return overview(handle, buffer).await,
-        "auditLog" => return audit_log(handle, buffer, text("before")).await,
+        "overview" => return overview(handle, guild_id).await,
+        "auditLog" => return audit_log(handle, guild_id, text("before")).await,
         "webhooks" => return webhooks(handle, id("channelId")?).await,
-        "editServer" => edit_guild(handle, buffer, text("name"), text("description"), text("icon")).await?,
-        "createChannel" => create_channel(handle, buffer, text("name").unwrap_or(""), p["voice"].as_bool().unwrap_or(false)).await?,
+        "editServer" => edit_guild(handle, guild_id, text("name"), text("description"), text("icon")).await?,
+        "createChannel" => create_channel(handle, guild_id, text("name").unwrap_or(""), p["voice"].as_bool().unwrap_or(false)).await?,
         "editChannel" => edit_channel(handle, id("channelId")?, text("name"), text("description"), p["nsfw"].as_bool(), p["slowmode"].as_u64()).await?,
         "deleteChannel" => delete_channel(handle, id("channelId")?).await?,
-        "setCategories" => set_categories(handle, buffer, &p["categories"]).await?,
-        "createRole" => create_role(handle, buffer, text("name").unwrap_or("")).await?,
-        "editRole" => edit_role(handle, buffer, id("roleId")?, text("name"), text("colour"), p["hoist"].as_bool()).await?,
-        "deleteRole" => delete_role(handle, buffer, id("roleId")?).await?,
-        "reorderRoles" => reorder_roles(handle, buffer, &names_in(&p["order"])).await?,
-        "setRolePermissions" => set_role_permissions(handle, buffer, text("roleId").filter(|r| !r.is_empty()), &names_in(&p["allow"])).await?,
-        "setChannelPermissions" => set_channel_permissions(handle, buffer, id("channelId")?, text("roleId").filter(|r| !r.is_empty()), &names_in(&p["allow"]), &names_in(&p["deny"])).await?,
-        "invites" => return invites(handle, buffer).await,
-        "bans" => return bans(handle, buffer).await,
-        "emojis" => return emojis(handle, buffer).await,
-        "setNickname" => set_nickname(handle, buffer, text("nick").unwrap_or("")).await?,
-        "createEmoji" => create_emoji(handle, buffer, text("name").unwrap_or(""), id("path")?).await?,
-        "deleteEmoji" => delete_emoji(handle, buffer, id("emojiId")?).await?,
+        "setCategories" => set_categories(handle, guild_id, &p["categories"]).await?,
+        "createRole" => create_role(handle, guild_id, text("name").unwrap_or("")).await?,
+        "editRole" => edit_role(handle, guild_id, id("roleId")?, text("name"), text("colour"), p["hoist"].as_bool()).await?,
+        "deleteRole" => delete_role(handle, guild_id, id("roleId")?).await?,
+        "reorderRoles" => reorder_roles(handle, guild_id, &names_in(&p["order"])).await?,
+        "setRolePermissions" => set_role_permissions(handle, guild_id, text("roleId").filter(|r| !r.is_empty()), &names_in(&p["allow"])).await?,
+        "setChannelPermissions" => set_channel_permissions(handle, guild_id, id("channelId")?, text("roleId").filter(|r| !r.is_empty()), &names_in(&p["allow"]), &names_in(&p["deny"])).await?,
+        "invites" => return invites(handle, guild_id).await,
+        "bans" => return bans(handle, guild_id).await,
+        "emojis" => return emojis(handle, guild_id).await,
+        "setNickname" => set_nickname(handle, guild_id, text("nick").unwrap_or("")).await?,
+        "createEmoji" => create_emoji(handle, guild_id, text("name").unwrap_or(""), id("path")?).await?,
+        "deleteEmoji" => delete_emoji(handle, guild_id, id("emojiId")?).await?,
         "deleteInvite" => {
             handle.api.delete(&format!("/invites/{}", id("code")?)).await.map_err(fail)?;
         }

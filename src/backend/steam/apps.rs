@@ -9,6 +9,7 @@
 //!
 //! It is the account's request and goes the account's way: through its route.
 
+use crate::net::body::Bounded as _;
 use serde_json::Value;
 
 /// How the store is asked.
@@ -31,7 +32,7 @@ pub async fn lookup(key: &str, app: u64) -> Option<String> {
         return None;
     }
     let http = router.client_if("steam", router.routed(key), |b| b.timeout(std::time::Duration::from_secs(15)).user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))));
-    let answer: Value = http.get(STORE).query(&[("appids", app.to_string()), ("filters", "basic".to_string())]).send().await.ok()?.json().await.ok()?;
+    let answer: Value = http.get(STORE).query(&[("appids", app.to_string()), ("filters", "basic".to_string())]).send().await.ok()?.read_json().await.ok()?;
     name_in(&answer, app)
 }
 

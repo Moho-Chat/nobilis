@@ -186,7 +186,10 @@ impl Session {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::backend::kick::testkit::simulated_daemon(&format!("matrix-trust-{}", uuid::Uuid::new_v4()));
         let events = Mutex::new(state.events.subscribe());
-        let account_id = state.accounts.add_matrix(config(server, user, device)).unwrap().account_id();
+        let cfg = config(server, user, device);
+        crate::net::route::router().mark(&cfg.access_token, cfg.use_tor);
+        let account_id = state.accounts.add_matrix(cfg).unwrap().account_id();
+        crate::net::route::router().mark(&account_id, false);
         let user = UserId::parse(user).unwrap();
         let crypto = Arc::new(CryptoSession::open(dir.path(), &account_id, &user, <&DeviceId>::from(device)).await.unwrap());
         state.runtime.set_matrix_machine(&account_id, crypto.clone());
@@ -721,6 +724,7 @@ async fn a_qr_sign_in_does_not_trust_another_identity_the_homeserver_publishes_a
         let session = CryptoSession::open(dir.path(), &account_id, &phone.user, device.as_str().into()).await.unwrap();
         session.machine.update_tracked_users([&*phone.user]).await.unwrap();
         let token = format!("{ALICE}|{device}");
+        crate::net::route::router().mark(&token, false);
         for _ in 0..2 {
             session.process_outgoing_requests(&server.url, &token).await;
         }
@@ -799,4 +803,29 @@ async fn a_store_made_by_0_19_1_opens_with_everything_in_it() {
     assert!(trusted, "from a contact who was verified then, and still is");
     // The Olm sessions too: nobody has to be claimed a new key for.
     assert!(machine.get_missing_sessions([&*alice, &*bob].into_iter()).await.unwrap().is_none());
+}
+
+/// Signing in again over an account that is signed in, and the homeserver says no: the account is as it was.
+#[tokio::test]
+async fn a_sign_in_that_fails_leaves_the_account_its_device() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let _ = tcp.read(&mut [0u8; 16384]).await;
+            let body = r#"{"errcode":"M_FORBIDDEN","error":"Invalid password"}"#;
+            let _ = tcp.write_all(format!("HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        }
+    });
+    let state = crate::backend::kick::testkit::simulated_daemon(&format!("matrix-again-{}", uuid::Uuid::new_v4()));
+    let mut account = config(&Homeserver::start().await, ALICE, "MOHO");
+    account.homeserver_url = url.clone();
+    let id = state.accounts.add_matrix(account.clone()).unwrap().account_id();
+    assert!(super::auth::try_login(&state, "1", &url, ALICE, "wrong", crate::net::route::SignInRoute::capture("matrix", false, false)).await.is_err());
+    let now = state.accounts.get_matrix(&id).unwrap();
+    assert_eq!((now.device_id, now.access_token, now.password), (account.device_id, account.access_token, account.password));
+
+    // One that never signed in is kept to be corrected, as before.
+    assert!(super::auth::try_login(&state, "2", &url, MALLORY, "wrong", crate::net::route::SignInRoute::capture("matrix", false, false)).await.is_err());
+    assert_eq!(state.accounts.get_matrix(&format!("matrix:{MALLORY}")).unwrap().password, "wrong");
 }

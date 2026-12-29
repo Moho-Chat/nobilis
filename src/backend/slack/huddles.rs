@@ -7,6 +7,7 @@
 //! and the window joins with Amazon's own client library (`lib/slackhuddle.ts`). A huddle in a direct message rings. A
 //! call made with another app (Zoom, Meet, Teams) is a card with its link.
 
+use crate::net::body::Bounded as _;
 use super::{media, messages, Handle};
 use crate::model::{Embed, EmbedLink};
 use crate::state::AppState;
@@ -122,7 +123,7 @@ async fn region(handle: &Handle) -> String {
     let client = router.client_if("slack", router.routed(&handle.account_id), |b| b.user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))).timeout(std::time::Duration::from_secs(60)));
     let asked = client.get("https://nearest-media-region.l.chime.aws").timeout(std::time::Duration::from_secs(4)).send().await;
     let Ok(answer) = asked else { return String::new() };
-    let said: Value = answer.json().await.unwrap_or(Value::Null);
+    let said: Value = answer.read_json().await.unwrap_or(Value::Null);
     said["region"].as_str().filter(|r| r.len() < 20 && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).unwrap_or("").to_string()
 }
 

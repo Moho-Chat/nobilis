@@ -26,7 +26,7 @@ impl SignalStore {
     pub fn expiry_add(&self, e: &Expiry) -> Result<()> {
         self.write(|tx| {
             tx.execute(
-                "INSERT INTO expiries (buffer_id, msg_id, thread_remote, sent_ms, seconds, deadline) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO expiries (buffer_id, msg_id, thread_remote, sent_ms, seconds, deadline) VALUES (sealkey(?1), sealkey(?2), seal(?3), ?4, ?5, ?6)
                  ON CONFLICT (buffer_id, msg_id) DO NOTHING",
                 params![e.buffer_id, e.msg_id, e.thread_remote, e.sent_ms as i64, e.seconds, e.deadline],
             )?;
@@ -36,13 +36,13 @@ impl SignalStore {
 
     /// Starts the timers of what was waiting to be read in a conversation. Answers how many started.
     pub fn expiry_start(&self, buffer_id: &str, now: i64) -> Result<usize> {
-        self.write(|tx| Ok(tx.execute("UPDATE expiries SET deadline = ?2 + seconds WHERE buffer_id = ?1 AND deadline IS NULL", params![buffer_id, now])?))
+        self.write(|tx| Ok(tx.execute("UPDATE expiries SET deadline = ?2 + seconds WHERE buffer_id = sealkey(?1) AND deadline IS NULL", params![buffer_id, now])?))
     }
 
     /// What is due.
     pub fn expiry_due(&self, now: i64) -> Result<Vec<Expiry>> {
         self.read(|conn| {
-            let mut stmt = conn.prepare("SELECT buffer_id, msg_id, thread_remote, sent_ms, seconds, deadline FROM expiries WHERE deadline IS NOT NULL AND deadline <= ?1 ORDER BY deadline")?;
+            let mut stmt = conn.prepare("SELECT unseal(buffer_id), unseal(msg_id), unseal(thread_remote), sent_ms, seconds, deadline FROM expiries WHERE deadline IS NOT NULL AND deadline <= ?1 ORDER BY deadline")?;
             let rows = stmt.query_map([now], |row| {
                 Ok(Expiry { buffer_id: row.get(0)?, msg_id: row.get(1)?, thread_remote: row.get(2)?, sent_ms: row.get::<_, i64>(3)? as u64, seconds: row.get(4)?, deadline: row.get(5)? })
             })?;
@@ -53,7 +53,7 @@ impl SignalStore {
     /// Every one kept track of, due or not: carried over when the account is linked again and its file is a new one.
     pub fn expiry_all(&self) -> Result<Vec<Expiry>> {
         self.read(|conn| {
-            let mut stmt = conn.prepare("SELECT buffer_id, msg_id, thread_remote, sent_ms, seconds, deadline FROM expiries")?;
+            let mut stmt = conn.prepare("SELECT unseal(buffer_id), unseal(msg_id), unseal(thread_remote), sent_ms, seconds, deadline FROM expiries")?;
             let rows = stmt.query_map([], |row| {
                 Ok(Expiry { buffer_id: row.get(0)?, msg_id: row.get(1)?, thread_remote: row.get(2)?, sent_ms: row.get::<_, i64>(3)? as u64, seconds: row.get(4)?, deadline: row.get(5)? })
             })?;
@@ -64,7 +64,7 @@ impl SignalStore {
     /// Forgets one, because the message is gone.
     pub fn expiry_done(&self, buffer_id: &str, msg_id: &str) -> Result<()> {
         self.write(|tx| {
-            tx.execute("DELETE FROM expiries WHERE buffer_id = ?1 AND msg_id = ?2", params![buffer_id, msg_id])?;
+            tx.execute("DELETE FROM expiries WHERE buffer_id = sealkey(?1) AND msg_id = sealkey(?2)", params![buffer_id, msg_id])?;
             Ok(())
         })
     }

@@ -144,10 +144,7 @@ async fn picture(handle: &Handle, who: &BareJid, hash: &str, node: &str) -> Opti
                 return None;
             };
             let path = path_for(hash, media_type);
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if std::fs::write(&path, &bytes).is_err() {
+            if crate::files::keep(&path, &bytes).await.is_err() {
                 return None;
             }
             format!("file://{}", path.display())

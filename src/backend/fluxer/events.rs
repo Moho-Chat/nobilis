@@ -142,6 +142,12 @@ pub fn register_channel(state: &AppState, handle: &Handle, channel: &Channel, pl
     }
 }
 
+/// What a guild's channels are sorted by under each heading: the voice channels after the others, whatever their positions
+/// say, as Fluxer's own list has them (`channelLayoutRank` in its GuildChannelOrdering.ts).
+fn in_list(channel: &&Channel) -> (bool, i64, u64) {
+    (channel.kind == Kind::Voice, channel.position, channel.id.parse::<u64>().unwrap_or(0))
+}
+
 /// A guild's channels, under its categories, in its own order.
 pub fn register_guild_channels(state: &AppState, handle: &Handle, guild_id: &str) {
     let channels: Vec<Channel> = {
@@ -152,7 +158,7 @@ pub fn register_guild_channels(state: &AppState, handle: &Handle, guild_id: &str
     let mut categories: Vec<&Channel> = channels.iter().filter(|c| c.kind == Kind::Category).collect();
     categories.sort_by_key(|c| (c.position, c.id.parse::<u64>().unwrap_or(0)));
     let mut rest: Vec<&Channel> = channels.iter().filter(|c| c.kind != Kind::Category && c.kind != Kind::Thread).collect();
-    rest.sort_by_key(|c| (c.position, c.id.parse::<u64>().unwrap_or(0)));
+    rest.sort_by_key(in_list);
     // A thread goes just after the channel it is in, under the same heading.
     let mut ordered: Vec<&Channel> = Vec::new();
     for channel in rest {
@@ -755,5 +761,21 @@ pub fn handle(state: &AppState, handle: &Handle, kind: &str, data: &Value) {
         "CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" => super::voice::call_changed(state, handle, kind, data),
         "SESSIONS_REPLACE" | "CHANNEL_PINS_ACK" | "GUILD_MEMBERS_CHUNK" => {}
         other => tracing::debug!("fluxer[{account_id}]: {other} not handled"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_channels_come_after_the_text_ones() {
+        let channels: Vec<Channel> = [(1, 2, "Lobby", 0), (2, 0, "general", 3), (3, 0, "rules", 1), (4, 2, "Studio", 2)]
+            .iter()
+            .filter_map(|(id, kind, name, position)| world::parse_channel(&json!({ "id": id.to_string(), "type": kind, "name": name, "position": position }), Some("9")))
+            .collect();
+        let mut listed: Vec<&Channel> = channels.iter().collect();
+        listed.sort_by_key(in_list);
+        assert_eq!(listed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["rules", "general", "Lobby", "Studio"]);
     }
 }

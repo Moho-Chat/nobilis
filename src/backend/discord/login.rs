@@ -12,6 +12,7 @@
 //! cannot render or a flat refusal, and files each attempt against the
 //! account's standing.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 pub(super) const REMOTE_AUTH_URL: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
@@ -22,7 +23,7 @@ pub(super) const REMOTE_AUTH_URL: &str = "wss://remote-auth-gateway.discord.gg/?
 /// response, since the flow is inherently multi-step and asynchronous - the
 /// RPC call that triggers this just returns the loginId immediately (see
 /// rpc/methods.rs's addDiscordAccount).
-pub fn start_qr_login(state: AppState, login_id: String, reauth_account_id: Option<String>) {
+pub fn start_qr_login(state: AppState, login_id: String, reauth_account_id: Option<String>, route: crate::net::route::SignInRoute) {
     tokio::spawn(async move {
         // Same catch_unwind safety net as backend::irc::spawn/spawn below -
         // without it, a bug anywhere in this multi-step flow leaves the
@@ -30,7 +31,7 @@ pub fn start_qr_login(state: AppState, login_id: String, reauth_account_id: Opti
         // ever coming back, since a bare panic in a spawned task just
         // vanishes rather than reaching the emit() below.
         let result =
-            std::panic::AssertUnwindSafe(run_qr_login(&state, &login_id, reauth_account_id)).catch_unwind().await;
+            std::panic::AssertUnwindSafe(run_qr_login(&state, &login_id, reauth_account_id, route)).catch_unwind().await;
         let error = match result {
             Ok(Ok(())) => return,
             Ok(Err(e)) => e.to_string(),
@@ -41,12 +42,12 @@ pub fn start_qr_login(state: AppState, login_id: String, reauth_account_id: Opti
     });
 }
 
-pub(super) async fn run_qr_login(state: &AppState, login_id: &str, reauth_account_id: Option<String>) -> Result<()> {
+pub(super) async fn run_qr_login(state: &AppState, login_id: &str, reauth_account_id: Option<String>, route: crate::net::route::SignInRoute) -> Result<()> {
     let mut request = REMOTE_AUTH_URL.into_client_request()?;
     // The remote-auth gateway rejects the handshake outright without an
     // Origin it recognizes - confirmed in every working reference client.
     request.headers_mut().insert("Origin", HeaderValue::from_static("https://discord.com"));
-    let (ws, _resp) = tokio::time::timeout(CONNECT_TIMEOUT, crate::net::route::websocket(&crate::net::route::pending_key("discord"), request))
+    let (ws, _resp) = tokio::time::timeout(CONNECT_TIMEOUT, crate::net::route::websocket(route.key(), request))
         .await
         .map_err(|_| anyhow!("timed out connecting to Discord's remote-auth gateway"))?
         .context("connecting to Discord's remote-auth gateway")?;
@@ -162,13 +163,13 @@ pub(super) async fn run_qr_login(state: &AppState, login_id: &str, reauth_accoun
 
     let ticket = flow;
     let resp: Value = send_write(
-        anonymous_client()
+        http::client_routed(route.routed(), false)
         .post("https://discord.com/api/v9/users/@me/remote-auth/login")
         .json(&json!({ "ticket": ticket }))
         )
     .await
         .context("exchanging ticket for token")?
-        .json()
+        .read_json()
         .await
         .context("parsing token exchange response")?;
     let encrypted_token = resp
@@ -179,7 +180,7 @@ pub(super) async fn run_qr_login(state: &AppState, login_id: &str, reauth_accoun
     let token_bytes = crate::rsa_keys::oaep_sha256_decrypt(&priv_key, &ciphertext).context("decrypting token")?;
     let token = String::from_utf8(token_bytes).context("token was not valid UTF-8")?;
 
-    finish_login(state, login_id, token, reauth_account_id).await
+    finish_login(state, login_id, token, reauth_account_id, route).await
 }
 
 /// Shared tail of both login routes (QR and browser): identify
@@ -207,11 +208,12 @@ pub async fn finish_token_login(
     login_id: &str,
     token: String,
     reauth_account_id: Option<String>,
+    route: crate::net::route::SignInRoute,
 ) -> Result<()> {
     if token.trim().is_empty() {
         bail!("the sign-in window returned an empty token");
     }
-    finish_login(state, login_id, token, reauth_account_id).await
+    finish_login(state, login_id, token, reauth_account_id, route).await
 }
 
 pub(super) async fn finish_login(
@@ -219,14 +221,20 @@ pub(super) async fn finish_login(
     login_id: &str,
     token: String,
     reauth_account_id: Option<String>,
+    route: crate::net::route::SignInRoute,
 ) -> Result<()> {
+    // Mark the freshly obtained token with this sign-in's route before the
+    // very first request that carries it (D20 / D13).
+    route.mark_token(&token);
+    route.prepare(|_| {}).await.context("starting Tor or reaching the proxy")?;
+
     let me: Value = http_client_for(&token)
         .get(format!("{API_BASE}/users/@me"))
         .header("Authorization", &token)
         .send()
         .await
         .context("fetching Discord profile")?
-        .json()
+        .read_json()
         .await
         .context("parsing Discord profile response")?;
     let user_id = me.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("profile response missing id"))?.to_string();
@@ -242,7 +250,7 @@ pub(super) async fn finish_login(
         .and_then(|v| v.as_str())
         .map(|hash| format!("https://cdn.discordapp.com/avatars/{user_id}/{hash}.png"));
 
-    let use_tor = crate::net::route::router().wanted(&crate::net::route::pending_key("discord"));
+    let use_tor = route.use_tor();
     let config = DiscordAccountConfig { user_id, username, display_name: None, token, avatar_url, use_tor, strict_route: false };
     if let Some(expected) = reauth_account_id {
         if config.account_id() != expected {
@@ -250,6 +258,8 @@ pub(super) async fn finish_login(
         }
     }
     let saved = state.accounts.add_discord(config)?;
+    crate::net::route::router().mark(&saved.account_id(), saved.use_tor);
+    crate::net::route::router().mark(&saved.token, saved.use_tor);
     let account = crate::accounts::discord_account_to_json(&saved, "connecting");
     // spawn() resets any existing connection for this account first, so a
     // re-auth replaces the dead session rather than racing it.

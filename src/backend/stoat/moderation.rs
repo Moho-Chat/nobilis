@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 /// The server a conversation belongs to.
-fn server_of(handle: &Handle, buffer: &Buffer) -> Result<String> {
+pub fn server_of(handle: &Handle, buffer: &Buffer) -> Result<String> {
     let channel = buffer.remote_id.as_deref().ok_or_else(|| anyhow!("this is not a Stoat conversation"))?;
     handle.world.lock().unwrap_or_else(|e| e.into_inner()).channels.get(channel).and_then(|c| c.server.clone()).ok_or_else(|| anyhow!("this conversation is not in a server"))
 }

@@ -125,7 +125,12 @@ async fn run_with_retry(state: &AppState, account_id: &str) {
 
 /// One go at being connected.
 async fn run(state: &AppState, config: &TelegramAccountConfig, account_id: &str) -> Result<Ending> {
-    let session = Arc::new(FileSession::open(session::path_for(config.user_id))?);
+    let session = match FileSession::open(session::path_for(config.user_id)) {
+        Ok(session) => Arc::new(session),
+        // Something else is where the sealed session was: said, not retried for ever.
+        Err(e) if e.downcast_ref::<crate::atrest::Refused>().is_some() => return Ok(Ending::SignInAgain(e.to_string().trim_end_matches('.').to_string())),
+        Err(e) => return Err(e),
+    };
     if !session.has_key() {
         return Ok(Ending::SignInAgain("this account has no saved session".to_string()));
     }
@@ -158,7 +163,7 @@ async fn stay(state: &AppState, config: &TelegramAccountConfig, account_id: &str
     let handle = Handle { client: link.client.clone(), session: link.session.clone(), own: own.clone(), names: Default::default() };
     state.runtime.set_telegram_handle(account_id, handle.clone());
     state.runtime.set_conn_state(state, account_id, ConnState::Connected, None);
-    tracing::info!("telegram[{account_id}]: connected as {} ({})", config.user_id, config.username.as_deref().unwrap_or("no username"));
+    tracing::info!("telegram[{account_id}]: connected as {}", config.user_id);
     // The conversations, in the background: the connection is up whether or not this succeeds.
     tokio::spawn({
         let (state, account_id, handle) = (state.clone(), account_id.to_string(), handle.clone());

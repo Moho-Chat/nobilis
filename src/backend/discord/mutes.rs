@@ -18,6 +18,7 @@
 //! exist yet, which is why what is read is kept and applied again whenever
 //! there is something new to apply it to.
 
+use crate::net::body::Bounded as _;
 use super::*;
 use crate::notify::NotifyLevel;
 use crate::runtime::{DiscordChannelNotify, DiscordMute};
@@ -129,7 +130,7 @@ pub async fn set_level(state: &AppState, account_id: &str, buffer_id: &str, leve
     // The account's settings as they now are. The gateway says the same a
     // moment later; taking it here as well is what makes the change show
     // without waiting on that.
-    if let Ok(now) = response.json::<Value>().await {
+    if let Ok(now) = response.read_json::<Value>().await {
         note_settings(state, account_id, &now);
     }
     // And judged by what Discord says, not by what was asked: a 200 with the

@@ -5,6 +5,7 @@
 //! as it stays up. This module owns the socket, the heartbeat, the resume,
 //! and the dispatch table that decides what each event means.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 pub(super) const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream";
@@ -457,7 +458,7 @@ async fn unknown_dm(state: &AppState, config: &DiscordAccountConfig, channel_id:
     if !resp.status().is_success() {
         return;
     }
-    let Ok(channel) = resp.json::<Value>().await else { return };
+    let Ok(channel) = resp.read_json::<Value>().await else { return };
     // 1 is a direct message and 3 a group.
     if matches!(channel["type"].as_i64(), Some(1) | Some(3)) {
         register_dm_channel(state, &config.account_id(), &channel, channel_map, &HashMap::new());
@@ -907,7 +908,7 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                         if !replaying {
                             state.runtime.set_conn_state(state, &account_id, ConnState::Connected, None);
                         }
-                        tracing::info!("discord[{account_id}]: ready as {username}{}", if replaying { " (from the last run)" } else { "" });
+                        tracing::info!("discord[{account_id}]: ready{}", if replaying { " (from the last run)" } else { "" });
 
                         // For an account in relatively few guilds, READY's own
                         // `guilds` array already carries full guild objects
@@ -937,6 +938,8 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                                 }
                             }
                         }
+                        // The order and folders the account keeps them in.
+                        super::folders::note_ready(state, &account_id, d);
                         if !replaying && !guild_context.is_empty() {
                             next_poll = tokio::time::Instant::now() + poller.next_delay(guild_context.len());
                         }
@@ -961,7 +964,7 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                         } else {
                             match http_client_for(&config.token).get(format!("{API_BASE}/users/@me/channels")).header("Authorization", &config.token).send_paced().await {
                                 Ok(resp) => {
-                                    let body = resp.text().await.unwrap_or_default();
+                                    let body = resp.read_text().await.unwrap_or_default();
                                     match serde_json::from_str::<Vec<Value>>(&body) {
                                         Ok(channels) => Some(channels),
                                         Err(e) => {
@@ -1049,14 +1052,14 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                             _ => vec![d.clone()],
                         };
                         // A rename is a new name, and a buffer's identity is
-                        // its name - so the old one goes first or both would
-                        // sit in the list.
+                        // its name - so the old one becomes the new one, or
+                        // both would sit in the list.
                         if t == "THREAD_UPDATE" {
                             if let Some(id) = d["id"].as_str() {
                                 if let Some((old_name, _)) = channel_map.get(id).cloned() {
                                     let renamed = d["name"].as_str().map(|n| format!("{}/#{n}", guild["name"].as_str().unwrap_or("guild")));
-                                    if renamed.as_deref() != Some(old_name.as_str()) {
-                                        state.runtime.remove_buffer(state, &crate::model::buffer_id(&account_id, &old_name));
+                                    if let Some(name) = renamed.filter(|n| *n != old_name) {
+                                        super::guilds::rename_channel(state, &account_id, id, &old_name, &name);
                                         channel_map.remove(id);
                                     }
                                 }
@@ -1095,10 +1098,9 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                                 upsert_guild_channel(guild, d.clone());
                                 let updated = guild.clone();
                                 persist.channel_upsert(guild_id, d);
-                                // A rename has to drop the old buffer first:
-                                // the buffer's identity is its name, so the
-                                // new one would otherwise appear alongside
-                                // the old rather than replace it.
+                                // A rename moves the conversation, below, as
+                                // its guild is registered again: its identity
+                                // is its name.
                                 if let Some((old_name, _)) = channel_map.get(channel_id).cloned() {
                                     let new_name = d["name"].as_str().map(|n| format!("{}/#{n}", updated["name"].as_str().unwrap_or("guild")));
                                     if new_name.as_deref() == Some(old_name.as_str()) {
@@ -1118,16 +1120,10 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                                         if !structure_changed {
                                             continue;
                                         }
-                                    } else {
-                                        state.runtime.remove_buffer(state, &crate::model::buffer_id(&account_id, &old_name));
-                                        channel_map.remove(channel_id);
                                     }
                                 }
                                 let visible = register_guild_channels(state, config, &updated, channel_map).await;
                                 prune_guild_buffers(state, &account_id, guild_id, &visible, channel_map);
-                                if matches!(d["type"].as_i64(), Some(2) | Some(13)) {
-                                    announce_voice_membership(state, &account_id, Some(guild_id), Some(channel_id));
-                                }
                                 // A channel made while connected inherits its
                                 // guild's mute, which is already known - so
                                 // it arrives quiet rather than becoming quiet
@@ -1263,7 +1259,6 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                                     let updated = guild.clone();
                                     state.runtime.set_discord_stage_topic(&account_id, channel_id, None);
                                     register_guild_channels(state, config, &updated, channel_map).await;
-                                    announce_voice_membership(state, &account_id, Some(guild_id), Some(channel_id));
                                 }
                             }
                         }
@@ -1335,6 +1330,7 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                             state.runtime.remove_buffer(state, &buffer_id);
                         }
                         state.runtime.remove_buffer_group(state, &guild_group_id(&account_id, guild_id));
+                        super::folders::place(state, &account_id);
                     }
                     "MESSAGE_CREATE" => {
                         let channel_id = d["channel_id"].as_str().unwrap_or_default();
@@ -1358,7 +1354,7 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                         let attachments = all_attachments(d);
                         let body = extract_body(d).unwrap_or_default();
                         if is_empty_message(&body, &embeds, &attachments) {
-                            tracing::info!("discord[{account_id}]: a message in {buffer_name} was dropped - it has nothing to show (type {})", d["type"]);
+                            tracing::info!("discord[{account_id}]: a message in {channel_id} was dropped - it has nothing to show (type {})", d["type"]);
                             continue;
                         }
                         let body = resolve_mentions(&body, d, &config.user_id, config.display_name.as_deref());
@@ -1634,6 +1630,19 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                         mutes::note_settings(state, &account_id, d);
                     }
 
+                    // The account's settings, changed in another client: read for the order and folders of its servers.
+                    // Kept for a resume, which does not send READY again.
+                    "USER_SETTINGS_PROTO_UPDATE" => {
+                        if let Some(list) = super::folders::proto_updated(state, &account_id, d) {
+                            persist.folders(list);
+                        }
+                    }
+                    "USER_SETTINGS_UPDATE" => {
+                        if let Some(list) = super::folders::json_updated(state, &account_id, d) {
+                            persist.folders(list);
+                        }
+                    }
+
                     // Not a reason to ask for the list again: the list is subscribed to, and Discord sends what changes in
                     // it. Asking at every join and leave of a busy server was a request for what was already coming.
                     "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE" => {}
@@ -1763,7 +1772,8 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                     // before being answered produces exactly that and no
                     // CALL_DELETE at all.
                     "CALL_CREATE" | "CALL_UPDATE" => {
-                        tracing::info!("discord[{account_id}]: {t} {}", brief(d));
+                        tracing::info!("discord[{account_id}]: {t}");
+                        tracing::debug!("discord[{account_id}]: {t} {}", brief(d));
                         let Some(channel_id) = d["channel_id"].as_str() else { continue };
                         let ringing = d["ringing"]
                             .as_array()
@@ -1845,7 +1855,8 @@ pub(super) async fn run_gateway(state: &AppState, config: &DiscordAccountConfig,
                     // usually watching for.
                     other => {
                         if other.starts_with("STREAM_") || other.starts_with("CALL_") || other.starts_with("VOICE_") {
-                            tracing::info!("discord[{account_id}]: {other} (not handled here) {}", brief(d));
+                            tracing::info!("discord[{account_id}]: {other} (not handled here)");
+                            tracing::debug!("discord[{account_id}]: {other} {}", brief(d));
                         } else {
                             tracing::debug!("discord[{account_id}]: {other} (not handled here)");
                         }

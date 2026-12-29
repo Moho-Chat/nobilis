@@ -95,6 +95,14 @@ pub fn transient_dir() -> PathBuf {
     dir
 }
 
+/// How much of a file is taken into a cache: a picture that stands for somebody is a small thing, whatever the server
+/// sends, and a file somebody shared may be a large one.
+pub fn limit_for(path: &Path) -> crate::net::body::Limit {
+    let folder = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+    let group = CACHES.iter().find(|c| c.dir == folder).map(|c| c.group);
+    if group == Some("media") { crate::net::body::FILE } else { crate::net::body::PICTURE }
+}
+
 static STORE: OnceLock<Arc<Store>> = OnceLock::new();
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -106,10 +114,12 @@ pub fn init(store: Arc<Store>, data_dir: PathBuf) {
     let _ = DATA_DIR.set(data_dir);
 }
 
-/// Notes where a cached file came from, when its name cannot say.
+/// Notes where a cached file came from, when its name cannot say. `source["account"]` is the account it was fetched
+/// with, where it was fetched with one: what is noted goes when that account is removed.
 pub fn record(path: &Path, source: Value) {
     if let Some(store) = STORE.get() {
-        if let Err(e) = store.record_media_source(&path.to_string_lossy(), &source) {
+        let account = source["account"].as_str().unwrap_or_default().to_string();
+        if let Err(e) = store.record_media_source(&path.to_string_lossy(), &source, &account) {
             tracing::debug!("media cache: recording where {} came from: {e}", path.display());
         }
     }
@@ -181,7 +191,8 @@ pub async fn usage() -> Value {
 pub async fn clear(state: &AppState, group: &str) -> Result<()> {
     if group == "history" {
         let store = state.store.clone();
-        let removed = tokio::task::spawn_blocking(move || store.clear_history()).await??;
+        let not_history: Vec<PathBuf> = CACHES.iter().filter(|c| c.group != "media").map(|c| dir(c.dir)).collect();
+        let removed = tokio::task::spawn_blocking(move || store.clear_history(&not_history)).await??;
         tracing::info!("scrollback: cleared {removed} message(s) on request");
         state.events.emit("historyCleared", json!({}));
         return Ok(());
@@ -202,6 +213,37 @@ pub async fn clear(state: &AppState, group: &str) -> Result<()> {
     Ok(())
 }
 
+/// Files that arrived straight from somebody and are kept nowhere else, so they are no cache: not swept, and not fetched
+/// again.
+const RECEIVED: &str = "xmpp-files";
+
+/// The path, when it names a file directly in one of the daemon's own folders.
+pub fn own_file(raw: &str) -> Option<PathBuf> {
+    own_file_in(&root(), raw)
+}
+
+fn own_file_in(root: &Path, raw: &str) -> Option<PathBuf> {
+    if let Ok((_, path)) = cache_for(root, raw) {
+        return Some(path);
+    }
+    let path = Path::new(raw.strip_prefix("file://").unwrap_or(raw));
+    crate::files::in_folder(&root.join(RECEIVED), path.file_name()?.to_str()?).filter(|here| here == path)
+}
+
+/// Where a file scrollback names by an ending the caches no longer keep goes now, if it is one of those.
+///
+/// A cache is not somewhere a file should be runnable from, so only pictures, sound and video keep their endings; the
+/// rest are `.bin`, and what they are called is on the attachment. One still here under its old name is used from there.
+pub fn kept_as(path: &Path) -> Option<PathBuf> {
+    // Matrix's files are named by server and id and end in nothing.
+    if path.parent()?.file_name()? == "matrix-media" {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let now = crate::files::current_name(name);
+    (now != name).then(|| path.with_file_name(now))
+}
+
 /// Fetches a cached file again, after it expired or was cleared.
 ///
 /// `buffer_id` and `message_id` are the message that names it, where the
@@ -210,7 +252,16 @@ pub async fn clear(state: &AppState, group: &str) -> Result<()> {
 /// which is usually the same path and is not always - an avatar comes back
 /// named after what its bytes turned out to be.
 pub async fn restore(state: &AppState, path: &str, buffer_id: Option<&str>, message_id: Option<&str>) -> Result<String> {
-    let (cache, path) = cache_for(&root(), path)?;
+    let (cache, mut path) = cache_for(&root(), path)?;
+    if let Some(now) = kept_as(&path) {
+        if now.exists() {
+            return Ok(format!("file://{}", now.display()));
+        }
+        if let (None, Some(from)) = (source(&now), source(&path)) {
+            record(&now, from);
+        }
+        path = now;
+    }
     let account_hint = buffer_id.and_then(|b| state.runtime.get_buffer(b)).map(|b| b.account_id);
 
     let restored = match cache.dir {
@@ -227,7 +278,7 @@ pub async fn restore(state: &AppState, path: &str, buffer_id: Option<&str>, mess
         "telegram-media" | "telegram-avatars" => match crate::backend::telegram::media::restore_cached(state, &path).await {
             Ok(path) => path,
             Err(e) => {
-                tracing::warn!("telegram: fetching {} again: {e:#}", path.display());
+                tracing::warn!("telegram: fetching a file again: {e:#}");
                 return Err(e);
             }
         },
@@ -277,7 +328,12 @@ mod tests {
         assert_eq!(cache.dir, "matrix-media");
         assert_eq!(path, root.join("matrix-media/a.org_xyz.png"));
 
+        assert!(own_file_in(root, "file:///home/someone/.cache/nobilis/xmpp-files/0a1b.png").is_some());
+        assert!(own_file_in(root, "file:///home/someone/.cache/nobilis/slack-media/0a1b.png").is_some());
         for refused in [
+            "/home/someone/.cache/nobilis/xmpp-files/../x",
+            "/home/someone/.cache/nobilis/signal-media/viewonce/a.jpg",
+            "//elsewhere/share/slack-media/a.png",
             "/etc/passwd",
             "/home/someone/.cache/nobilis/accounts.toml",
             "/home/someone/.cache/nobilis/matrix-media/../../x",
@@ -286,7 +342,29 @@ mod tests {
             "/home/someone/.cache/nobilis/not-a-cache/a.png",
         ] {
             assert!(cache_for(root, refused).is_err(), "{refused} should be refused");
+            assert!(own_file_in(root, refused).is_none(), "{refused} is not one of ours");
         }
+    }
+
+    /// Finding D4: what scrollback named before is still found, under a name nothing runs.
+    #[test]
+    fn an_old_name_is_fetched_again_under_one_nothing_runs() {
+        let slack = dir("slack-media");
+        assert_eq!(kept_as(&slack.join("0123456789abcdef.exe")), Some(slack.join("0123456789abcdef.bin")));
+        assert_eq!(kept_as(&slack.join("0123456789abcdef.pdf")), Some(slack.join("0123456789abcdef.bin")));
+        for same in ["0123456789abcdef.png", "0123456789abcdef.bin", "0123456789abcdef.mp4"] {
+            assert_eq!(kept_as(&slack.join(same)), None, "{same}");
+        }
+        assert_eq!(kept_as(&dir("matrix-media").join("example.org")), None);
+        assert_eq!(kept_as(&dir("telegram-media").join("tg_1_n5_2_full.docx")), Some(dir("telegram-media").join("tg_1_n5_2_full.bin")));
+    }
+
+    #[test]
+    fn a_picture_of_somebody_is_held_to_less_than_a_file_they_share() {
+        assert_eq!(limit_for(&dir("stoat-avatars").join("a.png")), crate::net::body::PICTURE);
+        assert_eq!(limit_for(&dir("kick-emotes").join("a.gif")), crate::net::body::PICTURE);
+        assert_eq!(limit_for(&dir("stoat-media").join("a.mp4")), crate::net::body::FILE);
+        assert_eq!(limit_for(Path::new("/elsewhere/a")), crate::net::body::PICTURE);
     }
 
     #[test]

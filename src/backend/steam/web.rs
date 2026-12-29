@@ -22,6 +22,7 @@
 //! start, read out of the client: a file Steam will not take is refused here
 //! with the same words, rather than after the upload.
 
+use crate::net::body::Bounded as _;
 use super::link::Link;
 use super::proto::{GenerateAccessTokenRequest, GenerateAccessTokenResponse};
 use crate::upload::{Phase, Progress};
@@ -332,7 +333,7 @@ pub async fn aliases(link: &Link, key: &str, steamid: u64, refresh_token: &str, 
         .await
         .map_err(|e| format!("could not reach Steam's website: {e}"))?;
     let status = response.status();
-    let raw = response.bytes().await.map_err(|e| e.to_string())?;
+    let raw = response.read_bytes(crate::net::body::ANSWER).await.map_err(|e| e.to_string())?;
     if !status.is_success() {
         return Err(explain(status, &serde_json::from_str(&plain(&raw)).unwrap_or_default()));
     }
@@ -368,7 +369,7 @@ async fn site_coded(http: &reqwest::Client, cookie: &str, url: &str, form: reqwe
         .await
         .map_err(|e| (None, format!("could not reach Steam's website: {e}")))?;
     let status = response.status();
-    let raw = response.bytes().await.unwrap_or_default();
+    let raw = response.read_bytes(crate::net::body::ANSWER).await.unwrap_or_default();
     let text = plain(&raw);
     let answer: Answer = serde_json::from_str(&text).unwrap_or_default();
     // Never the body: it carries the signed address the file is sent to.

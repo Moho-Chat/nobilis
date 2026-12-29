@@ -12,6 +12,7 @@
 //! Answers are kept for a few minutes. Opening the picker twice, or typing a
 //! word and deleting it, is not a reason to ask again.
 
+use crate::net::body::Bounded as _;
 use super::*;
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -59,23 +60,32 @@ pub(super) fn parse_gifs(answer: &Value) -> Value {
     json!({ "gifs": gifs, "categories": categories })
 }
 
-/// What is trending, or what matches `query`.
-pub async fn list_gifs(state: &AppState, query: &str) -> Result<Value> {
+/// What is trending, or what matches `query`, using one explicit connected Discord account (D19).
+pub async fn list_gifs(state: &AppState, account_id: &str, query: &str) -> Result<Value> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        bail!("listGifs requires \"accountId\"");
+    }
+    let config = state
+        .accounts
+        .get_discord(account_id)
+        .context("that Discord account was not found")?;
+    if state.accounts.is_disconnected(account_id)
+        || state.runtime.conn_state(account_id) != Some(ConnState::Connected)
+    {
+        bail!("that Discord account is not connected");
+    }
+    crate::net::route::router().mark(&config.token, config.use_tor);
+
     let query = query.trim();
-    let key = query.to_lowercase();
-    let ttl = if key.is_empty() { TRENDING_FOR } else { SEARCH_FOR };
+    let key = format!("{account_id}\0{}", query.to_lowercase());
+    let ttl = if query.is_empty() { TRENDING_FOR } else { SEARCH_FOR };
     if let Some((at, answer)) = CACHE.lock().unwrap().get(&key) {
         if at.elapsed() < ttl {
             return Ok(answer.clone());
         }
     }
 
-    let config = state
-        .accounts
-        .all_discord()
-        .into_iter()
-        .next()
-        .context("GIFs are found through a Discord account, and none is set up")?;
     let mut url = url::Url::parse(&format!("{API_BASE}/gifs/{}", if query.is_empty() { "trending" } else { "search" })).context("building the GIF request")?;
     {
         let mut pairs = url.query_pairs_mut();
@@ -92,10 +102,10 @@ pub async fn list_gifs(state: &AppState, query: &str) -> Result<Value> {
         .context("asking Discord for GIFs")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "asking Discord for GIFs"));
     }
-    let answer: Value = resp.json().await.context("reading Discord's GIFs")?;
+    let answer: Value = resp.read_json().await.context("reading Discord's GIFs")?;
     let parsed = parse_gifs(&answer);
 
     let mut cache = CACHE.lock().unwrap();
@@ -160,5 +170,37 @@ mod tests {
         let out = parse_gifs(&json!({ "message": "nope" }));
         assert!(out["gifs"].as_array().unwrap().is_empty());
         assert!(out["categories"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refuses_missing_or_disconnected_discord_account() {
+        let state = crate::backend::kick::testkit::simulated_daemon("gifpicker-d19");
+        let live = crate::accounts::DiscordAccountConfig {
+            user_id: "100".into(),
+            username: "live".into(),
+            token: "live-tok".into(),
+            ..Default::default()
+        };
+        let off = crate::accounts::DiscordAccountConfig {
+            user_id: "200".into(),
+            username: "off".into(),
+            token: "off-tok".into(),
+            use_tor: true,
+            ..Default::default()
+        };
+        state.accounts.add_discord(live.clone()).unwrap();
+        state.accounts.add_discord(off.clone()).unwrap();
+        state.accounts.set_disconnected(&off.account_id(), true).unwrap();
+        state.runtime.set_conn_state(&state, &live.account_id(), ConnState::Connected, None);
+
+        // Empty account id is refused even though a connected Discord account exists.
+        assert!(list_gifs(&state, "", "cat").await.is_err());
+        // Disconnected account is refused even when another Discord account is connected.
+        assert!(list_gifs(&state, &off.account_id(), "cat").await.is_err());
+        // Unknown account id is refused.
+        assert!(list_gifs(&state, "discord:999", "cat").await.is_err());
+        // Stored account whose connection is not up is refused.
+        state.runtime.set_conn_state(&state, &live.account_id(), ConnState::Disconnected, None);
+        assert!(list_gifs(&state, &live.account_id(), "cat").await.is_err());
     }
 }

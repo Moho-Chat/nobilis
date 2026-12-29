@@ -4,6 +4,7 @@
 //! E2EE enablement, OAuth/SSO providers, file upload limits, Teams, Matrix Federation,
 //! read receipts, OTR, and video conferencing flags.
 
+use crate::net::body::Bounded as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -248,7 +249,7 @@ pub async fn discover(route_key: &str, raw_server_url: &str) -> anyhow::Result<S
         anyhow::bail!("Rocket.Chat /api/info returned HTTP {}", info_resp.status().as_u16());
     }
     let info_json: Value = info_resp
-        .json()
+        .read_json()
         .await
         .map_err(|e| anyhow::anyhow!("invalid JSON from /api/info: {e}"))?;
 
@@ -259,7 +260,7 @@ pub async fn discover(route_key: &str, raw_server_url: &str) -> anyhow::Result<S
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.unwrap_or(Value::Null),
+        Ok(resp) if resp.status().is_success() => resp.read_json::<Value>().await.unwrap_or(Value::Null),
         _ => Value::Null,
     };
 

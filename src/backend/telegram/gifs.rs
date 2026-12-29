@@ -91,7 +91,7 @@ pub(super) fn wrapper(doc: &tl::types::Document) -> Document {
 /// A listed document as the picker's cell: its files named in the cache, fetched when drawn.
 fn entry(account: i64, doc: &tl::types::Document) -> Value {
     let (w, h) = dimensions(doc);
-    let full = format!("file://{}", crate::media_cache::dir(MEDIA).join(name(account, doc.id, false, &extension_of(None, Some(&doc.mime_type)))).display());
+    let full = format!("file://{}", crate::media_cache::dir(MEDIA).join(name(account, doc.id, false, extension_of(None, Some(&doc.mime_type)))).display());
     let thumb = format!("file://{}", crate::media_cache::dir(MEDIA).join(name(account, doc.id, true, "jpg")).display());
     json!({ "id": doc.id.to_string(), "title": title_of(doc), "url": "", "src": full, "gifSrc": full, "preview": thumb, "width": w, "height": h })
 }

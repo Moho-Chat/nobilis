@@ -8,6 +8,7 @@
 //! The pin list belongs here for the same reason: a pin is a message, and
 //! what a pinned one needs is a way to describe itself in a list.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// The messages a channel has pinned, as this client's own message shape.
@@ -28,10 +29,10 @@ pub async fn list_pinned(state: &AppState, account_id: &str, buffer_id: &str) ->
         .context("reading the pins")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "reading the pins"));
     }
-    let messages: Vec<Value> = resp.json().await.context("reading the pins")?;
+    let messages: Vec<Value> = resp.read_json().await.context("reading the pins")?;
 
     // Discord returns newest first, which is the order a pin list is read in:
     // the thing pinned most recently is the thing being talked about now.
@@ -99,7 +100,7 @@ pub async fn set_pinned(state: &AppState, account_id: &str, buffer_id: &str, mes
     let resp = request.header("Authorization", &cfg.token).send_paced().await.context(doing)?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, doing));
     }
     // Read back, so the header's count and the menu's wording agree with what
@@ -622,7 +623,7 @@ pub async fn name_forward(state: &AppState, account_id: &str, buffer_id: &str, m
     if !resp.status().is_success() {
         return;
     }
-    let Ok(found) = resp.json::<Value>().await else { return };
+    let Ok(found) = resp.read_json::<Value>().await else { return };
     let original = found
         .as_array()
         .into_iter()
@@ -763,7 +764,7 @@ fn ordinary_embeds(d: &Value) -> Vec<Embed> {
             // its content somewhere this does not read looks. Logged whole, so
             // what Discord actually sent is on record rather than guessed at.
             if description.is_none() && fields.is_empty() && embed["image"].is_null() && embed["thumbnail"].is_null() {
-                tracing::info!("discord: an embed with only a title, as sent: {embed}");
+                tracing::debug!("discord: an embed with only a title, as sent: {embed}");
             }
             Some(Embed {
                 title,
@@ -1728,10 +1729,10 @@ pub async fn list_reactors(state: &AppState, account_id: &str, buffer_id: &str, 
         .context("reading who reacted")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "reading who reacted"));
     }
-    let people: Vec<Value> = resp.json().await.context("reading who reacted")?;
+    let people: Vec<Value> = resp.read_json().await.context("reading who reacted")?;
     let users: Vec<Value> = people
         .iter()
         .filter_map(|u| {
@@ -1792,7 +1793,7 @@ pub async fn reread_embeds(state: &AppState, buffer_id: &str) -> Result<usize> {
     if !resp.status().is_success() {
         bail!("Discord refused the request ({})", resp.status());
     }
-    let messages: Vec<Value> = resp.json().await.context("reading the conversation")?;
+    let messages: Vec<Value> = resp.read_json().await.context("reading the conversation")?;
     let mut updated = 0;
     for msg in &messages {
         let Some(msg_id) = msg["id"].as_str() else { continue };
@@ -1800,7 +1801,7 @@ pub async fn reread_embeds(state: &AppState, buffer_id: &str) -> Result<usize> {
         let fresh = extract_embeds(msg);
         let thin = |e: &model::Embed| e.description.is_none() && e.fields.is_empty();
         if !stored.embeds.is_empty() && stored.embeds.iter().all(thin) {
-            tracing::info!(
+            tracing::debug!(
                 "discord: a message whose card was only a title, whole: embeds={} components={} flags={} type={}",
                 msg["embeds"],
                 msg["components"],

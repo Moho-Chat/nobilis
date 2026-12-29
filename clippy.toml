@@ -1,0 +1,8 @@
+# What a server sends is read up to a limit, never whole: see src/net/body.rs.
+disallowed-methods = [
+    { path = "reqwest::Response::bytes", reason = "it has no limit: use net::body::Bounded's read_bytes, or read_to_file" },
+    { path = "reqwest::Response::text", reason = "it has no limit: use net::body::Bounded's read_text" },
+    { path = "reqwest::Response::json", reason = "it has no limit: use net::body::Bounded's read_json" },
+    { path = "reqwest::Response::chunk", reason = "nothing counts what it reads: use net::body::Bounded" },
+    { path = "reqwest::Response::bytes_stream", reason = "nothing counts what it reads: use net::body::Bounded" },
+]

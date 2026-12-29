@@ -64,19 +64,19 @@ enum Way {
     Token(String),
 }
 
-pub fn start(state: AppState, login_id: String, instance: String, login: String, password: String) {
-    begin(state, login_id, instance, Way::Password { login, password });
+pub fn start(state: AppState, login_id: String, instance: String, login: String, password: String, route: crate::net::route::SignInRoute) {
+    begin(state, login_id, instance, Way::Password { login, password }, route);
 }
 
-pub fn start_token(state: AppState, login_id: String, instance: String, token: String) {
-    begin(state, login_id, instance, Way::Token(token));
+pub fn start_token(state: AppState, login_id: String, instance: String, token: String, route: crate::net::route::SignInRoute) {
+    begin(state, login_id, instance, Way::Token(token), route);
 }
 
-fn begin(state: AppState, login_id: String, instance: String, way: Way) {
+fn begin(state: AppState, login_id: String, instance: String, way: Way, route: crate::net::route::SignInRoute) {
     let (tx, rx) = mpsc::unbounded_channel();
     waiting().lock().unwrap().insert(login_id.clone(), tx);
     tokio::spawn(async move {
-        let outcome = flow(&state, &login_id, &instance, way, rx).await;
+        let outcome = flow(&state, &login_id, &instance, way, route, rx).await;
         waiting().lock().unwrap().remove(&login_id);
         match outcome {
             Ok(Some(saved)) => {
@@ -111,16 +111,13 @@ fn closed(login_id: &str) -> bool {
     !waiting().lock().unwrap().contains_key(login_id)
 }
 
-async fn flow(state: &AppState, login_id: &str, typed: &str, way: Way, mut rx: mpsc::UnboundedReceiver<Answer>) -> Result<Option<FluxerAccountConfig>> {
+async fn flow(state: &AppState, login_id: &str, typed: &str, way: Way, route: crate::net::route::SignInRoute, mut rx: mpsc::UnboundedReceiver<Answer>) -> Result<Option<FluxerAccountConfig>> {
     let origin = discovery::normalize_origin(typed).ok_or_else(|| anyhow!("that does not look like the address of a Fluxer instance"))?;
     status(state, login_id, "Reaching the instance");
-    let key = crate::net::route::pending_key("fluxer");
-    let router = crate::net::route::router();
-    if router.routed(&key) {
-        router.ready(|msg| status(state, login_id, msg)).await.map_err(|e| anyhow!("starting Tor or reaching the proxy: {e:#}"))?;
-    }
-    let instance = discovery::fetch(&key, &origin).await?;
-    let anonymous = Api::new(&key, &instance.api, None);
+    route.prepare(|msg| status(state, login_id, msg)).await.map_err(|e| anyhow!("starting Tor or reaching the proxy: {e:#}"))?;
+    let key = route.key();
+    let instance = discovery::fetch(key, &origin).await?;
+    let anonymous = Api::new(key, &instance.api, None);
     let made_here = !matches!(way, Way::Token(_));
     let token = match way {
         Way::Token(token) => token.trim().trim_start_matches("Bearer ").to_string(),
@@ -139,13 +136,13 @@ async fn flow(state: &AppState, login_id: &str, typed: &str, way: Way, mut rx: m
         bail!("there is no token");
     }
     // Who it is, which is also the proof the token is good.
-    let session = Api::new(&key, &instance.api, Some(token.clone()));
+    let session = Api::new(key, &instance.api, Some(token.clone()));
     let me = session.get("/users/@me", &[]).await.map_err(|e| match e {
         ApiError::Unauthorized => anyhow!("Fluxer did not accept that token"),
         other => anyhow!("{other}"),
     })?;
     let user_id = me["id"].as_str().ok_or_else(|| anyhow!("Fluxer did not say who this is"))?.to_string();
-    let config = FluxerAccountConfig { instance: origin, user_id, username: username_of(&me, &instance), token, made_here, use_tor: crate::net::route::router().wanted(&key), ..Default::default() };
+    let config = FluxerAccountConfig { instance: origin, user_id, username: username_of(&me, &instance), token, made_here, use_tor: route.use_tor(), ..Default::default() };
     Ok(Some(state.accounts.add_fluxer(config)?))
 }
 

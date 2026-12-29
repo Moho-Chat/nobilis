@@ -19,6 +19,7 @@
 //! round 1; what the answers look like is from the docs
 //! (dev.twitch.tv/docs/authentication) and from watching them.
 
+use crate::net::body::Bounded as _;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
@@ -163,7 +164,7 @@ async fn post_form(http: &reqwest::Client, url: &str, pairs: &[(&str, &str)]) ->
         .with_context(|| format!("reaching Twitch at {url}"))?;
     let status = res.status().as_u16();
     // An error answer is JSON too, and says why; one that is not is read as nothing.
-    let body = res.json::<serde_json::Value>().await.unwrap_or(serde_json::Value::Null);
+    let body = res.read_json::<serde_json::Value>().await.unwrap_or(serde_json::Value::Null);
     Ok((status, body))
 }
 
@@ -241,7 +242,7 @@ pub async fn validate(http: &reqwest::Client, root: &str, access_token: &str) ->
         .await
         .context("reaching Twitch to check a sign-in")?;
     match res.status().as_u16() {
-        200 => Ok(Some(res.json().await.context("reading who the token belongs to")?)),
+        200 => Ok(Some(res.read_json().await.context("reading who the token belongs to")?)),
         401 => Ok(None),
         other => bail!("Twitch answered {other} when checking a sign-in"),
     }

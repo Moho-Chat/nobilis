@@ -1,6 +1,6 @@
 [package]
 name = "nobilis"
-version = "1.7.1"
+version = "1.7.2"
 edition = "2021"
 description = "Chat daemon: IRC, Discord, Sneedchat and Matrix behind one unified JSON model over a Unix socket"
 license = "GPL-3.0-or-later"
@@ -18,7 +18,9 @@ socket2 = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs", "signal", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.41", features = ["bundled"] }
+# `functions` and `serialize`: the Signal store seals its values in SQL, and is copied in memory for an account's own
+# file (backend/signal/store/seal.rs).
+rusqlite = { version = "0.41", features = ["bundled", "functions", "serialize"] }
 toml = "0.8"
 fs2 = "0.4"
 tracing = "0.1"
@@ -196,7 +198,7 @@ libc = "0.2"
 
 # DPAPI, which wraps the at-rest vault key on Windows (src/vault.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Threading"] }
 
 [patch.crates-io]
 # DAVE (Discord voice): davey, newest 0.2.0 included, still asks for openmls 0.8 / openmls_rust_crypto 0.5, whose hpke-rs 0.6

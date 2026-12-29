@@ -258,7 +258,7 @@ async fn run_once(
                         }
                         state.runtime.set_rocketchat_handle(account_id, handle.clone());
                         state.runtime.set_conn_state(state, account_id, ConnState::Connected, None);
-                        tracing::info!("rocketchat[{account_id}]: connected as @{own_username} ({} rooms)", snapshot.len());
+                        tracing::info!("rocketchat[{account_id}]: connected ({} rooms)", snapshot.len());
 
                         // Background sync: custom emoji + E2EE keys unlock if passphrase stored + default status
                         let bg_state = state.clone();

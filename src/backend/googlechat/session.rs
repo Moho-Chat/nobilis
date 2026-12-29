@@ -7,6 +7,7 @@
 //! the session goes on (`SIDCC`, and the BrowserChannel's own `COMPASS`), so whatever a response sets is taken up and
 //! the account's copy saved again now and then - a session whose rotations are thrown away dies early.
 
+use crate::net::body::Bounded as _;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -240,7 +241,7 @@ impl Session {
         self.absorb(&response);
         let status = response.status().as_u16();
         let final_host = response.url().host_str().unwrap_or("").to_string();
-        let body = response.text().await.map_err(|e| GcError::Network(e.to_string()))?;
+        let body = response.read_text().await.map_err(|e| GcError::Network(e.to_string()))?;
         // Signed out, a signed-out page sends the browser to the sign-in page rather than answering.
         if final_host == "accounts.google.com" || status == 401 {
             return Err(GcError::SignedOut);
@@ -270,7 +271,7 @@ impl Session {
         self.absorb(&response);
         let status = response.status().as_u16();
         let final_host = response.url().host_str().unwrap_or("").to_string();
-        let body = response.text().await.map_err(|e| GcError::Network(e.to_string()))?;
+        let body = response.read_text().await.map_err(|e| GcError::Network(e.to_string()))?;
         if final_host == "accounts.google.com" || status == 401 {
             return Err(GcError::SignedOut);
         }

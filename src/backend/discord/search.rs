@@ -4,6 +4,7 @@
 //! somebody typed. Dates become snowflakes because that is what the endpoint
 //! takes - an id encodes its own timestamp, so a date range is an id range.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// Everything a Discord search can be narrowed by.
@@ -114,10 +115,10 @@ pub async fn search_messages(
     }
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "searching"));
     }
-    let answer: Value = resp.json().await.context("reading the search results")?;
+    let answer: Value = resp.read_json().await.context("reading the search results")?;
 
     // Every hit comes back with the messages either side of it for context;
     // the hit itself is the one flagged, and the rest are not results.

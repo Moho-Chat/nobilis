@@ -89,20 +89,20 @@ enum Method {
 }
 
 /// Starts a sign-in by email and password. Answers at once; the rest is events.
-pub fn start(state: AppState, login_id: String, instance: String, email: String, password: String) {
-    begin(state, login_id, instance, Method::Password { email, password });
+pub fn start(state: AppState, login_id: String, instance: String, email: String, password: String, route: crate::net::route::SignInRoute) {
+    begin(state, login_id, instance, Method::Password { email, password }, route);
 }
 
 /// Starts a sign-in with a session token the person already has.
-pub fn start_token(state: AppState, login_id: String, instance: String, token: String) {
-    begin(state, login_id, instance, Method::Token(token));
+pub fn start_token(state: AppState, login_id: String, instance: String, token: String, route: crate::net::route::SignInRoute) {
+    begin(state, login_id, instance, Method::Token(token), route);
 }
 
-fn begin(state: AppState, login_id: String, instance: String, method: Method) {
+fn begin(state: AppState, login_id: String, instance: String, method: Method, route: crate::net::route::SignInRoute) {
     let (tx, rx) = mpsc::unbounded_channel();
     waiting().lock().unwrap().insert(login_id.clone(), tx);
     tokio::spawn(async move {
-        let outcome = flow(&state, &login_id, &instance, method, rx).await;
+        let outcome = flow(&state, &login_id, &instance, method, route, rx).await;
         waiting().lock().unwrap().remove(&login_id);
         match outcome {
             Ok(Some(saved)) => {
@@ -133,11 +133,11 @@ async fn answer(rx: &mut mpsc::UnboundedReceiver<Answer>) -> Option<Answer> {
     tokio::time::timeout(PATIENCE, rx.recv()).await.ok().flatten()
 }
 
-async fn flow(state: &AppState, login_id: &str, instance: &str, method: Method, mut rx: mpsc::UnboundedReceiver<Answer>) -> Result<Option<StoatAccountConfig>> {
+async fn flow(state: &AppState, login_id: &str, instance: &str, method: Method, route: crate::net::route::SignInRoute, mut rx: mpsc::UnboundedReceiver<Answer>) -> Result<Option<StoatAccountConfig>> {
     let instance = normalize_instance(instance).ok_or_else(|| anyhow!("that does not look like the address of a Stoat instance"))?;
     status(state, login_id, "Reaching the instance");
-    let key = crate::net::route::pending_key("stoat");
-    let anonymous = Api::new(&key, &instance, None);
+    let key = route.key();
+    let anonymous = Api::new(key, &instance, None);
     api::instance_info(&anonymous).await?;
 
     let (token, session_id) = match &method {
@@ -155,7 +155,7 @@ async fn flow(state: &AppState, login_id: &str, instance: &str, method: Method, 
         }
     };
     // Who it is, which is also the proof the token is good.
-    let session = Api::new(&key, &instance, Some(token.clone()));
+    let session = Api::new(key, &instance, Some(token.clone()));
     let me = session.get("/users/@me", &[]).await.map_err(|e| match e {
         ApiError::Unauthorized => anyhow!("Stoat did not accept that token"),
         other => anyhow!("{other}"),
@@ -167,7 +167,7 @@ async fn flow(state: &AppState, login_id: &str, instance: &str, method: Method, 
         username: format!("{}#{}", me["username"].as_str().unwrap_or(""), me["discriminator"].as_str().unwrap_or("")),
         token,
         session_id,
-        use_tor: crate::net::route::router().wanted(&key),
+        use_tor: route.use_tor(),
         ..Default::default()
     };
     Ok(Some(state.accounts.add_stoat(config)?))

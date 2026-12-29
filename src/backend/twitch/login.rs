@@ -56,17 +56,17 @@ pub fn cancel(login_id: &str) {
 }
 
 /// Starts a sign-in. Answers at once; the rest is events.
-pub fn start(state: AppState, login_id: String) {
-    start_at(state, login_id, auth::ID_ROOT.to_string(), true)
+pub fn start(state: AppState, login_id: String, route: crate::net::route::SignInRoute) {
+    start_at(state, login_id, auth::ID_ROOT.to_string(), true, route)
 }
 
 /// The same against a given server, and with or without starting the
 /// connection once it is done - which is what lets a test do it without one.
-pub fn start_at(state: AppState, login_id: String, root: String, connect: bool) {
+pub fn start_at(state: AppState, login_id: String, root: String, connect: bool, route: crate::net::route::SignInRoute) {
     let stop = Arc::new(Notify::new());
     waiting().lock().unwrap().insert(login_id.clone(), stop.clone());
     tokio::spawn(async move {
-        let outcome = flow(&state, &login_id, &root, stop).await;
+        let outcome = flow(&state, &login_id, &root, stop, route).await;
         waiting().lock().unwrap().remove(&login_id);
         web_tokens().lock().unwrap().remove(&login_id);
         match outcome {
@@ -89,9 +89,9 @@ pub fn start_at(state: AppState, login_id: String, root: String, connect: bool) 
 }
 
 /// The sign-in itself. `None` when it was cancelled.
-pub async fn flow(state: &AppState, login_id: &str, root: &str, stop: Arc<Notify>) -> Result<Option<TwitchAccountConfig>> {
+pub async fn flow(state: &AppState, login_id: &str, root: &str, stop: Arc<Notify>, route: crate::net::route::SignInRoute) -> Result<Option<TwitchAccountConfig>> {
     let status = |detail: &str| state.events.emit("twitchLoginStatus", json!({ "loginId": login_id, "detail": detail }));
-    let http = super::client()?;
+    let http = super::client_routed(route.routed())?;
 
     status("Asking Twitch for a code");
     let code = auth::start(&http, root).await?;
@@ -146,10 +146,12 @@ pub async fn flow(state: &AppState, login_id: &str, root: &str, stop: Arc<Notify
         // Signing in again keeps the channels that were open: a renewed
         // sign-in is not a reason to forget where the person was.
         followed_synced: existing.as_ref().map(|e| e.followed_synced).unwrap_or(false),
+        autojoin_channels: existing.as_ref().map(|e| e.autojoin_channels.clone()).unwrap_or_default(),
+        notify_live_channels: existing.as_ref().map(|e| e.notify_live_channels.clone()).unwrap_or_default(),
         channels: existing.map(|e| e.channels).unwrap_or_default(),
         web_token: String::new(),
         anonymous: false,
-        use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("twitch")),
+        use_tor: route.use_tor(),
         // Never strict at sign-in; the account store keeps an existing
         // account's strict routing across a sign-in.
         strict_route: false,
@@ -220,7 +222,7 @@ mod tests {
         let state = testkit::simulated_daemon("twitch-login");
         let mut events = state.events.subscribe();
         let root = twitch(1).await;
-        start_at(state.clone(), "login-1".into(), root, false);
+        start_at(state.clone(), "login-1".into(), root, false, crate::net::route::SignInRoute::capture("twitch", false, false));
 
         let code = next_event(&mut events, "twitchLoginCode").await;
         assert_eq!(code["userCode"], "WXYZ1234");
@@ -241,7 +243,7 @@ mod tests {
         let state = testkit::simulated_daemon("twitch-login-cancel");
         let mut events = state.events.subscribe();
         let root = twitch(1000).await;
-        start_at(state.clone(), "login-2".into(), root, false);
+        start_at(state.clone(), "login-2".into(), root, false, crate::net::route::SignInRoute::capture("twitch", false, false));
         next_event(&mut events, "twitchLoginCode").await;
         cancel("login-2");
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -253,7 +255,7 @@ mod tests {
     async fn an_unreachable_twitch_is_said_by_the_form() {
         let state = testkit::simulated_daemon("twitch-login-down");
         let mut events = state.events.subscribe();
-        start_at(state.clone(), "login-3".into(), "http://127.0.0.1:9".into(), false);
+        start_at(state.clone(), "login-3".into(), "http://127.0.0.1:9".into(), false, crate::net::route::SignInRoute::capture("twitch", false, false));
         let result = next_event(&mut events, "twitchLoginResult").await;
         assert_eq!(result["success"], false);
         assert!(result["error"].as_str().unwrap().to_lowercase().contains("twitch"), "{result}");
@@ -264,7 +266,7 @@ mod tests {
         let state = testkit::simulated_daemon("twitch-login-web");
         let mut events = state.events.subscribe();
         let root = twitch(1).await;
-        start_at(state.clone(), "login-4".into(), root, false);
+        start_at(state.clone(), "login-4".into(), root, false, crate::net::route::SignInRoute::capture("twitch", false, false));
         next_event(&mut events, "twitchLoginCode").await;
         assert!(set_web_token("login-4", "  web-session  "));
         assert!(!set_web_token("nobody", "x"), "a sign-in that is not waiting takes nothing");

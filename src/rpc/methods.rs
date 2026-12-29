@@ -28,6 +28,22 @@ fn kick_credential(state: &AppState, account_id: &str) -> std::result::Result<(r
     Ok((http, token))
 }
 
+/// The account and server a server's settings are about: its rail entry, `groupId` ("<account>|guild:<server>", and
+/// "<account>|server:<server>" on Stoat).
+///
+/// Not a conversation in it. Conversations are called after their channel and their server, so renaming either from
+/// that very window takes away the conversation it asked by. An older window still names one, `bufferId`.
+pub(crate) fn server_asked_about(state: &AppState, params: &Value) -> Option<(String, String)> {
+    let of = |group: &str| {
+        let (account, server) = group.split_once(if group.starts_with("stoat:") { "|server:" } else { "|guild:" })?;
+        (!account.is_empty() && !server.is_empty()).then(|| (account.to_string(), server.to_string()))
+    };
+    match p_str_opt(params, "groupId") {
+        Some(group) => of(group),
+        None => of(state.runtime.get_buffer(p_str_opt(params, "bufferId")?)?.group_id.as_deref()?),
+    }
+}
+
 /// Stops somebody's messages arriving, on whichever service they are on.
 ///
 /// One place rather than two, because the menu entry and the typed command
@@ -177,25 +193,23 @@ fn reconnect_routed(state: &AppState) {
     }
 }
 
-/// The service an account-creating request belongs to.
-fn adding_service(method: &str) -> Option<&'static str> {
-    match method {
-        "addDiscordAccount" | "addDiscordAccountToken" => Some("discord"),
-        "addMatrixAccount" | "addMatrixAccountDeviceCode" | "matrixAuthMetadata" | "registerMatrixAccount"
-        | "matrixRegistrationFlows" | "matrixLoginFlows" | "addMatrixAccountSso" | "addMatrixAccountQr" => Some("matrix"),
-        "addKickAccount" => Some("kick"),
-        "addSteamAccount" | "addSteamAccountQr" => Some("steam"),
-        "addTwitchAccount" | "startTwitchLogin" => Some("twitch"),
-        "addTelegramAccount" => Some("telegram"),
-        "addStoatAccount" | "addStoatAccountToken" => Some("stoat"),
-        "addFluxerAccount" | "addFluxerAccountToken" => Some("fluxer"),
-        "addMattermostAccount" | "addMattermostAccountToken" => Some("mattermost"),
-        "addGoogleChatAccount" => Some("googlechat"),
-        "addSlackAccount" => Some("slack"),
-        "addSignalAccount" => Some("signal"),
-        "addXmppAccount" => Some("xmpp"),
-        _ => None,
+/// Captures a per-sign-in routing choice from the request's `useTor` flag and
+/// any existing account's stored route (which is never lowered), then ensures
+/// Tor or the proxy is ready before any network work begins.
+async fn capture_sign_in_route(
+    state: &AppState,
+    service: &str,
+    params: &Value,
+    existing_account_id: Option<&str>,
+) -> Result<crate::net::route::SignInRoute, String> {
+    let requested = p_bool(params, "useTor", false);
+    let existing = existing_account_id.is_some_and(|id| state.accounts.is_routed(id))
+        || p_str_opt(params, "accountId").is_some_and(|id| state.accounts.is_routed(id));
+    let route = crate::net::route::SignInRoute::capture(service, requested, existing);
+    if let Err(e) = route.prepare(|_| {}).await {
+        return Err(format!("couldn't start Tor or reach the proxy: {e:#}"));
     }
+    Ok(route)
 }
 
 pub async fn dispatch(
@@ -204,21 +218,16 @@ pub async fn dispatch(
     params: &Value,
     subscriptions: &super::Subscriptions,
 ) -> (Option<Value>, Option<String>) {
-    // An add form's Tor switch, carried by every request the form makes
-    // before the account exists: the sign-in, and what it asks along the way.
-    // Recorded for the service so those requests are routed, and so the
-    // account they create starts with the same choice. Only when the request
-    // says - a continuation such as a second factor leaves it as it was.
-    if let (Some(service), Some(use_tor)) = (adding_service(method), params.get("useTor").and_then(|v| v.as_bool())) {
-        let router = crate::net::route::router();
-        let key = crate::net::route::pending_key(service);
-        router.mark(&key, use_tor);
-        if router.routed(&key) {
-            if let Err(e) = router.ready(|_| {}).await {
-                return (None, Some(format!("couldn't start Tor or reach the proxy: {e:#}")));
-            }
-        }
-    }
+    dispatch_for_client(state, 0, method, params, subscriptions).await
+}
+
+pub async fn dispatch_for_client(
+    state: &AppState,
+    client_id: u64,
+    method: &str,
+    params: &Value,
+    subscriptions: &super::Subscriptions,
+) -> (Option<Value>, Option<String>) {
     match method {
         "listAccounts" => (Some(serde_json::to_value(state.runtime.list_accounts(state)).unwrap()), None),
 
@@ -539,6 +548,12 @@ pub async fn dispatch(
                 Err(e) => (None, Some(format!("{e:#}"))),
             },
             _ => (None, Some("sneedchatRestore requires a Sneedchat \"bufferId\" and \"messageId\"".to_string())),
+        },
+
+        // Whose daemon this is, for a frontend that found it by a name anybody could have taken (Windows; see ipc.rs).
+        "proveOwner" => match crate::ipc::prove(p_str_opt(params, "nonce").unwrap_or_default()) {
+            Ok(proof) => (Some(proof), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
         },
 
         // Stop the daemon cleanly. A client that adopted an already-running
@@ -942,24 +957,150 @@ pub async fn dispatch(
                 // just opened it. Held rather than only broadcast, the same
                 // way a live poll card is.
                 backend::kick::pins::replay(state, buffer_id);
-                if state.runtime.get_buffer(buffer_id).is_some_and(|b| b.account_id.starts_with("kick:")) {
+                // Only refresh live Kick chat cards/pins/stream on subscribe when the
+                // channel is already connected: subscribing to every buffer at startup
+                // must not trigger per-channel HTTP bursts for idle channels. On-demand
+                // connect refreshes them as the channel comes up.
+                if state.runtime.get_buffer(buffer_id).is_some_and(|b| b.account_id.starts_with("kick:"))
+                    && state.runtime.channel_state_of(buffer_id) == Some(crate::model::ChannelState::Connected)
+                {
                     let (state, buffer_id) = (state.clone(), buffer_id.to_string());
                     tokio::spawn(async move {
                         backend::kick::refresh_stream(&state, &buffer_id).await;
                         backend::kick::refresh_poll(&state, &buffer_id).await;
-                        // And the prediction, which carries two things no
-                        // broadcast does: what this account has riding on it
-                        // and what it has left to bet.
                         backend::kick::refresh_prediction(&state, &buffer_id).await;
-                        // And what the channel has pinned, which the socket
-                        // only reports when it changes - a pin set before you
-                        // arrived is the ordinary case.
                         backend::kick::pins::refresh_pin(&state, &buffer_id).await;
                     });
                 }
                 (Some(ok_node()), None)
             }
         },
+
+        // Tells the daemon which on-demand Kick/Twitch channels a window or
+        // stream player is currently showing. Scoped to `(client_id, viewerId)`,
+        // and released automatically if this IPC client disconnects or crashes.
+        "setChannelViewing" => {
+            let viewer_id = p_str(params, "viewerId", "default");
+            let buffer_ids: std::collections::HashSet<String> = params
+                .get("bufferIds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .filter(|id| {
+                            state
+                                .runtime
+                                .get_buffer(id)
+                                .is_some_and(|b| crate::model::is_on_demand_channel(&b.account_id, &b.kind))
+                        })
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            state.runtime.demand_set_viewer(state, client_id, viewer_id, buffer_ids);
+            (Some(ok_node()), None)
+        }
+
+        // Per-channel autojoin for Kick and Twitch channels.
+        "setChannelAutojoin" => {
+            let Some(buffer_id) = p_str_opt(params, "bufferId") else {
+                return (None, Some("setChannelAutojoin requires \"bufferId\"".to_string()));
+            };
+            let Some(autojoin) = params.get("autojoin").and_then(|v| v.as_bool()) else {
+                return (None, Some("setChannelAutojoin requires boolean \"autojoin\"".to_string()));
+            };
+            let Some(buffer) = state.runtime.get_buffer(buffer_id) else {
+                return (None, Some("no such conversation".to_string()));
+            };
+            if !crate::model::is_on_demand_channel(&buffer.account_id, &buffer.kind) {
+                return (None, Some("autojoin is only for Kick and Twitch channels".to_string()));
+            }
+            if let Err(e) = state.accounts.set_channel_autojoin(&buffer.account_id, &buffer.name, autojoin) {
+                return (None, Some(format!("{e:#}")));
+            }
+            state.runtime.set_buffer_channel_flags(state, buffer_id, Some(autojoin), None);
+            let effective = state.accounts.is_effective_autojoin(&buffer.account_id, &buffer.name);
+            state.runtime.demand_set_autojoin(state, buffer_id, effective);
+            (Some(serde_json::json!({ "bufferId": buffer_id, "autojoin": autojoin })), None)
+        }
+
+        // Per-channel "Notify me when live" for Kick and Twitch channels.
+        "setChannelNotifyLive" => {
+            let Some(buffer_id) = p_str_opt(params, "bufferId") else {
+                return (None, Some("setChannelNotifyLive requires \"bufferId\"".to_string()));
+            };
+            let Some(notify_live) = params.get("notifyLive").and_then(|v| v.as_bool()) else {
+                return (None, Some("setChannelNotifyLive requires boolean \"notifyLive\"".to_string()));
+            };
+            let Some(buffer) = state.runtime.get_buffer(buffer_id) else {
+                return (None, Some("no such conversation".to_string()));
+            };
+            if !crate::model::is_on_demand_channel(&buffer.account_id, &buffer.kind) {
+                return (None, Some("live alerts are only for Kick and Twitch channels".to_string()));
+            }
+            if let Err(e) = state.accounts.set_channel_notify_live(&buffer.account_id, &buffer.name, notify_live) {
+                return (None, Some(format!("{e:#}")));
+            }
+            if notify_live {
+                // If already live when turned on, remember the current stream so
+                // toggling the entry on does not immediately fire a stale alert.
+                state.runtime.seed_live_notifier_if_live(buffer_id);
+            }
+            state.runtime.set_buffer_channel_flags(state, buffer_id, None, Some(notify_live));
+            (Some(serde_json::json!({ "bufferId": buffer_id, "notifyLive": notify_live })), None)
+        }
+
+        // Daemon-wide per-service autojoin-all switches for Kick and Twitch.
+        "getChannelPrefs" => {
+            let prefs = state.accounts.channel_prefs();
+            (
+                Some(serde_json::json!({
+                    "kickAutojoinAll": prefs.kick_autojoin_all,
+                    "twitchAutojoinAll": prefs.twitch_autojoin_all,
+                })),
+                None,
+            )
+        }
+
+        "setChannelPrefs" => {
+            let kick = params.get("kickAutojoinAll").and_then(|v| v.as_bool());
+            let twitch = params.get("twitchAutojoinAll").and_then(|v| v.as_bool());
+            match state.accounts.set_channel_prefs(kick, twitch) {
+                Ok(prefs) => {
+                    let payload = serde_json::json!({
+                        "kickAutojoinAll": prefs.kick_autojoin_all,
+                        "twitchAutojoinAll": prefs.twitch_autojoin_all,
+                    });
+                    state.events.emit("channelPrefsChanged", payload.clone());
+                    if kick.is_some() {
+                        state.runtime.demand_reconcile_service(state, "kick:");
+                    }
+                    if twitch.is_some() {
+                        state.runtime.demand_reconcile_service(state, "twitch:");
+                    }
+                    (Some(payload), None)
+                }
+                Err(e) => (None, Some(format!("{e:#}"))),
+            }
+        }
+
+        // Retries an on-demand Kick or Twitch channel that is failed or idle.
+        "retryChannelConnect" => {
+            let Some(buffer_id) = p_str_opt(params, "bufferId") else {
+                return (None, Some("retryChannelConnect requires \"bufferId\"".to_string()));
+            };
+            let Some(buffer) = state.runtime.get_buffer(buffer_id) else {
+                return (None, Some("no such conversation".to_string()));
+            };
+            if !crate::model::is_on_demand_channel(&buffer.account_id, &buffer.kind) {
+                return (None, Some("retryChannelConnect is only for Kick and Twitch channels".to_string()));
+            }
+            state.runtime.dispatch_demand_action(
+                state,
+                crate::channel_demand::DemandAction::Connect(buffer_id.to_string()),
+            );
+            (Some(ok_node()), None)
+        }
 
         "unsubscribe" => {
             if let Some(buffer_id) = p_str_opt(params, "bufferId") {
@@ -1036,6 +1177,7 @@ pub async fn dispatch(
                 state.highlights.forget(id);
                 state.ignores.forget(id);
                 state.notify_levels.forget_account(id);
+                state.runtime.demand_forget_account(id);
                 // And the Discord session kept for a restart to resume: a removed account must not leave its
                 // servers and friends in a file.
                 backend::discord::session_store::forget(id);
@@ -1074,7 +1216,7 @@ pub async fn dispatch(
                 // account here does not leave a token good for four more
                 // hours and a refresh token good for thirty days. Best effort:
                 // the account is removed either way.
-                let twitch_tokens = state.accounts.get_twitch(id).filter(|a| a.is_signed_in()).map(|a| (a.access_token, a.refresh_token));
+                let twitch_tokens = state.accounts.get_twitch(id).filter(|a| a.is_signed_in()).map(|a| (a.access_token, a.refresh_token, a.use_tor));
                 // A Telegram session is ended at Telegram too, and its file taken away.
                 let telegram_account = state.accounts.get_telegram(id);
                 // A Stoat session this client made is ended at Stoat; a token that was pasted belongs to another app
@@ -1091,35 +1233,50 @@ pub async fn dispatch(
                     Ok(true) => {
                         if let Some(config) = stoat_session {
                             tokio::spawn(async move {
-                                let api = backend::stoat::api::Api::new(&config.account_id(), &config.instance, Some(config.token.clone()));
-                                let _ = api.post("/auth/session/logout", &serde_json::json!({})).await;
+                                let route = crate::net::route::SignInRoute::capture("stoat-logout", false, config.use_tor);
+                                if route.prepare(|_| {}).await.is_ok() {
+                                    let api = backend::stoat::api::Api::new(route.key(), &config.instance, Some(config.token.clone()));
+                                    let _ = api.post("/auth/session/logout", &serde_json::json!({})).await;
+                                }
                             });
                         }
                         state.runtime.clear_stoat_handle(id);
                         if let Some(config) = fluxer_session {
                             tokio::spawn(async move {
-                                let origin = if config.instance.is_empty() { backend::fluxer::discovery::DEFAULT_ORIGIN.to_string() } else { config.instance.clone() };
-                                if let Ok(instance) = backend::fluxer::discovery::fetch(&config.account_id(), &origin).await {
-                                    let api = backend::fluxer::api::Api::new(&config.account_id(), &instance.api, Some(config.token.clone()));
-                                    let _ = api.post("/auth/logout", &serde_json::Value::Null).await;
+                                let route = crate::net::route::SignInRoute::capture("fluxer-logout", false, config.use_tor);
+                                if route.prepare(|_| {}).await.is_ok() {
+                                    let origin = if config.instance.is_empty() { backend::fluxer::discovery::DEFAULT_ORIGIN.to_string() } else { config.instance.clone() };
+                                    if let Ok(instance) = backend::fluxer::discovery::fetch(route.key(), &origin).await {
+                                        let api = backend::fluxer::api::Api::new(route.key(), &instance.api, Some(config.token.clone()));
+                                        let _ = api.post("/auth/logout", &serde_json::Value::Null).await;
+                                    }
                                 }
                             });
                         }
                         state.runtime.clear_fluxer_handle(id);
                         if let Some(config) = mattermost_account {
-                            tokio::spawn(async move { backend::mattermost::login::end_session(&config).await });
+                            tokio::spawn(async move {
+                                let router = crate::net::route::router();
+                                router.mark(&config.account_id(), config.use_tor);
+                                if !router.routed(&config.account_id()) || router.ready(|_| {}).await.is_ok() {
+                                    backend::mattermost::login::end_session(&config).await;
+                                }
+                            });
                         }
                         state.runtime.clear_mattermost_handle(id);
                         state.runtime.clear_slack_handle(id);
                         if let Some(config) = rocketchat_session {
                             tokio::spawn(async move {
-                                let api = backend::rocketchat::api::Api::new(
-                                    &config.account_id(),
-                                    &config.server_url,
-                                    Some(config.user_id.clone()),
-                                    Some(config.auth_token.clone()),
-                                );
-                                let _ = backend::rocketchat::login::logout(&api).await;
+                                let route = crate::net::route::SignInRoute::capture("rocketchat-logout", false, config.use_tor);
+                                if route.prepare(|_| {}).await.is_ok() {
+                                    let api = backend::rocketchat::api::Api::new(
+                                        route.key(),
+                                        &config.server_url,
+                                        Some(config.user_id.clone()),
+                                        Some(config.auth_token.clone()),
+                                    );
+                                    let _ = backend::rocketchat::login::logout(&api).await;
+                                }
                             });
                         }
                         state.runtime.clear_rocketchat_handle(id);
@@ -1132,16 +1289,26 @@ pub async fn dispatch(
                         if let Some(config) = telegram_account {
                             backend::telegram::folders::forget(&config.account_id());
                             let state = state.clone();
-                            tokio::spawn(async move { backend::telegram::connect::sign_out(&state, &config).await });
-                        }
-                        if let Some((access, refresh)) = twitch_tokens {
                             tokio::spawn(async move {
-                                if let Ok(http) = backend::twitch::client() {
-                                    let _ = backend::twitch::auth::revoke(&http, backend::twitch::auth::ID_ROOT, &access).await;
-                                    let _ = backend::twitch::auth::revoke(&http, backend::twitch::auth::ID_ROOT, &refresh).await;
+                                let router = crate::net::route::router();
+                                router.mark(&config.account_id(), config.use_tor);
+                                if !router.routed(&config.account_id()) || router.ready(|_| {}).await.is_ok() {
+                                    backend::telegram::connect::sign_out(&state, &config).await;
                                 }
                             });
                         }
+                        if let Some((access, refresh, use_tor)) = twitch_tokens {
+                            tokio::spawn(async move {
+                                let route = crate::net::route::SignInRoute::capture("twitch-revoke", false, use_tor);
+                                if route.prepare(|_| {}).await.is_ok() {
+                                    if let Ok(http) = backend::twitch::client_routed(route.routed()) {
+                                        let _ = backend::twitch::auth::revoke(&http, backend::twitch::auth::ID_ROOT, &access).await;
+                                        let _ = backend::twitch::auth::revoke(&http, backend::twitch::auth::ID_ROOT, &refresh).await;
+                                    }
+                                }
+                            });
+                        }
+                        state.accounts.mark_all_in_router(crate::net::route::router());
                         (Some(ok_node()), None)
                     }
                     Ok(false) => (None, Some("no such account".to_string())),
@@ -2515,11 +2682,15 @@ pub async fn dispatch(
             (Some(serde_json::json!({ "ok": true, "applied": applied })), None)
         }
 
-        // GIFs to browse: what is trending, or what matches a search. Found
-        // through a Discord account, and sent anywhere.
+        // GIFs to browse: what is trending, or what matches a search. Requires an
+        // explicit connected Discord account so searches never borrow another
+        // identity or a disconnected account (D19).
         "listGifs" => {
+            let Some(account_id) = p_str_opt(params, "accountId") else {
+                return (None, Some("listGifs requires \"accountId\"".to_string()));
+            };
             let query = p_str_opt(params, "query").unwrap_or("");
-            match backend::discord::list_gifs(state, query).await {
+            match backend::discord::list_gifs(state, account_id, query).await {
                 Ok(answer) => (Some(answer), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -2896,7 +3067,7 @@ pub async fn dispatch(
                 return (None, Some("no such conversation".to_string()));
             };
             let mut answer = backend::discord::guild_powers(state, &buffer.account_id, buffer_id);
-            answer["roles"] = backend::discord::assignable_roles(state, buffer_id);
+            answer["roles"] = backend::discord::assignable_roles(state, &buffer.account_id, buffer_id);
 
             (Some(answer), None)
         }
@@ -2937,6 +3108,17 @@ pub async fn dispatch(
             let give = params.get("give").and_then(|v| v.as_bool()).unwrap_or(true);
             match backend::discord::set_member_role(state, &buffer.account_id, buffer_id, user_id, role_id, give).await {
                 Ok(()) => (Some(ok_node()), None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            }
+        }
+
+        // Looking after a Discord server (backend/discord/manage.rs): one call per user gesture, with the action to run.
+        "discordManage" => {
+            let Some((account_id, server)) = server_asked_about(state, params).filter(|(account, _)| account.starts_with("discord:")) else {
+                return (None, Some("discordManage requires a server's \"groupId\"".to_string()));
+            };
+            match backend::discord::manage::run(state, &account_id, &server, p_str(params, "action", ""), params).await {
+                Ok(answer) => (Some(answer), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
         }
@@ -3888,7 +4070,7 @@ pub async fn dispatch(
             let (Some(id), Some(url)) = (p_str_opt(params, "id"), p_str_opt(params, "url")) else {
                 return (None, Some("fetchExportMedia requires \"id\" and \"url\"".to_string()));
             };
-            match crate::export::fetch_media(state, id, url).await {
+            match crate::export::fetch_media(state, id, url, p_str_opt(params, "messageId")).await {
                 Ok(v) => (Some(v), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -4107,7 +4289,7 @@ pub async fn dispatch(
                 .discord_voice_channels(account_id, guild_id)
                 .into_iter()
                 .map(|channel| {
-                    let crate::runtime::VoiceChannelEntry { id, name, user_limit: limit, stage } = channel;
+                    let crate::runtime::VoiceChannelEntry { id, name, user_limit: limit, stage, category, position } = channel;
                     let others = state.runtime.discord_voice_occupants(account_id, &id, &own);
                     // Everyone including us, since a channel list has to show
                     // you your own presence; `empty` deliberately still means
@@ -4123,6 +4305,10 @@ pub async fn dispatch(
                         "name": name,
                         "userLimit": limit,
                         "stage": stage,
+                        // Where it goes among the text channels: the heading by name, and the place in the numbers
+                        // their buffers carry as `position`.
+                        "category": category,
+                        "position": position,
                         // Only while the stage is live.
                         "topic": if stage { state.runtime.discord_stage_topic(account_id, &id) } else { None },
                         "occupants": others.len(),
@@ -4376,6 +4562,7 @@ pub async fn dispatch(
                                 let left: Vec<String> = cfg.channels.into_iter().filter(|c| *c != buffer.name).collect();
                                 let _ = state.accounts.set_kick_channels(&buffer.account_id, left);
                             }
+                            let _ = state.accounts.forget_channel_flags(&buffer.account_id, &buffer.name);
                         } else if buffer.account_id.starts_with("twitch:") {
                             // As Kick's: nothing to leave, so it parts the
                             // connection's channel and forgets the handle.
@@ -4383,6 +4570,7 @@ pub async fn dispatch(
                                 let _ = sender.send(backend::twitch::Command::Part(buffer.name.clone()));
                             }
                             let _ = state.accounts.mutate_twitch(&buffer.account_id, |a| a.channels.retain(|c| *c != buffer.name));
+                            let _ = state.accounts.forget_channel_flags(&buffer.account_id, &buffer.name);
                         } else if buffer.account_id.starts_with("mattermost:") {
                             // A channel is left at the server (a direct message closed), which takes the buffer away.
                             let Some(handle) = state.runtime.mattermost_handle(&buffer.account_id) else {
@@ -4931,8 +5119,28 @@ pub async fn dispatch(
                     let Some(token) = cfg.token.as_deref().filter(|t| !t.is_empty()) else {
                         return (None, Some("sign in to Kick from Accounts to talk in chat".to_string()));
                     };
+                    // Sending in an idle or not-yet-connected Kick channel connects
+                    // it first, then sends once; an error is returned if it cannot.
+                    state.runtime.demand_touch_for_send(state, buffer_id);
+                    if state.runtime.channel_state_of(buffer_id) != Some(crate::model::ChannelState::Connected)
+                        || state.runtime.kick_channel(buffer_id).is_none()
+                    {
+                        let Some(sender) = state.runtime.kick_sender(&buffer.account_id) else {
+                            return (None, Some("that Kick account is not connected".to_string()));
+                        };
+                        let (reply, answer) = tokio::sync::oneshot::channel();
+                        if sender.send(backend::kick::Command::Connect(buffer.name.clone(), Some(reply))).is_err() {
+                            return (None, Some("that Kick account is not connected".to_string()));
+                        }
+                        match tokio::time::timeout(std::time::Duration::from_secs(30), answer).await {
+                            Ok(Ok(Ok(()))) => {}
+                            Ok(Ok(Err(e))) => return (None, Some(e)),
+                            Ok(Err(_)) => return (None, Some("the Kick connection dropped before the channel connected".to_string())),
+                            Err(_) => return (None, Some("Kick took too long to connect to that channel".to_string())),
+                        }
+                    }
                     let Some(channel) = state.runtime.kick_channel(buffer_id) else {
-                        return (None, Some("that channel is not being watched".to_string()));
+                        return (None, Some("that channel is not connected".to_string()));
                     };
                     // A reply needs the whole of what it answers, not just an
                     // id: Kick carries the original's text and author in the
@@ -4988,6 +5196,21 @@ pub async fn dispatch(
                             Err(_) => (None, Some("Twitch took too long to take that whisper".to_string())),
                         };
                     }
+                    // Sending in an idle or not-yet-connected Twitch channel connects
+                    // it first, then sends once; an error is returned if it cannot.
+                    state.runtime.demand_touch_for_send(state, buffer_id);
+                    if state.runtime.channel_state_of(buffer_id) != Some(crate::model::ChannelState::Connected) {
+                        let (reply, answer) = tokio::sync::oneshot::channel();
+                        if sender.send(backend::twitch::Command::Connect(buffer.name.clone(), Some(reply))).is_err() {
+                            return (None, Some("that Twitch account is not connected".to_string()));
+                        }
+                        match tokio::time::timeout(std::time::Duration::from_secs(30), answer).await {
+                            Ok(Ok(Ok(()))) => {}
+                            Ok(Ok(Err(e))) => return (None, Some(e)),
+                            Ok(Err(_)) => return (None, Some("the Twitch connection dropped before the channel connected".to_string())),
+                            Err(_) => return (None, Some("Twitch took too long to connect to that channel".to_string())),
+                        }
+                    }
                     let (respond, answer) = tokio::sync::oneshot::channel();
                     let command = backend::twitch::Command::Say {
                         channel: buffer.name.clone(),
@@ -5034,7 +5257,7 @@ pub async fn dispatch(
                         Err(e) => {
                             // Said here as well as handed back: the window shows
                             // the reason for a moment, and the log keeps it.
-                            tracing::warn!("sneedchat[{}]: sending to {} failed{}: {e:#}", buffer.account_id, buffer.name, if attachment_path.is_some() { " (with a file)" } else { "" });
+                            tracing::warn!("sneedchat[{}]: sending failed{}: {e:#}", buffer.account_id, if attachment_path.is_some() { " (with a file)" } else { "" });
                             (None, Some(format!("{e:#}")))
                         }
                     }
@@ -5366,7 +5589,11 @@ pub async fn dispatch(
         "addDiscordAccount" => {
             let login_id = format!("discord-login-{}", crate::model::next_message_id());
             let reauth = p_str_opt(params, "accountId").map(String::from);
-            backend::discord::start_qr_login(state.clone(), login_id.clone(), reauth);
+            let route = match capture_sign_in_route(state, "discord", params, reauth.as_deref()).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            backend::discord::start_qr_login(state.clone(), login_id.clone(), reauth, route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5384,7 +5611,11 @@ pub async fn dispatch(
             };
             let login_id = format!("discord-login-{}", crate::model::next_message_id());
             let reauth = p_str_opt(params, "accountId").map(String::from);
-            match backend::discord::finish_token_login(state, &login_id, token.to_string(), reauth).await {
+            let route = match capture_sign_in_route(state, "discord", params, reauth.as_deref()).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            match backend::discord::finish_token_login(state, &login_id, token.to_string(), reauth, route).await {
                 Ok(()) => (Some(ok_node()), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -5403,14 +5634,16 @@ pub async fn dispatch(
                 _ => return (None, Some("addSneedChatAccount requires \"username\" and \"password\"".to_string())),
             };
             let username_for_cookies = username.clone();
+            let existing_id = format!("sneedchat:{username_for_cookies}");
+            let existing_routed = state.accounts.is_routed(&existing_id) || p_str_opt(params, "accountId").is_some_and(|id| state.accounts.is_routed(id));
             let config = crate::accounts::SneedChatAccountConfig {
                 username,
                 password,
                 totp_secret: p_str_opt(params, "totpSecret").map(str::trim).filter(|s| !s.is_empty()).map(String::from),
                 host: p_str_opt(params, "host").map(String::from).unwrap_or_else(|| backend::sneedchat::DEFAULT_ONION.to_string()),
                 tor_mode: p_str_opt(params, "torMode").map(String::from).unwrap_or_else(|| "embedded".to_string()),
-                // The open internet unless asked otherwise.
-                use_tor: p_bool(params, "useTor", false),
+                // The open internet unless asked otherwise or an existing account is already routed.
+                use_tor: p_bool(params, "useTor", false) || existing_routed,
                 // Never strict at sign-in; the account store keeps an existing
                 // account's strict routing across a re-login.
                 strict_route: false,
@@ -5603,6 +5836,14 @@ pub async fn dispatch(
             },
         },
 
+        // Where the servers of the person's own accounts are, for a frontend that otherwise refuses to fetch from this
+        // machine and its network (see account_servers.rs).
+        "accountServers" => (Some(serde_json::to_value(crate::account_servers::list(&state.accounts)).unwrap()), None),
+
+        // What the person has to be told about the files on this computer, for a frontend that connected after the
+        // "storageNotice" event was sent (see atrest.rs).
+        "storageNotices" => (Some(crate::atrest::notices()), None),
+
         // The daemon-wide network settings: what routed means (moho's own Tor
         // or a SOCKS5 proxy of one's own), and whether everything is routed.
         "getNetSettings" => {
@@ -5683,6 +5924,7 @@ pub async fn dispatch(
             let was = state.accounts.route_level_of(id);
             match state.accounts.set_route_level(id, level) {
                 Ok(true) => {
+                    state.accounts.mark_all_in_router(crate::net::route::router());
                     let tunnelled = |l: &Option<String>| l.as_deref().is_some_and(|l| l != "clearnet");
                     if tunnelled(&was) != (level != "clearnet") {
                         respawn_account(state, id);
@@ -5702,6 +5944,7 @@ pub async fn dispatch(
             };
             match state.accounts.set_routed(id, p_bool(params, "enabled", false)) {
                 Ok(true) => {
+                    state.accounts.mark_all_in_router(crate::net::route::router());
                     respawn_account(state, id);
                     (Some(ok_node()), None)
                 }
@@ -5748,8 +5991,13 @@ pub async fn dispatch(
                 (Some(h), Some(u), Some(p)) => (h.to_string(), u.to_string(), p.to_string()),
                 _ => return (None, Some("addMatrixAccount requires \"homeserverUrl\", \"userId\" and \"password\"".to_string())),
             };
+            let existing_id = format!("matrix:{username}");
+            let route = match capture_sign_in_route(state, "matrix", params, Some(&existing_id)).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("matrix-login-{}", crate::model::next_message_id());
-            backend::matrix::start_login(state.clone(), login_id.clone(), homeserver_url, username, password);
+            backend::matrix::start_login(state.clone(), login_id.clone(), homeserver_url, username, password, route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5763,8 +6011,12 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("addMatrixAccountQr requires \"homeserverUrl\"".to_string()));
             };
+            let route = match capture_sign_in_route(state, "matrix", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("matrix-qr-{}", crate::model::next_message_id());
-            backend::matrix::start_qr_login(state.clone(), login_id.clone(), homeserver_url.to_string());
+            backend::matrix::start_qr_login(state.clone(), login_id.clone(), homeserver_url.to_string(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5783,8 +6035,12 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("addMatrixAccountDeviceCode requires \"homeserverUrl\"".to_string()));
             };
+            let route = match capture_sign_in_route(state, "matrix", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("matrix-device-{}", crate::model::next_message_id());
-            backend::matrix::start_device_login(state.clone(), login_id.clone(), homeserver_url.to_string());
+            backend::matrix::start_device_login(state.clone(), login_id.clone(), homeserver_url.to_string(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5794,11 +6050,16 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("matrixAuthMetadata requires \"homeserverUrl\"".to_string()));
             };
-            let resolved = match backend::matrix::http::resolve_homeserver(homeserver_url).await {
+            let route = match capture_sign_in_route(state, "matrix-lookup", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            let routed = route.routed();
+            let resolved = match backend::matrix::http::resolve_homeserver_routed(homeserver_url, routed).await {
                 Ok(v) => v,
                 Err(e) => return (None, Some(format!("{e:#}"))),
             };
-            match backend::matrix::oidc::auth_metadata(&resolved).await {
+            match backend::matrix::oidc::auth_metadata(&resolved, routed).await {
                 Ok(Some(m)) => (
                     Some(serde_json::json!({
                         "delegated": true,
@@ -5806,7 +6067,7 @@ pub async fn dispatch(
                         "accountManagementUri": m.account_management_uri,
                         // Whether a QR sign-in can work here: the server says it
                         // keeps sign-in mailboxes (MSC4108).
-                        "qr": backend::matrix::qrlogin::advertises_qr(&resolved).await,
+                        "qr": backend::matrix::qrlogin::advertises_qr(&resolved, routed).await,
                     })),
                     None,
                 ),
@@ -5823,13 +6084,17 @@ pub async fn dispatch(
                 (Some(h), Some(u), Some(p)) => (h.to_string(), u.to_string(), p.to_string()),
                 _ => return (None, Some("registerMatrixAccount requires \"homeserverUrl\", \"username\" and \"password\"".to_string())),
             };
+            let route = match capture_sign_in_route(state, "matrix", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             // Optional, and optional is the whole point: a homeserver open to
             // the world asks for nothing, and one that is not hands out an
             // invitation token instead. Sent only where the server's own
             // flows ask for it.
             let token = p_str_opt(params, "registrationToken").map(str::trim).filter(|t| !t.is_empty()).map(|t| t.to_string());
             let login_id = format!("matrix-register-{}", crate::model::next_message_id());
-            backend::matrix::start_registration(state.clone(), login_id.clone(), homeserver_url, username, password, token);
+            backend::matrix::start_registration(state.clone(), login_id.clone(), homeserver_url, username, password, token, route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5842,7 +6107,11 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("matrixRegistrationFlows requires \"homeserverUrl\"".to_string()));
             };
-            match backend::matrix::registration_flows(homeserver_url).await {
+            let route = match capture_sign_in_route(state, "matrix-lookup", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            match backend::matrix::registration_flows(homeserver_url, route.routed()).await {
                 Ok((open, needs_token, wants)) => (
                     Some(serde_json::json!({ "open": open, "needsToken": needs_token, "wants": wants })),
                     None,
@@ -5858,7 +6127,11 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("matrixLoginFlows requires \"homeserverUrl\"".to_string()));
             };
-            match backend::matrix::login_flows(homeserver_url).await {
+            let route = match capture_sign_in_route(state, "matrix-lookup", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            match backend::matrix::login_flows(homeserver_url, route.routed()).await {
                 Ok(flows) => (Some(serde_json::json!({ "flows": flows })), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -5871,12 +6144,17 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("addMatrixAccountSso requires \"homeserverUrl\"".to_string()));
             };
+            let route = match capture_sign_in_route(state, "matrix", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("matrix-login-{}", crate::model::next_message_id());
             backend::matrix::start_sso_login(
                 state.clone(),
                 login_id.clone(),
                 homeserver_url.to_string(),
                 p_str_opt(params, "provider").map(|s| s.to_string()),
+                route,
             );
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
@@ -5899,15 +6177,24 @@ pub async fn dispatch(
             let (Some(username), Some(password)) = (p_str_opt(params, "username"), p_str_opt(params, "password")) else {
                 return (None, Some("addSteamAccount requires \"username\" and \"password\"".to_string()));
             };
+            let existing_id = format!("steam:{}", username.trim().to_lowercase());
+            let route = match capture_sign_in_route(state, "steam", params, Some(&existing_id)).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("steam-{}", crate::model::next_message_id());
-            backend::steam::login::start(state.clone(), login_id.clone(), username.to_string(), password.to_string());
+            backend::steam::login::start(state.clone(), login_id.clone(), username.to_string(), password.to_string(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
         // The same by scanning a code with the Steam app on a phone: nothing is typed.
         "addSteamAccountQr" => {
+            let route = match capture_sign_in_route(state, "steam", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("steam-{}", crate::model::next_message_id());
-            backend::steam::login::start_qr(state.clone(), login_id.clone());
+            backend::steam::login::start_qr(state.clone(), login_id.clone(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5915,9 +6202,13 @@ pub async fn dispatch(
         // wait for. Twitch's chat is public, so an anonymous reader sees every
         // channel it is pointed at, and one that signs in later gets to send.
         "addTwitchAccount" => {
+            let route = match capture_sign_in_route(state, "twitch", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let config = crate::accounts::TwitchAccountConfig {
                 anonymous: true,
-                use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("twitch")),
+                use_tor: route.use_tor(),
                 ..Default::default()
             };
             match state.accounts.add_twitch(config) {
@@ -5933,8 +6224,12 @@ pub async fn dispatch(
         // code on twitch.tv - so this answers with an id and the rest is
         // events: see backend/twitch/login.rs.
         "startTwitchLogin" => {
+            let route = match capture_sign_in_route(state, "twitch", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("twitch-{}", crate::model::next_message_id());
-            backend::twitch::login::start(state.clone(), login_id.clone());
+            backend::twitch::login::start(state.clone(), login_id.clone(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -6011,9 +6306,27 @@ pub async fn dispatch(
             let who = backend::twitch::helix::Caller { root: backend::twitch::helix::API_ROOT, client_id: backend::twitch::auth::CLIENT_ID, token: &cfg.access_token };
             match backend::twitch::helix::followed(&http, &who, &cfg.user_id, live_only, 200).await {
                 Ok(logins) => {
-                    let count = logins.len();
-                    for login in logins {
-                        let _ = sender.send(backend::twitch::Command::Join(login, None));
+                    let mut added: Vec<String> = Vec::new();
+                    let _ = state.accounts.mutate_twitch(account_id, |a| {
+                        for login in &logins {
+                            if !a.channels.contains(login) {
+                                a.channels.push(login.clone());
+                                added.push(login.clone());
+                            }
+                        }
+                    });
+                    let count = added.len();
+                    for login in &added {
+                        state.runtime.ensure_buffer(state, account_id, login, "channel");
+                        if state.runtime.demand_register(state, account_id, login) {
+                            let _ = sender.send(backend::twitch::Command::Connect(login.clone(), None));
+                        }
+                    }
+                    if !added.is_empty() {
+                        let (state, account_id) = (state.clone(), account_id.to_string());
+                        tokio::spawn(async move {
+                            backend::twitch::stream::refresh(&state, &account_id, &added).await;
+                        });
                     }
                     (Some(serde_json::json!({ "count": count })), None)
                 }
@@ -6096,13 +6409,17 @@ pub async fn dispatch(
             let Ok(api_id) = i32::try_from(api_id) else {
                 return (None, Some("that api_id is not a number Telegram would have given".to_string()));
             };
+            let route = match capture_sign_in_route(state, "telegram", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("telegram-{}", crate::model::next_message_id());
-            backend::telegram::login::start(state.clone(), login_id.clone(), api_id, api_hash.trim().to_string(), phone.to_string());
+            backend::telegram::login::start(state.clone(), login_id.clone(), api_id, api_hash.trim().to_string(), phone.to_string(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
         // Fluxer's guild settings and moderation answer to the same calls, in the same shapes (backend/fluxer/manage.rs).
-        "stoatManage" | "getStoatPowers" | "moderateStoatMember" | "setStoatMemberRole" | "createStoatInvite" if p_str_opt(params, "bufferId").is_some_and(|b| b.starts_with("fluxer:")) => {
+        "getStoatPowers" | "moderateStoatMember" | "setStoatMemberRole" | "createStoatInvite" if p_str_opt(params, "bufferId").is_some_and(|b| b.starts_with("fluxer:")) => {
             let Some(buffer) = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)) else {
                 return (None, Some(format!("{method} requires a known \"bufferId\"")));
             };
@@ -6111,12 +6428,6 @@ pub async fn dispatch(
             };
             let user = p_str_opt(params, "userId").unwrap_or("");
             let done = match method {
-                "stoatManage" => {
-                    return match backend::fluxer::manage::run(&handle, &buffer, p_str(params, "action", ""), params).await {
-                        Ok(answer) => (Some(answer), None),
-                        Err(e) => (None, Some(format!("{e:#}"))),
-                    }
-                }
                 "getStoatPowers" => return (Some(backend::fluxer::moderation::powers(&handle, &buffer)), None),
                 "createStoatInvite" => {
                     return match backend::fluxer::moderation::invite(&handle, &buffer).await {
@@ -6133,15 +6444,24 @@ pub async fn dispatch(
             }
         }
 
-        // Looking after the Stoat server a conversation is in (backend/stoat/manage.rs): one call, with the action to run.
+        // Looking after a Stoat server or a Fluxer community (each one's `manage.rs`): one call, with the action to run.
         "stoatManage" => {
-            let Some(buffer) = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)).filter(|b| b.account_id.starts_with("stoat:")) else {
-                return (None, Some("stoatManage requires a Stoat \"bufferId\"".to_string()));
+            let Some((account_id, server)) = server_asked_about(state, params) else {
+                return (None, Some("stoatManage requires a server's \"groupId\"".to_string()));
             };
-            let Some(handle) = state.runtime.stoat_handle(&buffer.account_id) else {
-                return (None, Some("that Stoat account is not connected".to_string()));
+            let action = p_str(params, "action", "");
+            let done = if account_id.starts_with("fluxer:") {
+                let Some(handle) = state.runtime.fluxer_handle(&account_id) else {
+                    return (None, Some("that Fluxer account is not connected".to_string()));
+                };
+                backend::fluxer::manage::run(&handle, &server, action, params).await
+            } else {
+                let Some(handle) = state.runtime.stoat_handle(&account_id) else {
+                    return (None, Some("that Stoat account is not connected".to_string()));
+                };
+                backend::stoat::manage::run(&handle, &server, action, params).await
             };
-            match backend::stoat::manage::run(&handle, &buffer, p_str(params, "action", ""), params).await {
+            match done {
                 Ok(answer) => (Some(answer), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -6330,8 +6650,12 @@ pub async fn dispatch(
             let Ok(api_id) = i32::try_from(api_id) else {
                 return (None, Some("that api_id is not a number Telegram would have given".to_string()));
             };
+            let route = match capture_sign_in_route(state, "telegram", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("telegram-{}", crate::model::next_message_id());
-            backend::telegram::login::start_qr(state.clone(), login_id.clone(), api_id, api_hash.trim().to_string());
+            backend::telegram::login::start_qr(state.clone(), login_id.clone(), api_id, api_hash.trim().to_string(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -6339,17 +6663,21 @@ pub async fn dispatch(
         // is the official one when it is left out.
         "addStoatAccount" | "addStoatAccountToken" => {
             let instance = p_str(params, "instance", "").to_string();
+            let route = match capture_sign_in_route(state, "stoat", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("stoat-{}", crate::model::next_message_id());
             if method == "addStoatAccount" {
                 let (Some(email), Some(password)) = (p_str_opt(params, "email"), p_str_opt(params, "password")) else {
                     return (None, Some("addStoatAccount requires \"email\" and \"password\"".to_string()));
                 };
-                backend::stoat::login::start(state.clone(), login_id.clone(), instance, email.to_string(), password.to_string());
+                backend::stoat::login::start(state.clone(), login_id.clone(), instance, email.to_string(), password.to_string(), route);
             } else {
                 let Some(token) = p_str_opt(params, "token") else {
                     return (None, Some("addStoatAccountToken requires \"token\"".to_string()));
                 };
-                backend::stoat::login::start_token(state.clone(), login_id.clone(), instance, token.to_string());
+                backend::stoat::login::start_token(state.clone(), login_id.clone(), instance, token.to_string(), route);
             }
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
@@ -6358,19 +6686,23 @@ pub async fn dispatch(
         // is the official one when it is left out.
         "addFluxerAccount" | "addFluxerAccountToken" => {
             let instance = p_str(params, "instance", "").to_string();
+            let route = match capture_sign_in_route(state, "fluxer", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("fluxer-{}", crate::model::next_message_id());
             match method {
                 "addFluxerAccount" => {
                     let (Some(login), Some(password)) = (p_str_opt(params, "login"), p_str_opt(params, "password")) else {
                         return (None, Some("addFluxerAccount requires \"login\" and \"password\"".to_string()));
                     };
-                    backend::fluxer::login::start(state.clone(), login_id.clone(), instance, login.to_string(), password.to_string());
+                    backend::fluxer::login::start(state.clone(), login_id.clone(), instance, login.to_string(), password.to_string(), route);
                 }
                 _ => {
                     let Some(token) = p_str_opt(params, "token") else {
                         return (None, Some("addFluxerAccountToken requires \"token\"".to_string()));
                     };
-                    backend::fluxer::login::start_token(state.clone(), login_id.clone(), instance, token.to_string());
+                    backend::fluxer::login::start_token(state.clone(), login_id.clone(), instance, token.to_string(), route);
                 }
             }
             (Some(serde_json::json!({ "loginId": login_id })), None)
@@ -6381,17 +6713,21 @@ pub async fn dispatch(
         // sign-in page left (`madeHere`, from the window's sign-in window, for single sign-on).
         "addMattermostAccount" | "addMattermostAccountToken" => {
             let server = p_str(params, "server", "").to_string();
+            let route = match capture_sign_in_route(state, "mattermost", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("mattermost-{}", crate::model::next_message_id());
             if method == "addMattermostAccount" {
                 let (Some(login), Some(password)) = (p_str_opt(params, "login"), p_str_opt(params, "password")) else {
                     return (None, Some("addMattermostAccount requires \"login\" and \"password\"".to_string()));
                 };
-                backend::mattermost::login::start(state.clone(), login_id.clone(), server, login.to_string(), password.to_string());
+                backend::mattermost::login::start(state.clone(), login_id.clone(), server, login.to_string(), password.to_string(), route);
             } else {
                 let Some(token) = p_str_opt(params, "token") else {
                     return (None, Some("addMattermostAccountToken requires \"token\"".to_string()));
                 };
-                backend::mattermost::login::start_token(state.clone(), login_id.clone(), server, token.to_string(), p_bool(params, "madeHere", false));
+                backend::mattermost::login::start_token(state.clone(), login_id.clone(), server, token.to_string(), p_bool(params, "madeHere", false), route);
             }
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
@@ -6402,8 +6738,11 @@ pub async fn dispatch(
             let Some(token) = p_str_opt(params, "token") else {
                 return (None, Some("addSlackAccount requires \"token\"".to_string()));
             };
-            let use_tor = p_bool(params, "useTor", false);
-            match backend::slack::login::add(state, token, p_str(params, "cookie", ""), p_str(params, "appToken", ""), p_str_opt(params, "url"), use_tor).await {
+            let route = match capture_sign_in_route(state, "slack", params, p_str_opt(params, "accountId")).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            match backend::slack::login::add(state, token, p_str(params, "cookie", ""), p_str(params, "appToken", ""), p_str_opt(params, "url"), &route).await {
                 Ok(saved) => {
                     if let Err(e) = backend::slack::workspaces::signed_in(state, &saved, p_str(params, "jar", "")) {
                         return (None, Some(format!("{e:#}")));
@@ -6786,6 +7125,8 @@ pub async fn dispatch(
             if !pin.trim().is_empty() && backend::xmpp::transport::normalise_pin(pin).is_none() {
                 return (None, Some("the pinned certificate must be a SHA-256 fingerprint (64 hex digits)".to_string()));
             }
+            let existing_xmpp_id = format!("xmpp:{jid}");
+            let existing_routed = state.accounts.is_routed(&existing_xmpp_id) || p_str_opt(params, "accountId").is_some_and(|id| state.accounts.is_routed(id));
             let config = crate::accounts::XmppAccountConfig {
                 jid,
                 password: password.to_string(),
@@ -6795,8 +7136,8 @@ pub async fn dispatch(
                 ca_pem: p_str(params, "caPem", "").to_string(),
                 pin_sha256: backend::xmpp::transport::normalise_pin(pin).unwrap_or_default(),
                 resource: p_str(params, "resource", "").trim().to_string(),
-                // The form's Tor switch: without it the account was made unrouted and connected directly.
-                use_tor: p_bool(params, "useTor", false),
+                // The form's Tor switch (or existing account's route, never lowered).
+                use_tor: p_bool(params, "useTor", false) || existing_routed,
                 client_cert_pem: client_cert_pem.clone(),
                 anonymous,
                 ..Default::default()
@@ -7274,10 +7615,12 @@ pub async fn dispatch(
             if domain.is_empty() {
                 return (None, Some("the server's address is needed".to_string()));
             }
-            let routed_key = format!("xmpp-registration:{domain}");
-            crate::net::route::router().mark(&routed_key, params.get("useTor").and_then(|v| v.as_bool()).unwrap_or(false));
+            let route = match capture_sign_in_route(state, "xmpp-registration", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let settings = backend::xmpp::transport::Settings {
-                account_id: routed_key,
+                account_id: route.key().to_string(),
                 host: p_str(params, "host", "").trim().to_string(),
                 port: params.get("port").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()).unwrap_or(0),
                 direct: p_str(params, "security", "starttls") == "direct",
@@ -7311,7 +7654,7 @@ pub async fn dispatch(
                 security: if settings.websocket { "websocket".into() } else if settings.direct { "direct".into() } else { "starttls".into() },
                 ca_pem: settings.ca_pem,
                 pin_sha256: settings.pin_sha256,
-                use_tor: params.get("useTor").and_then(|v| v.as_bool()).unwrap_or(false),
+                use_tor: route.use_tor(),
                 ..Default::default()
             };
             match state.accounts.add_xmpp(config) {
@@ -7328,7 +7671,7 @@ pub async fn dispatch(
                             for _ in 0..120 {
                                 if let Some(handle) = state.runtime.xmpp_handle(&id) {
                                     if let Err(e) = backend::xmpp::roster::add_contact(&handle, &inviter, None, None, Some(&preauth)).await {
-                                        tracing::info!("xmpp[{id}]: adding {inviter}, who sent the invitation: {e}");
+                                        tracing::info!("xmpp[{id}]: adding whoever sent the invitation: {e}");
                                     }
                                     return;
                                 }
@@ -7593,8 +7936,12 @@ pub async fn dispatch(
         // Linking Signal: a QR code to scan with Signal on the phone that has the account (backend/signal/link.rs). An id
         // now and the rest as events.
         "addSignalAccount" => {
+            let route = match capture_sign_in_route(state, "signal", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let link_id = format!("signal-{}", crate::model::next_message_id());
-            backend::signal::link::start(state.clone(), link_id.clone());
+            backend::signal::link::start(state.clone(), link_id.clone(), route);
             (Some(serde_json::json!({ "loginId": link_id })), None)
         }
 
@@ -8329,10 +8676,14 @@ pub async fn dispatch(
         },
 
         "addKickAccount" => {
+            let route = match capture_sign_in_route(state, "kick", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let token = p_str_opt(params, "token")
                 .map(backend::kick::api::bare_token)
                 .filter(|t| !t.is_empty());
-            let http = match backend::kick::api::client() {
+            let http = match backend::kick::api::client_routed(route.routed()) {
                 Ok(c) => c,
                 Err(e) => return (None, Some(format!("{e:#}"))),
             };
@@ -8358,10 +8709,12 @@ pub async fn dispatch(
                 // token - the second one would put back every channel the
                 // person had closed.
                 followed_synced: existing.as_ref().is_some_and(|e| e.followed_synced),
-                use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("kick")),
+                use_tor: route.use_tor(),
                 // Never strict at sign-in; the account store keeps an existing
                 // account's strict routing across a re-login.
                 strict_route: false,
+                autojoin_channels: existing.as_ref().map(|e| e.autojoin_channels.clone()).unwrap_or_default(),
+                notify_live_channels: existing.as_ref().map(|e| e.notify_live_channels.clone()).unwrap_or_default(),
                 channels: existing.map(|e| e.channels).unwrap_or_default(),
             };
             match state.accounts.add_kick(config) {
@@ -8398,18 +8751,29 @@ pub async fn dispatch(
                 Ok(pair) => pair,
                 Err(e) => return (None, Some(e)),
             };
-            let Some(channel) = state.runtime.kick_channel(buffer_id) else {
-                return (None, Some("that channel is not being watched".to_string()));
+            let Some(slug) = state
+                .runtime
+                .kick_channel(buffer_id)
+                .map(|c| c.slug)
+                .or_else(|| {
+                    state
+                        .runtime
+                        .get_buffer(buffer_id)
+                        .filter(|b| b.account_id.starts_with("kick:") && b.kind == "channel")
+                        .map(|b| b.name)
+                })
+            else {
+                return (None, Some("that channel is not a Kick channel".to_string()));
             };
             // A timeout is a ban with an end on it, which is Kick's own model
             // and the distinction a moderator actually means.
             let minutes = params.get("minutes").and_then(|v| v.as_u64()).map(|m| m as u32);
             let result = match action {
-                "ban" => backend::kick::api::ban(&http, &token, &channel.slug, username, None).await,
+                "ban" => backend::kick::api::ban(&http, &token, &slug, username, None).await,
                 "timeout" => {
-                    backend::kick::api::ban(&http, &token, &channel.slug, username, Some(minutes.unwrap_or(10))).await
+                    backend::kick::api::ban(&http, &token, &slug, username, Some(minutes.unwrap_or(10))).await
                 }
-                "unban" => backend::kick::api::unban(&http, &token, &channel.slug, username).await,
+                "unban" => backend::kick::api::unban(&http, &token, &slug, username).await,
                 other => return (None, Some(format!("moderateKickUser does not know \"{other}\""))),
             };
             match result {
@@ -8495,16 +8859,22 @@ pub async fn dispatch(
                 tokio::spawn(async move { backend::twitch::stream::refresh_one(&state, &buffer_id).await });
                 return (Some(ok_node()), None);
             }
-            if state.runtime.kick_channel(buffer_id).is_none() {
+            if !state
+                .runtime
+                .get_buffer(buffer_id)
+                .is_some_and(|b| b.account_id.starts_with("kick:") && b.kind == "channel")
+            {
                 return (None, Some("that is not a Kick channel".to_string()));
             }
             let (state, buffer_id) = (state.clone(), buffer_id.to_string());
-            // Throttled rather than forced. Every window showing a channel
-            // asks on its own minute, so popping one out doubled the rate on
-            // an endpoint Kick rate-limits readily - and being rate-limited is
-            // indistinguishable, from here, from being signed out. The
-            // throttle makes the cost of a second window nothing.
-            tokio::spawn(async move { backend::kick::refresh_stream(&state, &buffer_id).await });
+            let force = params.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            tokio::spawn(async move {
+                if force {
+                    backend::kick::refresh_stream_now(&state, &buffer_id).await;
+                } else {
+                    backend::kick::refresh_stream(&state, &buffer_id).await;
+                }
+            });
             (Some(ok_node()), None)
         }
 
@@ -8697,20 +9067,31 @@ pub async fn dispatch(
             let Some(buffer_id) = p_str_opt(params, "bufferId") else {
                 return (None, Some("listKickRewards requires \"bufferId\"".to_string()));
             };
-            let Some(channel) = state.runtime.kick_channel(buffer_id) else {
+            let Some(slug) = state
+                .runtime
+                .kick_channel(buffer_id)
+                .map(|c| c.slug)
+                .or_else(|| {
+                    state
+                        .runtime
+                        .get_buffer(buffer_id)
+                        .filter(|b| b.account_id.starts_with("kick:") && b.kind == "channel")
+                        .map(|b| b.name)
+                })
+            else {
                 return (None, Some("that is not a Kick channel".to_string()));
             };
             let (http, token) = match kick_credential(state, &channel_account(state, buffer_id)) {
                 Ok(pair) => pair,
                 Err(e) => return (None, Some(e)),
             };
-            let rewards = match backend::kick::api::rewards(&http, &channel.slug).await {
+            let rewards = match backend::kick::api::rewards(&http, &slug).await {
                 Ok(r) => r,
                 Err(e) => return (None, Some(format!("{e:#}"))),
             };
             // Best-effort: a balance that could not be read should not hide
             // the list of what it could have bought.
-            let points = backend::kick::api::points(&http, &token, &channel.slug).await.ok();
+            let points = backend::kick::api::points(&http, &token, &slug).await.ok();
             (Some(serde_json::json!({ "rewards": rewards, "points": points })), None)
         }
 
@@ -8798,14 +9179,25 @@ pub async fn dispatch(
             let Some(buffer_id) = p_str_opt(params, "bufferId") else {
                 return (None, Some("kickPoints requires \"bufferId\"".to_string()));
             };
-            let Some(channel) = state.runtime.kick_channel(buffer_id) else {
+            let Some(slug) = state
+                .runtime
+                .kick_channel(buffer_id)
+                .map(|c| c.slug)
+                .or_else(|| {
+                    state
+                        .runtime
+                        .get_buffer(buffer_id)
+                        .filter(|b| b.account_id.starts_with("kick:") && b.kind == "channel")
+                        .map(|b| b.name)
+                })
+            else {
                 return (None, Some("that is not a Kick channel".to_string()));
             };
             let (http, token) = match kick_credential(state, &channel_account(state, buffer_id)) {
                 Ok(pair) => pair,
                 Err(e) => return (None, Some(e)),
             };
-            match backend::kick::api::points(&http, &token, &channel.slug).await {
+            match backend::kick::api::points(&http, &token, &slug).await {
                 Ok(points) => (Some(serde_json::json!({ "points": points })), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -8815,7 +9207,18 @@ pub async fn dispatch(
             let (Some(buffer_id), Some(reward_id)) = (p_str_opt(params, "bufferId"), p_str_opt(params, "rewardId")) else {
                 return (None, Some("redeemKickReward requires \"bufferId\" and \"rewardId\"".to_string()));
             };
-            let Some(channel) = state.runtime.kick_channel(buffer_id) else {
+            let Some(slug) = state
+                .runtime
+                .kick_channel(buffer_id)
+                .map(|c| c.slug)
+                .or_else(|| {
+                    state
+                        .runtime
+                        .get_buffer(buffer_id)
+                        .filter(|b| b.account_id.starts_with("kick:") && b.kind == "channel")
+                        .map(|b| b.name)
+                })
+            else {
                 return (None, Some("that is not a Kick channel".to_string()));
             };
             let account_id = channel_account(state, buffer_id);
@@ -8828,9 +9231,9 @@ pub async fn dispatch(
                 Ok(pair) => pair,
                 Err(e) => return (None, Some(e)),
             };
-            match backend::kick::api::redeem(&http, &token, &channel.slug, reward_id).await {
+            match backend::kick::api::redeem(&http, &token, &slug, reward_id).await {
                 Ok(()) => {
-                    let points = backend::kick::api::points(&http, &token, &channel.slug).await.ok();
+                    let points = backend::kick::api::points(&http, &token, &slug).await.ok();
                     (Some(serde_json::json!({ "points": points })), None)
                 }
                 Err(e) => (None, Some(format!("{e:#}"))),
@@ -8982,35 +9385,32 @@ pub async fn dispatch(
                 }
             }
 
-            // Nothing is saved until Kick has answered for it. Connected, the
-            // live connection opens each and saves the ones that open; not
-            // connected, each is looked up here and only the channels that
-            // exist are kept. Saved first, a follow Kick no longer knows
-            // stayed in the list for good with nothing on screen to close it.
+            let mut channels = cfg.channels.clone();
+            for slug in &added {
+                channels.push(slug.clone());
+            }
+            if !added.is_empty() {
+                if let Err(e) = state.accounts.set_kick_channels(account_id, channels) {
+                    return (None, Some(format!("{e:#}")));
+                }
+            }
             let connected = match state.runtime.kick_sender(account_id) {
                 Some(sender) => {
                     for slug in &added {
-                        let _ = sender.send(backend::kick::Command::Join(slug.clone(), None));
+                        state.runtime.ensure_buffer(state, account_id, slug, "channel");
+                        if state.runtime.demand_register(state, account_id, slug) {
+                            let _ = sender.send(backend::kick::Command::Connect(slug.clone(), None));
+                        }
+                    }
+                    if !added.is_empty() {
+                        let (state, http, account_id, token) = (state.clone(), http.clone(), account_id.to_string(), token.to_string());
+                        tokio::spawn(async move {
+                            backend::kick::refresh_followed_live_now(&state, &http, &account_id, &token).await;
+                        });
                     }
                     true
                 }
-                None => {
-                    let mut channels = cfg.channels.clone();
-                    let mut kept = Vec::new();
-                    for slug in added {
-                        if let Ok(channel) = backend::kick::api::channel(&http, &slug).await {
-                            channels.push(channel.slug.clone());
-                            kept.push(channel.slug);
-                        }
-                    }
-                    if !kept.is_empty() {
-                        if let Err(e) = state.accounts.set_kick_channels(account_id, channels) {
-                            return (None, Some(format!("{e:#}")));
-                        }
-                    }
-                    added = kept;
-                    false
-                }
+                None => false,
             };
             (Some(serde_json::json!({ "added": added.len(), "channels": added, "connected": connected })), None)
         }
@@ -9197,11 +9597,15 @@ pub async fn dispatch(
         }
 
         // A t.me or tg:// link followed: the conversation it points into (joined if need be) and the message to go to.
+        // Requires an explicit connected Telegram account (D19).
         "openTelegramLink" => {
             let Some(url) = p_str_opt(params, "url") else {
                 return (None, Some("openTelegramLink requires \"url\"".to_string()));
             };
-            match backend::telegram::links::open(state, p_str_opt(params, "accountId"), url).await {
+            let Some(account_id) = p_str_opt(params, "accountId") else {
+                return (None, Some("openTelegramLink requires \"accountId\"".to_string()));
+            };
+            match backend::telegram::links::open(state, account_id, url).await {
                 Ok(opened) => (Some(backend::telegram::links::answer(&opened)), None),
                 Err(e) => (None, Some(e)),
             }
@@ -9231,6 +9635,19 @@ pub async fn dispatch(
                 by_account.insert(handle.account_id, serde_json::Value::Array(folders));
             }
             (Some(serde_json::Value::Object(by_account)), None)
+        }
+
+        // The folders each Discord account keeps its servers in (backend/discord/folders.rs), by account. The order of
+        // the servers is their rail entries' `position`.
+        "discordGuildFolders" => {
+            let by_account: serde_json::Map<String, Value> = state
+                .accounts
+                .all_discord()
+                .into_iter()
+                .map(|c| c.account_id())
+                .map(|id| { let folders = state.runtime.rail_folders(&id); (id, Value::Array(folders)) })
+                .collect();
+            (Some(Value::Object(by_account)), None)
         }
 
         // An account's chat folders, which the window shows as categories on the account's page, and the changes it

@@ -94,11 +94,11 @@ pub(super) async fn settle_rooms(state: &AppState, account_id: &str, session: &S
     let Some(config) = state.accounts.get_sneedchat(account_id) else { return };
     let (rooms, changed) = adopt_uuids(&config.rooms, &catalogue);
     if changed {
-        tracing::info!("sneedchat[{account_id}]: rooms moved to the new chat: {:?}", rooms.iter().map(|r| &r.name).collect::<Vec<_>>());
+        tracing::info!("sneedchat[{account_id}]: {} room(s) moved to the new chat", rooms.len());
         let _ = state.accounts.set_sneedchat_rooms(account_id, rooms);
     } else if !config.rooms_chosen && config.rooms.is_empty() {
         if let Some(room) = courtesy_room(&catalogue) {
-            tracing::info!("sneedchat[{account_id}]: opening #{} for a new account", room.name);
+            tracing::info!("sneedchat[{account_id}]: opening a first room for a new account");
             let _ = state.accounts.set_sneedchat_rooms(account_id, vec![room]);
         }
     }
@@ -331,7 +331,7 @@ mod tests {
     #[tokio::test]
     async fn presence_is_the_whole_list_sorted() {
         let state = crate::backend::kick::testkit::simulated_daemon("sneedchat-presence");
-        let http = super::super::http::HttpClient::new(crate::net::tor::Transport::Direct, super::super::http::CookieJar::new(), "t".into());
+        let http = super::super::http::HttpClient::new(crate::net::tor::Transport::Direct, super::super::http::CookieJar::for_site("https://example.invalid"), "t".into());
         let p = |id: &str, name: &str| Principal { uuid: id.into(), name: name.into(), ..Default::default() };
         publish_presence(&state, &http, "example.invalid", "sneedchat:t", "#fishtank", &[p("2", "bob"), p("1", "Amy")]);
         let list = state.runtime.get_presence(&crate::model::buffer_id("sneedchat:t", "#fishtank")).unwrap();

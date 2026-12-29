@@ -14,17 +14,21 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// daemon and lives entirely in `crate::ipc` - a Unix domain socket in a
 /// private directory, or a named pipe, depending. Nothing below this line
 /// knows or cares which.
-pub async fn start(state: AppState, socket_path: PathBuf) -> Result<()> {
+pub async fn start(state: AppState, data_dir: PathBuf, socket_path: PathBuf) -> Result<()> {
     let mut listener = crate::ipc::listen(&socket_path)
         .await
         .with_context(|| format!("listening on {}", socket_path.display()))?;
+    crate::ipc::introduce(&data_dir, &socket_path).context("saying where this daemon listens")?;
     tracing::info!("listening on {}", socket_path.display());
 
+    let mut next_client_id = 1u64;
     loop {
         let stream = listener.accept().await?;
         let state = state.clone();
+        let client_id = next_client_id;
+        next_client_id = next_client_id.wrapping_add(1).max(1);
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(state, stream).await {
+            if let Err(e) = handle_connection(state, stream, client_id).await {
                 tracing::debug!("connection closed: {e}");
             }
         });
@@ -61,7 +65,22 @@ const MAX_CONCURRENT_REQUESTS: usize = 32;
 /// this loop owns. Responses may now arrive out of order; that was always
 /// allowed, since every response carries the id of the request it answers and
 /// the client matches on it.
-async fn handle_connection(state: AppState, stream: crate::ipc::Conn) -> Result<()> {
+struct ClientReleaseGuard {
+    state: AppState,
+    client_id: u64,
+}
+
+impl Drop for ClientReleaseGuard {
+    fn drop(&mut self) {
+        self.state.runtime.demand_release_client(&self.state, self.client_id);
+    }
+}
+
+async fn handle_connection(state: AppState, stream: crate::ipc::Conn, client_id: u64) -> Result<()> {
+    // Dropped however this connection ends (EOF, write error, crash of the
+    // frontend process), so every on-demand channel this client was holding
+    // starts its idle hour once nobody else is showing it.
+    let _release = ClientReleaseGuard { state: state.clone(), client_id };
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut lines = BufReader::new(read_half).lines();
     let subscriptions: Subscriptions = Default::default();
@@ -89,7 +108,7 @@ async fn handle_connection(state: AppState, stream: crate::ipc::Conn) -> Result<
                     // would instead leave one request unanswered forever -
                     // a promise nothing ever settles - so it is caught and
                     // reported as the failure it is.
-                    let answered = std::panic::AssertUnwindSafe(handle_line(&state, &line, &subscriptions))
+                    let answered = std::panic::AssertUnwindSafe(handle_line(&state, client_id, &line, &subscriptions))
                         .catch_unwind()
                         .await;
                     let response = answered.unwrap_or_else(|_| {
@@ -130,14 +149,14 @@ async fn handle_connection(state: AppState, stream: crate::ipc::Conn) -> Result<
     Ok(())
 }
 
-async fn handle_line(state: &AppState, line: &str, subscriptions: &Subscriptions) -> String {
+async fn handle_line(state: &AppState, client_id: u64, line: &str, subscriptions: &Subscriptions) -> String {
     let parsed: Result<wire::Request, _> = serde_json::from_str(line);
     let request = match parsed {
         Ok(r) => r,
         Err(e) => return wire::err_response(&serde_json::Value::Null, &e.to_string()).to_string(),
     };
 
-    let (result, error) = methods::dispatch(state, &request.method, &request.params, subscriptions).await;
+    let (result, error) = methods::dispatch_for_client(state, client_id, &request.method, &request.params, subscriptions).await;
     match error {
         Some(msg) => wire::err_response(&request.id, &msg).to_string(),
         None => wire::ok_response(&request.id, result.unwrap_or(serde_json::Value::Null)).to_string(),

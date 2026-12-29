@@ -61,7 +61,7 @@ fn forget_room(state: &AppState, account_id: &str, buffer_name: &str) {
     let bodies = match state.store.forget_buffer(&buffer_id) {
         Ok(bodies) => bodies,
         Err(e) => {
-            tracing::warn!("sneedchat[{account_id}]: deleting the history of {buffer_name}: {e:#}");
+            tracing::warn!("sneedchat[{account_id}]: deleting a closed room's history: {e:#}");
             return;
         }
     };
@@ -72,7 +72,7 @@ fn forget_room(state: &AppState, account_id: &str, buffer_name: &str) {
             removed += 1;
         }
     }
-    tracing::info!("sneedchat[{account_id}]: closed {buffer_name}: {} message(s) and {removed} cached file(s) deleted", bodies.len());
+    tracing::info!("sneedchat[{account_id}]: closed a room: {} message(s) and {removed} cached file(s) deleted", bodies.len());
     // Deleted rows only free pages inside the file; this hands them back.
     let store = state.store.clone();
     tokio::task::spawn_blocking(move || {

@@ -184,10 +184,7 @@ pub async fn show_avatar(ctx: &Ctx<'_>, manager: &presage::Manager<super::store:
         let mut manager = manager.clone();
         match manager.group_avatar_at(*key, &group.avatar).await {
             Ok(Some(bytes)) => {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Err(e) = std::fs::write(&path, &bytes) {
+                if let Err(e) = crate::files::keep(&path, &bytes).await {
                     tracing::debug!("signal[{}]: keeping a group's picture: {e}", ctx.account_id);
                     return;
                 }

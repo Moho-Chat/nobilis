@@ -15,7 +15,8 @@ cargo build --release
 
 ## Wire protocol
 
-Newline-delimited JSON over a Unix socket at `$XDG_RUNTIME_DIR/nobilis/nobilis.sock`:
+Newline-delimited JSON over a Unix socket at `$XDG_RUNTIME_DIR/nobilis/nobilis.sock`, or on Windows over a named pipe
+that is found and checked as the top of `src/ipc.rs` says:
 
 ```
 request:  {"id": 1, "method": "sendMessage", "params": {...}}

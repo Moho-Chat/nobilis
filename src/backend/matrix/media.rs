@@ -4,6 +4,7 @@
 //! encrypted too - the same picture is either a URL or a URL plus a key, and
 //! the difference reaches all the way down to how it is cached.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// Turns a media event's `content` into an Attachment, carrying across the
@@ -48,12 +49,12 @@ pub(super) fn build_attachment(content: &Value, path: Option<String>, thumbnail_
 /// has one. Preferring this for previews is what keeps a timeline from
 /// pulling full-size originals off the homeserver just to draw something
 /// small - the same reason Element requests the thumbnail endpoint.
-pub(super) async fn thumbnail_for(content: &Value, homeserver_url: &str, access_token: &str) -> Option<String> {
+pub(super) async fn thumbnail_for(account_id: &str, content: &Value, homeserver_url: &str, access_token: &str) -> Option<String> {
     let info = &content["info"];
     // Encrypted rooms carry the thumbnail as its own EncryptedFile rather
     // than a plain mxc URI, and it needs the same decrypt path as the body.
     if let Some(file) = info.get("thumbnail_file").filter(|v| v.is_object()) {
-        return cached_encrypted_media_path(homeserver_url, access_token, file, "").await;
+        return cached_encrypted_media_path(account_id, homeserver_url, access_token, file, "").await;
     }
     if let Some(mxc) = info["thumbnail_url"].as_str() {
         return cached_media_path(homeserver_url, access_token, mxc, "").await;
@@ -100,26 +101,100 @@ fn worth_thumbnailing(info: &Value) -> bool {
 const THUMBNAIL_W: u64 = 800;
 const THUMBNAIL_H: u64 = 600;
 
+/// What an `mxc://` address names: a server, and a file's id there.
+///
+/// Only ever made by `parse` or `from_cache_name`, which hold both parts to what the specification says they are made
+/// of. An address is written by whoever sent the event, and both parts become a file name here and a path on the
+/// homeserver: a server name is letters, digits, dots and dashes with perhaps a port (or an IPv6 address in brackets),
+/// and a media id is letters, digits, `-` and `_`. Anything else is no address, and is refused before the disk or the
+/// network is asked anything.
+#[derive(Debug, PartialEq, Eq)]
+struct Mxc {
+    server: String,
+    id: String,
+}
+
+fn is_server_name(name: &str) -> bool {
+    let port = |p: &str| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = name.strip_prefix('[') {
+        let Some((address, after)) = rest.split_once(']') else { return false };
+        return address.parse::<std::net::Ipv6Addr>().is_ok() && (after.is_empty() || after.strip_prefix(':').is_some_and(port));
+    }
+    let (host, port_given) = match name.split_once(':') {
+        Some((host, p)) => (host, Some(p)),
+        None => (name, None),
+    };
+    !host.is_empty()
+        && host.len() <= 230
+        && !host.starts_with('.')
+        && !host.contains("..")
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && port_given.is_none_or(port)
+}
+
+impl Mxc {
+    fn new(server: &str, id: &str) -> Option<Self> {
+        (is_server_name(server) && crate::files::is_id(id)).then(|| Self { server: server.to_string(), id: id.to_string() })
+    }
+
+    fn parse(uri: &str) -> Option<Self> {
+        let (server, id) = uri.strip_prefix("mxc://")?.split_once('/')?;
+        let found = Self::new(server, id);
+        if found.is_none() {
+            tracing::debug!("matrix: a media address that is not one was ignored");
+        }
+        found
+    }
+
+    /// Reads a cached file's name back: the address, and what follows it (`.png`, `_thumb800x600`, or nothing).
+    fn from_cache_name(name: &str) -> Option<(Self, String)> {
+        let (server, rest) = name.split_once('_')?;
+        let at = rest.find('.').or_else(|| rest.strip_suffix(&thumbnail_suffix()).map(str::len)).unwrap_or(rest.len());
+        let (id, suffix) = rest.split_at(at);
+        // A port is written `+8448`, as `cache_path` does; the `:8448` of older names is read too.
+        Some((Self::new(&server.replacen('+', ":", 1), id)?, suffix.to_string()))
+    }
+
+    fn uri(&self) -> String {
+        format!("mxc://{}/{}", self.server, self.id)
+    }
+
+    /// Where the file is kept: `<server>_<id><suffix>`, directly in the cache. A colon is `+`, since on Windows it would
+    /// name a drive or a hidden stream.
+    fn cache_path(&self, suffix: &str) -> Option<std::path::PathBuf> {
+        let server = self.server.replace([':', '[', ']'], "+");
+        crate::files::in_folder(&media_cache_dir(), &format!("{server}_{}{suffix}", self.id))
+    }
+
+    /// Its address on a homeserver: `kind` is `download` or `thumbnail`.
+    fn url(&self, homeserver_url: &str, kind: &str) -> String {
+        let quoted = |part: &str| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>();
+        format!("{}/_matrix/client/v1/media/{kind}/{}/{}", homeserver_url.trim_end_matches('/'), quoted(&self.server), quoted(&self.id))
+    }
+}
+
+fn thumbnail_suffix() -> String {
+    format!("_thumb{THUMBNAIL_W}x{THUMBNAIL_H}")
+}
+
+/// The path of a `file://` address made here.
+fn local_path(url: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(url.strip_prefix("file://").unwrap_or(url))
+}
+
 /// Fetches a server-made thumbnail, cached beside the originals.
 ///
 /// Its own name in the cache rather than the original's, because they are
 /// different files: a thumbnail written under the original's name would be
 /// handed out later to anything that asked for the full-size picture.
 async fn cached_thumbnail_path(homeserver_url: &str, access_token: &str, mxc_uri: &str) -> Option<String> {
-    let rest = mxc_uri.strip_prefix("mxc://")?;
-    let (server_name, media_id) = rest.split_once('/')?;
-    let dir = media_cache_dir();
-    let path = dir.join(format!("{server_name}_{media_id}_thumb{THUMBNAIL_W}x{THUMBNAIL_H}"));
+    let mxc = Mxc::parse(mxc_uri)?;
+    let path = mxc.cache_path(&thumbnail_suffix())?;
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Some(format!("file://{}", path.display()));
     }
 
-    let url = format!(
-        "{}/_matrix/client/v1/media/thumbnail/{}/{}?width={THUMBNAIL_W}&height={THUMBNAIL_H}&method=scale",
-        homeserver_url.trim_end_matches('/'),
-        url::form_urlencoded::byte_serialize(server_name.as_bytes()).collect::<String>(),
-        url::form_urlencoded::byte_serialize(media_id.as_bytes()).collect::<String>(),
-    );
+    let url = format!("{}?width={THUMBNAIL_W}&height={THUMBNAIL_H}&method=scale", mxc.url(homeserver_url, "thumbnail"));
     let fetch = tokio::time::timeout(std::time::Duration::from_secs(20), http::get_bytes(&url, access_token)).await;
     // Quiet on every failure. A server that will not thumbnail - an old one,
     // one that cannot read the format, one that has the original on cold
@@ -129,9 +204,7 @@ async fn cached_thumbnail_path(homeserver_url: &str, access_token: &str, mxc_uri
     if !(200..300).contains(&status) || bytes.is_empty() {
         return None;
     }
-    if tokio::fs::create_dir_all(&dir).await.is_err() || tokio::fs::write(&path, &bytes).await.is_err() {
-        return None;
-    }
+    crate::files::keep(&path, &bytes).await.ok()?;
     Some(format!("file://{}", path.display()))
 }
 
@@ -180,22 +253,14 @@ pub(super) fn extension_for_mimetype(mimetype: &str) -> &'static str {
 /// empty string if unknown) is appended to the cache filename - see that
 /// function's own doc comment on why this can't just be left off.
 pub(crate) async fn cached_media_path(homeserver_url: &str, access_token: &str, mxc_uri: &str, extension: &str) -> Option<String> {
-    let rest = mxc_uri.strip_prefix("mxc://")?;
-    let (server_name, media_id) = rest.split_once('/')?;
-    let dir = media_cache_dir();
-    let filename = if extension.is_empty() { format!("{server_name}_{media_id}") } else { format!("{server_name}_{media_id}.{extension}") };
-    let path = dir.join(filename);
+    let mxc = Mxc::parse(mxc_uri)?;
+    let path = mxc.cache_path(&if extension.is_empty() { String::new() } else { format!(".{extension}") })?;
 
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Some(format!("file://{}", path.display()));
     }
 
-    let url = format!(
-        "{}/_matrix/client/v1/media/download/{}/{}",
-        homeserver_url.trim_end_matches('/'),
-        url::form_urlencoded::byte_serialize(server_name.as_bytes()).collect::<String>(),
-        url::form_urlencoded::byte_serialize(media_id.as_bytes()).collect::<String>(),
-    );
+    let url = mxc.url(homeserver_url, "download");
     let fetch = tokio::time::timeout(std::time::Duration::from_secs(20), http::get_bytes(&url, access_token)).await;
     let (status, bytes) = match fetch {
         Ok(Ok(v)) => v,
@@ -212,9 +277,7 @@ pub(crate) async fn cached_media_path(homeserver_url: &str, access_token: &str, 
         tracing::debug!("matrix: media fetch for {mxc_uri} returned HTTP {status}");
         return None;
     }
-    if tokio::fs::create_dir_all(&dir).await.is_err() || tokio::fs::write(&path, &bytes).await.is_err() {
-        return None;
-    }
+    crate::files::keep(&path, &bytes).await.ok()?;
     Some(format!("file://{}", path.display()))
 }
 
@@ -228,21 +291,18 @@ pub(crate) async fn cached_media_path(homeserver_url: &str, access_token: &str, 
 /// it - same reasoning as the unencrypted path needing to route around a
 /// plain Image having no way to send a Bearer header, plus here also no
 /// way to AES-decrypt on the fly.
-pub(crate) async fn cached_encrypted_media_path(homeserver_url: &str, access_token: &str, file: &Value, extension: &str) -> Option<String> {
+pub(crate) async fn cached_encrypted_media_path(account_id: &str, homeserver_url: &str, access_token: &str, file: &Value, extension: &str) -> Option<String> {
     use matrix_sdk_crypto::{AttachmentDecryptor, MediaEncryptionInfo};
     use std::io::{Cursor, Read};
 
     let mxc_uri = file["url"].as_str()?;
-    let rest = mxc_uri.strip_prefix("mxc://")?;
-    let (server_name, media_id) = rest.split_once('/')?;
-    let dir = media_cache_dir();
-    let filename = if extension.is_empty() { format!("{server_name}_{media_id}") } else { format!("{server_name}_{media_id}.{extension}") };
-    let path = dir.join(filename);
+    let mxc = Mxc::parse(mxc_uri)?;
+    let path = mxc.cache_path(&if extension.is_empty() { String::new() } else { format!(".{extension}") })?;
     // The key is in the event and nowhere else, so it is kept with the file:
     // without it, a picture that expires out of the cache could only ever be
     // fetched back as ciphertext. Kept for a file already here too, so one
     // cached before this was recorded can still come back.
-    crate::media_cache::record(&path, serde_json::json!({ "file": file, "ext": extension }));
+    crate::media_cache::record(&path, serde_json::json!({ "file": file, "ext": extension, "account": account_id }));
 
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Some(format!("file://{}", path.display()));
@@ -264,12 +324,7 @@ pub(crate) async fn cached_encrypted_media_path(homeserver_url: &str, access_tok
         }
     };
 
-    let download_url = format!(
-        "{}/_matrix/client/v1/media/download/{}/{}",
-        homeserver_url.trim_end_matches('/'),
-        url::form_urlencoded::byte_serialize(server_name.as_bytes()).collect::<String>(),
-        url::form_urlencoded::byte_serialize(media_id.as_bytes()).collect::<String>(),
-    );
+    let download_url = mxc.url(homeserver_url, "download");
     let fetch = tokio::time::timeout(std::time::Duration::from_secs(20), http::get_bytes(&download_url, access_token)).await;
     let (status, ciphertext) = match fetch {
         Ok(Ok(v)) => v,
@@ -301,9 +356,7 @@ pub(crate) async fn cached_encrypted_media_path(homeserver_url: &str, access_tok
         return None;
     }
 
-    if tokio::fs::create_dir_all(&dir).await.is_err() || tokio::fs::write(&path, &plaintext).await.is_err() {
-        return None;
-    }
+    crate::files::keep(&path, &plaintext).await.ok()?;
     Some(format!("file://{}", path.display()))
 }
 
@@ -526,7 +579,7 @@ pub(super) async fn http_client_post_bytes(url: &str, access_token: &str, conten
         .await
         .context("upload request failed")?;
     let status = resp.status();
-    let body: Value = resp.json().await.context("invalid JSON response")?;
+    let body: Value = resp.read_json().await.context("invalid JSON response")?;
     if !status.is_success() {
         anyhow::bail!("HTTP {status}: {body}");
     }
@@ -543,34 +596,61 @@ pub(super) async fn http_client_post_bytes(url: &str, access_token: &str, conten
 /// picture or a video: a file cached as plaintext before keys were recorded
 /// looks exactly like this, and its ciphertext written back would turn a
 /// missing picture into a broken one.
+/// Resolves which Matrix account may re-fetch a cached file (D19).
+///
+/// - When `account_hint` is supplied, uses ONLY that account (never falls back
+///   to another Matrix identity) and refuses if it is disconnected.
+/// - When `account_hint` is omitted, uses the sole connected Matrix account if
+///   exactly one exists; refuses when disconnected or ambiguous across multiple
+///   connected Matrix accounts.
+fn resolve_restore_account(state: &AppState, account_hint: Option<&str>) -> Result<crate::accounts::MatrixAccountConfig> {
+    if let Some(id) = account_hint {
+        if state.accounts.is_disconnected(id) {
+            anyhow::bail!("that Matrix account is disconnected");
+        }
+        let account = state
+            .accounts
+            .get_matrix(id)
+            .context("that Matrix account was not found")?;
+        if account.access_token.is_empty() {
+            anyhow::bail!("that Matrix account has no session token");
+        }
+        return Ok(account);
+    }
+    let mut connected: Vec<_> = state
+        .accounts
+        .all_matrix()
+        .into_iter()
+        .filter(|a| !a.access_token.is_empty() && !state.accounts.is_disconnected(&a.account_id()))
+        .collect();
+    match connected.len() {
+        0 => anyhow::bail!("no connected Matrix account to fetch it with"),
+        1 => Ok(connected.remove(0)),
+        _ => anyhow::bail!("cannot restore cached Matrix media without knowing which account owns it"),
+    }
+}
+
 pub(crate) async fn restore_cached(state: &AppState, path: &std::path::Path, account_hint: Option<&str>) -> Result<std::path::PathBuf> {
-    let account = account_hint
-        .and_then(|a| state.accounts.get_matrix(a))
-        .or_else(|| state.accounts.all_matrix().into_iter().find(|a| !a.access_token.is_empty()))
-        .context("no Matrix account to fetch it with")?;
+    let account = resolve_restore_account(state, account_hint)?;
     let (base, token) = (account.homeserver_url.as_str(), account.access_token.as_str());
     let name = path.file_name().and_then(|n| n.to_str()).context("not a cached file")?;
 
     if let Some(source) = crate::media_cache::source(path) {
         if source["file"].is_object() {
             let ext = source["ext"].as_str().unwrap_or("");
-            cached_encrypted_media_path(base, token, &source["file"], ext).await.context("the homeserver did not send it")?;
-            return Ok(path.to_path_buf());
+            let url = cached_encrypted_media_path(&account.account_id(), base, token, &source["file"], ext).await.context("the homeserver did not send it")?;
+            return Ok(local_path(&url));
         }
     }
 
-    let (server, rest) = name.split_once('_').context("not a cached Matrix file")?;
-    if let Some(id) = rest.strip_suffix(&format!("_thumb{THUMBNAIL_W}x{THUMBNAIL_H}")) {
-        cached_thumbnail_path(base, token, &format!("mxc://{server}/{id}")).await.context("the homeserver did not send it")?;
-        return Ok(path.to_path_buf());
+    let (mxc, suffix) = Mxc::from_cache_name(name).context("not a cached Matrix file")?;
+    if suffix == thumbnail_suffix() {
+        let url = cached_thumbnail_path(base, token, &mxc.uri()).await.context("the homeserver did not send it")?;
+        return Ok(local_path(&url));
     }
-    let id = rest.split('.').next().unwrap_or(rest);
-    let url = format!(
-        "{}/_matrix/client/v1/media/download/{}/{}",
-        base.trim_end_matches('/'),
-        url::form_urlencoded::byte_serialize(server.as_bytes()).collect::<String>(),
-        url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>(),
-    );
+    // Under the name it has now: one stored before a server's port was written as `+` has another.
+    let path = mxc.cache_path(&suffix).context("not a cached Matrix file")?;
+    let url = mxc.url(base, "download");
     let (status, bytes) = tokio::time::timeout(std::time::Duration::from_secs(20), http::get_bytes(&url, token))
         .await
         .context("the homeserver took too long")??;
@@ -580,9 +660,88 @@ pub(crate) async fn restore_cached(state: &AppState, path: &std::path::Path, acc
     if crate::backend::sneedchat::sniff_image_ext(&bytes).is_none() {
         anyhow::bail!("that file cannot be fetched again: it is not a picture or video, or it was encrypted and its key was not kept");
     }
-    tokio::fs::create_dir_all(media_cache_dir()).await?;
-    tokio::fs::write(path, &bytes).await?;
-    Ok(path.to_path_buf())
+    crate::files::keep(&path, &bytes).await?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn an_address_that_names_a_file_on_a_server_is_read() {
+        for (uri, name) in [
+            ("mxc://matrix.org/AbC-_1", "matrix.org_AbC-_1.png"),
+            ("mxc://example.org:8448/abc", "example.org+8448_abc.png"),
+            ("mxc://localhost/abc", "localhost_abc.png"),
+            ("mxc://192.0.2.1/abc", "192.0.2.1_abc.png"),
+        ] {
+            let mxc = Mxc::parse(uri).unwrap_or_else(|| panic!("{uri} is an address"));
+            let path = mxc.cache_path(".png").unwrap();
+            assert_eq!(path.parent(), Some(media_cache_dir().as_path()));
+            assert_eq!(path.file_name().unwrap().to_str().unwrap(), name);
+            // And the name says which file it was, for fetching it again.
+            assert_eq!(Mxc::from_cache_name(name), Some((mxc, ".png".to_string())));
+        }
+        let mxc = Mxc::parse("mxc://[2001:db8::1]:8448/abc").unwrap();
+        assert!(mxc.cache_path("").is_some());
+        assert_eq!(Mxc::parse("mxc://matrix.org/abc").unwrap().url("https://hs.example/", "download"), "https://hs.example/_matrix/client/v1/media/download/matrix.org/abc");
+    }
+
+    #[test]
+    fn a_name_from_before_ports_were_rewritten_and_a_thumbnails_are_read_back() {
+        let (mxc, suffix) = Mxc::from_cache_name("example.org:8448_abc.jpg").unwrap();
+        assert_eq!((mxc.uri().as_str(), suffix.as_str()), ("mxc://example.org:8448/abc", ".jpg"));
+        let (mxc, suffix) = Mxc::from_cache_name("matrix.org_a_b_thumb800x600").unwrap();
+        assert_eq!((mxc.uri().as_str(), suffix), ("mxc://matrix.org/a_b", thumbnail_suffix()));
+        assert_eq!(Mxc::from_cache_name("matrix.org_abc").unwrap().1, "");
+        assert!(Mxc::from_cache_name("no-server-in-it").is_none());
+    }
+
+    /// Finding D1: the server and the id come from whoever sent the event.
+    #[test]
+    fn an_address_whose_parts_are_anything_else_is_refused() {
+        for uri in [
+            "mxc://matrix.org/x\\..\\..\\a.bat",
+            "mxc://matrix.org/../a",
+            "mxc://matrix.org/..",
+            "mxc://matrix.org/a/b",
+            "mxc://matrix.org/a.png",
+            "mxc://matrix.org/a:b",
+            "mxc://matrix.org/%2e%2e%5ca",
+            "mxc://matrix.org/a?b",
+            "mxc://matrix.org/a#b",
+            "mxc://matrix.org/",
+            "mxc:///abc",
+            "mxc://\\\\host\\share/abc",
+            "mxc://\\\\?\\C:\\x/abc",
+            "mxc://C:\\x/abc",
+            "mxc://C:x/abc",
+            "mxc://../abc",
+            "mxc://a..b/abc",
+            "mxc://matrix.org:port/abc",
+            "mxc://matrix.org:/abc",
+            "mxc://matrix_org/abc",
+            "mxc://matrix.org\u{202e}/abc",
+            "https://matrix.org/abc",
+        ] {
+            assert_eq!(Mxc::parse(uri), None, "{uri}");
+        }
+    }
+
+    /// Nothing is asked of the disk or the homeserver for one.
+    #[tokio::test]
+    async fn media_with_such_an_address_is_not_fetched() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        for uri in ["mxc://\\\\127.0.0.1\\share/x", "mxc://matrix.org/x\\..\\..\\a.bat"] {
+            assert!(cached_media_path(&base, "token", uri, "").await.is_none());
+            assert!(cached_thumbnail_path(&base, "token", uri).await.is_none());
+            assert!(cached_encrypted_media_path("matrix:@a:example.org", &base, "token", &serde_json::json!({ "url": uri }), "").await.is_none());
+        }
+        let asked = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+        assert!(asked.is_err(), "the homeserver was asked for it");
+    }
 }
 
 #[cfg(test)]
@@ -814,5 +973,42 @@ mod voice_tests {
         assert_eq!(media_msgtype_and_mime("ogg"), ("m.audio", "audio/ogg"));
         assert_eq!(media_msgtype_and_mime("mp3"), ("m.audio", "audio/mpeg"));
         assert_eq!(media_msgtype_and_mime("wav"), ("m.audio", "audio/wav"));
+    }
+
+    #[test]
+    fn restore_cached_never_falls_back_to_another_or_disconnected_matrix_account() {
+        use super::resolve_restore_account;
+        let state = crate::backend::kick::testkit::simulated_daemon("matrix-restore-d19");
+        let a1 = crate::accounts::MatrixAccountConfig {
+            user_id: "@one:example.org".into(),
+            homeserver_url: "https://one.example.org".into(),
+            access_token: "tok-one".into(),
+            ..Default::default()
+        };
+        let a2 = crate::accounts::MatrixAccountConfig {
+            user_id: "@two:example.org".into(),
+            homeserver_url: "https://two.example.org".into(),
+            access_token: "tok-two".into(),
+            use_tor: true,
+            ..Default::default()
+        };
+        state.accounts.add_matrix(a1.clone()).unwrap();
+        state.accounts.add_matrix(a2.clone()).unwrap();
+
+        // Explicit account returns only that account.
+        assert_eq!(resolve_restore_account(&state, Some(&a1.account_id())).unwrap().user_id, "@one:example.org");
+        // Missing explicit account refuses rather than falling back to another account.
+        assert!(resolve_restore_account(&state, Some("matrix:@gone:example.org")).is_err());
+        // Ambiguous without hint refuses when two connected Matrix accounts exist.
+        assert!(resolve_restore_account(&state, None).is_err());
+
+        // Disconnecting a2: explicit a2 refuses, and None now unambiguously picks a1.
+        state.accounts.set_disconnected(&a2.account_id(), true).unwrap();
+        assert!(resolve_restore_account(&state, Some(&a2.account_id())).is_err());
+        assert_eq!(resolve_restore_account(&state, None).unwrap().user_id, "@one:example.org");
+
+        // Disconnecting a1 too: None refuses rather than using a disconnected account.
+        state.accounts.set_disconnected(&a1.account_id(), true).unwrap();
+        assert!(resolve_restore_account(&state, None).is_err());
     }
 }

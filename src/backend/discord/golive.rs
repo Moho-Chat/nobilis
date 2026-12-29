@@ -13,6 +13,7 @@
 //! connection already uses - a `STREAM_CREATE` naming the stream, and a
 //! `STREAM_SERVER_UPDATE` carrying the endpoint and token, in either order.
 
+use crate::net::body::Bounded as _;
 use crate::state::AppState;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -177,7 +178,7 @@ pub async fn fetch_stream_preview(state: &AppState, account_id: &str, stream_key
         return Ok(None);
     }
 
-    let body: Value = resp.json().await.context("reading stream preview answer")?;
+    let body: Value = resp.read_json().await.context("reading stream preview answer")?;
     let Some(cdn_url) = body["url"].as_str().filter(|u| !u.is_empty()) else {
         return Ok(None);
     };
@@ -204,7 +205,7 @@ pub async fn fetch_stream_preview(state: &AppState, account_id: &str, stream_key
         .unwrap_or("image/jpeg")
         .to_string();
 
-    let bytes = img_resp.bytes().await.context("reading stream preview image")?;
+    let bytes = img_resp.read_bytes(crate::net::body::PICTURE).await.context("reading stream preview image")?;
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -293,7 +294,8 @@ pub async fn note_stream(state: &AppState, account_id: &str, dispatch: &str, d: 
     // of this is documented, so the first time a real stream goes past is the
     // only chance to see what Discord actually sends - and a dispatch read
     // once from a log beats a field guessed at twice.
-    tracing::info!("discord[{account_id}]: {dispatch} {}", redacted(d));
+    tracing::info!("discord[{account_id}]: {dispatch}");
+    tracing::debug!("discord[{account_id}]: {dispatch} {}", redacted(d));
 
     let Some(stream_key) = d["stream_key"].as_str() else { return };
     let owner = StreamKey::owner(stream_key);
@@ -550,7 +552,8 @@ fn redacted(d: &Value) -> String {
 
 /// A stream that has ended, ours or anybody's.
 pub fn note_stream_gone(state: &AppState, account_id: &str, d: &Value) {
-    tracing::info!("discord[{account_id}]: STREAM_DELETE {}", redacted(d));
+    tracing::info!("discord[{account_id}]: STREAM_DELETE");
+    tracing::debug!("discord[{account_id}]: STREAM_DELETE {}", redacted(d));
     let Some(stream_key) = d["stream_key"].as_str() else { return };
     pending().lock().unwrap().remove(&slot(account_id, stream_key));
     state.events.emit(

@@ -4,6 +4,7 @@
 //! Attachment downloads follow redirects manually (up to 10 hops) so cookies are sent ONLY to Google hosts
 //! (`*.google.com`) and re-added if a `googleusercontent.com` hop redirects back to `chat.google.com`.
 
+use crate::net::body::Bounded as _;
 use super::pb;
 use super::session::{is_google, GcError, Session};
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,7 +20,6 @@ const GET_ATTACHMENT_URL: &str = "https://chat.google.com/api/get_attachment_url
 const UPLOAD_URL: &str = "https://chat.google.com/uploads";
 const FIFE_IMAGE_SIZE: &str = "w10000-h10000";
 const MAX_REDIRECTS: usize = 10;
-const MAX_DOWNLOAD_BYTES: usize = 100 * 1024 * 1024;
 
 /// A stable short name for an address (FNV-1a), so the same attachment maps to the same cache file.
 fn hash(text: &str) -> String {
@@ -31,28 +31,8 @@ fn hash(text: &str) -> String {
     format!("{h:016x}")
 }
 
-fn extension_of(name: Option<&str>, content_type: Option<&str>) -> String {
-    if let Some(ext) = name
-        .and_then(|n| n.rsplit_once('.'))
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .filter(|e| !e.is_empty() && e.len() <= 6 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-    {
-        return ext;
-    }
-    match content_type.unwrap_or("").split(';').next().unwrap_or("").trim() {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        "audio/mpeg" => "mp3",
-        "audio/ogg" => "ogg",
-        "application/pdf" => "pdf",
-        "text/plain" => "txt",
-        _ => "bin",
-    }
-    .to_string()
+fn extension_of(name: Option<&str>, content_type: Option<&str>) -> &'static str {
+    crate::files::cache_extension(name, content_type, "bin")
 }
 
 /// Builds the `get_attachment_url` fetch URL for an `UploadMetadata` annotation.
@@ -101,8 +81,8 @@ pub fn cached_external(account_id: &str, url: &str, content_type: Option<&str>) 
     Some(format!("file://{}", file.display()))
 }
 
-/// Downloads an attachment, following redirects manually and sending cookies only to Google hosts.
-pub async fn download_attachment(session: &Session, initial_url: &str) -> Result<Vec<u8>> {
+/// Saves an attachment to `to`, following redirects manually and sending cookies only to Google hosts.
+pub async fn download_attachment(session: &Session, initial_url: &str, to: &Path) -> Result<()> {
     let client = session.no_redirect_client();
     let mut current = initial_url.to_string();
     for _ in 0..MAX_REDIRECTS {
@@ -111,7 +91,7 @@ pub async fn download_attachment(session: &Session, initial_url: &str) -> Result
         if is_google(parsed.as_str()) {
             req = req.headers(session.headers(parsed.as_str()));
         }
-        let resp = req.send().await.context("downloading Google Chat attachment")?;
+        let resp = crate::net::body::begin(req).await.context("downloading Google Chat attachment")?;
         if is_google(resp.url().as_str()) {
             session.absorb(&resp);
         }
@@ -130,39 +110,22 @@ pub async fn download_attachment(session: &Session, initial_url: &str) -> Result
         if status >= 400 {
             bail!("Google Chat attachment returned HTTP {status}");
         }
-        if resp.content_length().is_some_and(|len| len as usize > MAX_DOWNLOAD_BYTES) {
-            bail!("attachment exceeds maximum size ({MAX_DOWNLOAD_BYTES} bytes)");
-        }
-        let bytes = resp.bytes().await.context("reading attachment body")?;
-        if bytes.len() > MAX_DOWNLOAD_BYTES {
-            bail!("attachment exceeds maximum size ({MAX_DOWNLOAD_BYTES} bytes)");
-        }
-        return Ok(bytes.to_vec());
+        resp.read_to_file(to, crate::media_cache::limit_for(to)).await.context("reading attachment body")?;
+        return Ok(());
     }
     bail!("attachment download exceeded {MAX_REDIRECTS} redirects")
 }
 
-/// Downloads an external URL without any Google cookies, over the account's route.
-async fn download_external(account_id: &str, url: &str) -> Result<Vec<u8>> {
-    if !url.starts_with("https://") {
-        bail!("refusing non-HTTPS external media URL");
-    }
-    let router = crate::net::route::router();
-    let client = router.client_if("googlechat-ext", router.routed(account_id), |b| {
-        b.user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))).timeout(std::time::Duration::from_secs(60))
-    });
-    let resp = client.get(url).send().await.with_context(|| format!("fetching {url}"))?;
+/// Saves an external URL to `to` without any Google cookies, over the account's route. The address is a message's, so
+/// only somewhere on the open internet is asked.
+async fn download_external(account_id: &str, url: &str, to: &Path) -> Result<()> {
+    let routed = crate::net::route::router().routed(account_id);
+    let resp = crate::net::address::get_for(["googlechat-ext", "googlechat-ext-own"], routed, url, &Default::default(), true).await.with_context(|| format!("fetching {url}"))?;
     if !resp.status().is_success() {
         bail!("{url} answered {}", resp.status());
     }
-    if resp.content_length().is_some_and(|len| len as usize > MAX_DOWNLOAD_BYTES) {
-        bail!("external media exceeds maximum size");
-    }
-    let bytes = resp.bytes().await.context("reading external media")?;
-    if bytes.len() > MAX_DOWNLOAD_BYTES {
-        bail!("external media exceeds maximum size");
-    }
-    Ok(bytes.to_vec())
+    resp.read_to_file(to, crate::media_cache::limit_for(to)).await.context("reading external media")?;
+    Ok(())
 }
 
 /// Fetches a cached file on demand when the window asks `restoreMedia`.
@@ -171,18 +134,12 @@ pub async fn restore_cached(state: &crate::state::AppState, file: &Path) -> Resu
     let account = source["account"].as_str().unwrap_or("");
     let url = source["url"].as_str().ok_or_else(|| anyhow!("no address was recorded for this file"))?;
     let auth = source["auth"].as_bool().unwrap_or(true);
-    let bytes = if auth {
+    if auth {
         let handle = state.runtime.googlechat_handle(account).ok_or_else(|| anyhow!("that Google Chat account is not connected"))?;
-        download_attachment(&handle.api.session, url).await?
+        download_attachment(&handle.api.session, url, file).await?;
     } else {
-        download_external(account, url).await?
-    };
-    if let Some(parent) = file.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        download_external(account, url, file).await?;
     }
-    let part = file.with_extension("part");
-    tokio::fs::write(&part, &bytes).await?;
-    tokio::fs::rename(&part, file).await.with_context(|| format!("writing {}", file.display()))?;
     Ok(file.to_path_buf())
 }
 
@@ -226,7 +183,7 @@ pub async fn upload_file(session: &Session, group_inner_id: &str, data: &[u8], f
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     if start_status != 200 {
-        let body = start_resp.text().await.unwrap_or_default();
+        let body = start_resp.read_text().await.unwrap_or_default();
         return Err(GcError::Status { status: start_status, body });
     }
     let next_url = next_url.ok_or_else(|| GcError::Network("upload start response missing x-goog-upload-url".into()))?;
@@ -251,7 +208,7 @@ pub async fn upload_file(session: &Session, group_inner_id: &str, data: &[u8], f
         .map_err(|e| GcError::Network(crate::backend::mattermost::api::network_words(&e)))?;
     session.absorb(&finalize_resp);
     let fin_status = finalize_resp.status().as_u16();
-    let fin_bytes = finalize_resp.bytes().await.map_err(|e| GcError::Network(e.to_string()))?;
+    let fin_bytes = finalize_resp.read_bytes(crate::net::body::ANSWER).await.map_err(|e| GcError::Network(e.to_string()))?;
     if fin_status != 200 {
         return Err(GcError::Status { status: fin_status, body: String::from_utf8_lossy(&fin_bytes[..fin_bytes.len().min(512)]).into_owned() });
     }

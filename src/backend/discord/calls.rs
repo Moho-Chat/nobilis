@@ -4,6 +4,7 @@
 //! beside this - what is here is the part Discord's gateway negotiates
 //! before any of it can start.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// What to call the person a voice state belongs to.
@@ -237,7 +238,7 @@ pub async fn ring(state: &AppState, account_id: &str, channel_id: &str) -> Resul
     .context("ringing")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("Discord API error {status}: {text}");
     }
     Ok(())
@@ -334,7 +335,7 @@ async fn patch_own_voice_state(state: &AppState, account_id: &str, guild_id: &st
     .context("changing your place on the stage")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         // 403 is the ordinary answer to stepping up uninvited, and worth
         // saying in words rather than as a status line.
         if status == reqwest::StatusCode::FORBIDDEN {

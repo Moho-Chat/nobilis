@@ -396,7 +396,8 @@ pub async fn connect(
         // saying them cost two live attempts that could report only that
         // nothing had arrived.
         saw.push(message["op"].as_u64().unwrap_or(u64::MAX));
-        tracing::info!("discord[{account_id}]: stream op {} {}", message["op"], super::gateway::brief(&message["d"]));
+        tracing::info!("discord[{account_id}]: stream op {}", message["op"]);
+        tracing::debug!("discord[{account_id}]: stream op {} {}", message["op"], super::gateway::brief(&message["d"]));
         match message["op"].as_u64() {
             // Hello. The heartbeat starts from here rather than after the
             // handshake: a voice gateway expects one from this moment, and a
@@ -501,7 +502,8 @@ pub async fn connect(
         }
         let WsMessage::Text(text) = frame else { continue };
         let message: Value = serde_json::from_str(&text).unwrap_or_default();
-        tracing::info!("discord[{account_id}]: stream op {} {}", message["op"], super::gateway::brief(&message["d"]));
+        tracing::info!("discord[{account_id}]: stream op {}", message["op"]);
+        tracing::debug!("discord[{account_id}]: stream op {} {}", message["op"], super::gateway::brief(&message["d"]));
         if message["op"].as_u64() == Some(4) {
             key = message["d"]["secret_key"]
                 .as_array()

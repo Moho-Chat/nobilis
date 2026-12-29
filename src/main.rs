@@ -3,18 +3,23 @@
 // Nothing in nobilis is unsafe but the two allocator calls below, each allowed
 // on its own function. A new `unsafe` anywhere else fails the build (#256).
 #![deny(unsafe_code)]
+mod account_servers;
 mod accounts;
 mod apm;
+mod atrest;
 mod audio;
 mod backend;
+mod channel_demand;
 mod commands;
 mod events;
 mod export;
+mod files;
 mod gifs;
 mod highlights;
 mod ignores;
 mod ipc;
 mod logfile;
+mod logscrub;
 mod media_cache;
 mod model;
 mod notify;
@@ -50,6 +55,8 @@ struct Options {
     socket_path: Option<PathBuf>,
     /// Where to keep the log as well as printing it (see logfile.rs).
     log_file: Option<PathBuf>,
+    /// The person has said that the files there now are the ones they want, sealed or not (see atrest.rs).
+    accept_restored: bool,
 }
 
 /// Where this daemon keeps accounts, keys and its lock.
@@ -77,6 +84,7 @@ fn parse_args() -> Options {
     let mut data_dir = default_data_dir();
     let mut socket_path = None;
     let mut log_file = None;
+    let mut accept_restored = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -96,11 +104,12 @@ fn parse_args() -> Options {
                     log_file = Some(PathBuf::from(v));
                 }
             }
+            "--accept-restored" => accept_restored = true,
             other => eprintln!("nobilis: ignoring unrecognized argument {other:?}"),
         }
     }
 
-    Options { data_dir, socket_path, log_file }
+    Options { data_dir, socket_path, log_file, accept_restored }
 }
 
 /// Cuts every buffer back to the cap, and gives the space back.
@@ -202,6 +211,8 @@ fn init_logging() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(std::io::stdout().is_terminal())
+                // Addresses cut to their host before anything is written (`logscrub`).
+                .with_writer(logscrub::Scrubbed(std::io::stdout))
                 // A line that cannot be written is dropped, and nothing else. The
                 // daemon outlives the window that started it, and takes that window's
                 // pipes with it as dead ends: tracing-subscriber's default reports
@@ -211,7 +222,7 @@ fn init_logging() {
                 .log_internal_errors(false),
         )
         // The same lines in the log file, once a frontend has named one.
-        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(logfile::make_writer).log_internal_errors(false))
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(logscrub::Scrubbed(logfile::make_writer)).log_internal_errors(false))
         .init();
 
     // A panic is the line most worth having, and stderr is the dead pipe above.
@@ -373,8 +384,21 @@ async fn run() -> Result<()> {
 
     let store = Store::open(&opts.data_dir.join("scrollback.db"))
         .context("opening scrollback store")?;
-    let accounts = AccountStore::open(opts.data_dir.join("accounts.toml"))
-        .context("opening account store")?;
+    if opts.accept_restored {
+        tracing::info!("the files there now are accepted, sealed or not");
+        atrest::ledger().accept_what_is_there().context("noting that the restored files are accepted")?;
+    }
+    let accounts = match AccountStore::open(opts.data_dir.join("accounts.toml")).context("opening account store") {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            let Some(problem) = atrest::startup_problem(&opts.data_dir, &e) else { return Err(e) };
+            tracing::error!("{e:#}");
+            println!("{problem}");
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::process::exit(atrest::NEEDS_THE_PERSON);
+        }
+    };
 
     let tor = Arc::new(net::tor::TorManager::new(&opts.data_dir));
     // The network settings used to live on each Sneedchat account, which left
@@ -386,6 +410,10 @@ async fn run() -> Result<()> {
         tunnel_all: false,
     });
     net::route::install(Arc::new(net::route::Router::open(opts.data_dir.join("net.toml"), tor.clone(), carried)));
+    // Mark every stored account (including disconnected ones) and their tokens
+    // before any connection or RPC runs, so unknown-token fail-closed routing
+    // knows genuinely direct accounts and never leaks disconnected routed ones.
+    accounts.mark_all_in_router(net::route::router());
     let state = AppState {
         store: Arc::new(store),
         accounts: Arc::new(accounts),
@@ -499,13 +527,15 @@ async fn run() -> Result<()> {
 
     tokio::spawn(run_housekeeping(state.clone()));
     tokio::spawn(keep_layout(state.clone()));
+    tokio::spawn(reap_idle_channels(state.clone()));
+    tokio::spawn(atrest::announce(state.clone()));
 
     let socket_path = opts.socket_path.unwrap_or_else(rpc::default_socket_path);
     let rpc_state = state.clone();
 
     let shutdown_rpc = state.shutdown.clone();
-    tokio::select! {
-        result = rpc::start(rpc_state, socket_path) => result,
+    let ended = tokio::select! {
+        result = rpc::start(rpc_state, opts.data_dir, socket_path) => result,
         // Either route - a signal, or a client asking over the socket -
         // takes the same clean exit below.
         _ = shutdown_signal() => {
@@ -529,6 +559,20 @@ async fn run() -> Result<()> {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             Ok(())
         }
+    };
+    ipc::part();
+    ended
+}
+
+/// Moves on-demand Kick and Twitch channels back to idle once an hour has
+/// passed after the last window stopped showing them (and no stream player is
+/// open on them).
+async fn reap_idle_channels(state: AppState) {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        state.runtime.demand_reap_idle(&state);
     }
 }
 

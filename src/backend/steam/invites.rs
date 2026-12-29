@@ -11,6 +11,7 @@
 //! official client does; a link received is read for the account it is from and
 //! turned into the ordinary request to be friends.
 
+use crate::net::body::Bounded as _;
 use super::link::Link;
 use super::web;
 use serde_json::Value;
@@ -100,7 +101,7 @@ pub async fn list(link: &Link, key: &str, steamid: u64, refresh_token: &str) -> 
         .await
         .map_err(|e| format!("could not reach Steam's website: {e}"))?;
     let status = response.status();
-    let answer = plain_json(&response.bytes().await.map_err(|e| e.to_string())?);
+    let answer = plain_json(&response.read_bytes(crate::net::body::ANSWER).await.map_err(|e| e.to_string())?);
     if !status.is_success() {
         return Err(web::explain(status, &answer));
     }
@@ -113,7 +114,7 @@ pub async fn create(link: &Link, key: &str, steamid: u64, refresh_token: &str) -
     let form = reqwest::multipart::Form::new().text("sessionid", session).text("steamid_user", steamid.to_string()).text("duration", "2592000");
     let response = http.post("https://steamcommunity.com/invites/ajaxcreate").header("Cookie", cookie).multipart(form).send().await.map_err(|e| format!("could not reach Steam's website: {e}"))?;
     let status = response.status();
-    let answer = plain_json(&response.bytes().await.map_err(|e| e.to_string())?);
+    let answer = plain_json(&response.read_bytes(crate::net::body::ANSWER).await.map_err(|e| e.to_string())?);
     if !status.is_success() {
         return Err(web::explain(status, &answer));
     }
@@ -129,7 +130,7 @@ pub async fn revoke(link: &Link, key: &str, steamid: u64, refresh_token: &str, t
     let form = reqwest::multipart::Form::new().text("sessionid", session).text("invite_token", token.to_string()).text("steamid_user", steamid.to_string());
     let response = http.post("https://steamcommunity.com/invites/ajaxrevoke").header("Cookie", cookie).multipart(form).send().await.map_err(|e| format!("could not reach Steam's website: {e}"))?;
     let status = response.status();
-    let answer = plain_json(&response.bytes().await.map_err(|e| e.to_string())?);
+    let answer = plain_json(&response.read_bytes(crate::net::body::ANSWER).await.map_err(|e| e.to_string())?);
     if status.is_success() && answer["success"].as_i64() == Some(1) {
         Ok(())
     } else if answer["success"].as_i64().is_some_and(|c| c > 1) || !status.is_success() {

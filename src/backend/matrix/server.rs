@@ -100,7 +100,8 @@ pub async fn read_facts(homeserver_url: &str, access_token: &str) -> ServerFacts
         ..ServerFacts::default()
     };
 
-    if let Ok(answer) = http::get_json_anonymous(&format!("{base}/_matrix/client/versions")).await {
+    let routed = crate::net::route::router().routed_token(access_token);
+    if let Ok(answer) = http::get_json_routed(&format!("{base}/_matrix/client/versions"), routed).await {
         facts.versions = string_list(&answer["versions"]);
         if let Some(flags) = answer["unstable_features"].as_object() {
             facts.unstable = flags.iter().filter(|(_, on)| on.as_bool() == Some(true)).map(|(name, _)| name.clone()).collect();

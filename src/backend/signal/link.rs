@@ -68,12 +68,12 @@ struct Linked {
 }
 
 /// Starts a link. Answers at once; the rest is events.
-pub fn start(state: AppState, login_id: String) {
+pub fn start(state: AppState, login_id: String, route: crate::net::route::SignInRoute) {
     let (stop_tx, stop_rx) = oneshot::channel();
     waiting().lock().unwrap().insert(login_id.clone(), stop_tx);
     let events = state.clone();
     let id = login_id.clone();
-    let done = local::run("signal-link", move || flow(events, id, stop_rx));
+    let done = local::run("signal-link", move || flow(events, id, route, stop_rx));
     tokio::spawn(async move {
         let outcome = done.await.unwrap_or_else(|_| Err(anyhow!("the link stopped unexpectedly")));
         waiting().lock().unwrap().remove(&login_id);
@@ -105,11 +105,9 @@ fn qr_path(login_id: &str) -> std::path::PathBuf {
 }
 
 /// The whole link, on its thread. `None` when the person stopped it.
-async fn flow(state: AppState, login_id: String, mut stop: oneshot::Receiver<()>) -> Result<Option<SignalAccountConfig>> {
-    // Through the route the form asked for, if any; the account made from this link keeps it.
-    let route = crate::net::route::pending_key("signal");
-    let routed = crate::net::route::router().routed(&route);
-    super::network::prepare(routed).await.map_err(|e| anyhow!("the route is not ready: {e}"))?;
+async fn flow(state: AppState, login_id: String, route: crate::net::route::SignInRoute, mut stop: oneshot::Receiver<()>) -> Result<Option<SignalAccountConfig>> {
+    // Through the route captured when the link began; the account made from this link keeps it.
+    super::network::prepare(route.routed()).await.map_err(|e| anyhow!("the route is not ready: {e}"))?;
     let path = store::path_for_link(&login_id);
     let outcome = linking(&state, &login_id, &path, &mut stop).await;
     match outcome {
@@ -120,12 +118,12 @@ async fn flow(state: AppState, login_id: String, mut stop: oneshot::Receiver<()>
                 number: linked.number,
                 device_id: linked.device_id,
                 device_name: linked.device_name,
-                use_tor: crate::net::route::router().wanted(&route),
+                use_tor: route.use_tor(),
                 ..Default::default()
             };
             tracing::info!("signal: linked as device {} (history offered: {})", config.device_id, linked.history_offered);
             // The store is the account's now, under its own name; the account is written after the keys are safe.
-            take_over(&path, &store::path_for(&config.aci)).context("saving the account's keys")?;
+            take_over(&path, &store::AccountFiles::of(&config.aci)).context("saving the account's keys")?;
             // Read afresh into the new store, not remembered from an earlier link.
             super::storage::forget(&config.account_id());
             let saved = state.accounts.add_signal(config)?;
@@ -133,19 +131,20 @@ async fn flow(state: AppState, login_id: String, mut stop: oneshot::Receiver<()>
             Ok(Some(saved))
         }
         other => {
-            store::delete_files(&path);
+            store::delete_link(&path);
             let _ = std::fs::remove_file(qr_path(&login_id));
             other.map(|_| None)
         }
     }
 }
 
-/// Gives a link's store its account's name. Linked again, the account's old store goes with keys that are no use any
-/// more, but not what it knew of messages still to disappear: those are in the scrollback yet, and without it they
+/// Makes a link's store its account's. Linked again, the account's old store goes with keys that are no use any
+/// more (once the new one is in use, see `store::AccountFiles`), but not what it knew of messages still to disappear: those are in the scrollback yet, and without it they
 /// stayed there for good.
-fn take_over(link: &std::path::Path, account: &std::path::Path) -> store::Result<()> {
-    if account.exists() {
-        match SignalStore::open(account, OnNewIdentity::Trust).and_then(|old| old.expiry_all()) {
+fn take_over(link: &std::path::Path, account: &store::AccountFiles) -> store::Result<()> {
+    let old = account.current();
+    if old.exists() {
+        match SignalStore::open(&old, OnNewIdentity::Trust).and_then(|old| old.expiry_all()) {
             Ok(waiting) if !waiting.is_empty() => {
                 let new = SignalStore::open(link, OnNewIdentity::Trust)?;
                 for expiry in &waiting {
@@ -157,7 +156,7 @@ fn take_over(link: &std::path::Path, account: &std::path::Path) -> store::Result
             Err(e) => tracing::warn!("signal: what was to disappear was not carried over from the earlier link: {e}"),
         }
     }
-    store::relocate(link, account)
+    account.publish(link)
 }
 
 /// Shows a code, waits for it to be scanned, and shows a new one when it is not. `None` when stopped.
@@ -174,7 +173,7 @@ async fn linking(state: &AppState, login_id: &str, path: &std::path::Path, stop:
         }
         // Each attempt starts from an empty store: the library clears the registration itself, and a half-finished
         // one must not leave keys behind for the next.
-        store::delete_files(path);
+        store::delete_link(path);
         let store = SignalStore::open(path, OnNewIdentity::Trust).context("opening the account's store")?;
         let (url_tx, url_rx) = futures::channel::oneshot::channel();
         let got_code = std::cell::Cell::new(false);
@@ -245,16 +244,17 @@ mod tests {
     #[test]
     fn linking_again_keeps_what_was_still_to_disappear() {
         let dir = tempfile::tempdir().unwrap();
-        let (link, account) = (dir.path().join("link-1.db"), dir.path().join("account.db"));
+        let link = dir.path().join("link-1.db");
+        let account = store::AccountFiles::within(dir.path().to_path_buf(), "account");
         let row = store::Expiry { buffer_id: "b".into(), msg_id: "5-x".into(), thread_remote: "p:x".into(), sent_ms: 5, seconds: 60, deadline: Some(65) };
         {
-            let old = SignalStore::open(&account, OnNewIdentity::Trust).unwrap();
+            let old = SignalStore::open(&account.current(), OnNewIdentity::Trust).unwrap();
             old.expiry_add(&row).unwrap();
             old.set_blob("old", b"1").unwrap();
             SignalStore::open(&link, OnNewIdentity::Trust).unwrap().set_blob("new", b"1").unwrap();
         }
         take_over(&link, &account).unwrap();
-        let now = SignalStore::open(&account, OnNewIdentity::Trust).unwrap();
+        let now = SignalStore::open(&account.current(), OnNewIdentity::Trust).unwrap();
         assert_eq!(now.expiry_all().unwrap(), [row]);
         assert!(now.blob("new").unwrap().is_some() && now.blob("old").unwrap().is_none(), "the new link's store, not the old");
         assert!(!link.exists());

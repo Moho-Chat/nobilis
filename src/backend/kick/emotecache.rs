@@ -21,9 +21,14 @@
 //! URL to ask for. Discord is the comparison: its emoji have a size parameter,
 //! so its path never needed any of this.
 
+use crate::net::body::Bounded as _;
 use anyhow::{bail, Context, Result};
 use std::io::Cursor;
 use std::path::PathBuf;
+
+fn is_emote_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
 
 /// The longest edge a cached emote is stored at.
 ///
@@ -129,7 +134,13 @@ pub fn shrink(bytes: &[u8], px: u32) -> Result<(Vec<u8>, &'static str)> {
 /// `None` rather than an error on every failure path: a missing emote should
 /// leave the caller free to fall back to Kick's own URL, which still draws the
 /// right picture - just an expensive one.
+///
+/// The id names a file and is part of an address, so it is a number, which is
+/// all Kick gives an emote. The window sends it, from a message's text.
 pub async fn local_copy(http: &reqwest::Client, id: &str) -> Option<String> {
+    if !is_emote_id(id) {
+        return None;
+    }
     let dir = emote_cache_dir();
     for ext in ["gif", "png"] {
         let path = dir.join(format!("{id}.{ext}"));
@@ -142,8 +153,8 @@ pub async fn local_copy(http: &reqwest::Client, id: &str) -> Option<String> {
     let fetch = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let res = http.get(&url).send().await?;
         let status = res.status();
-        let bytes = res.bytes().await?;
-        Ok::<_, reqwest::Error>((status, bytes))
+        let bytes = res.read_bytes(crate::net::body::PICTURE).await?;
+        Ok::<_, anyhow::Error>((status, bytes))
     })
     .await;
     let (status, bytes) = match fetch {
@@ -165,8 +176,7 @@ pub async fn local_copy(http: &reqwest::Client, id: &str) -> Option<String> {
     // Off the runtime: resizing thirty-five frames is the one genuinely
     // CPU-bound thing this daemon does, and doing it inline would stall
     // whichever worker thread picked it up for a tenth of a second per emote.
-    let raw = bytes.to_vec();
-    let shrunk = tokio::task::spawn_blocking(move || shrink(&raw, EMOTE_PX)).await;
+    let shrunk = tokio::task::spawn_blocking(move || shrink(&bytes, EMOTE_PX)).await;
     let (small, ext) = match shrunk {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
@@ -179,20 +189,10 @@ pub async fn local_copy(http: &reqwest::Client, id: &str) -> Option<String> {
         }
     };
 
-    if tokio::fs::create_dir_all(&dir).await.is_err() {
-        return None;
-    }
     // Written aside and renamed, so a reader never finds a half-written emote:
     // the name appearing is the whole file appearing.
     let path = dir.join(format!("{id}.{ext}"));
-    let part = dir.join(format!("{id}.{ext}.part"));
-    if tokio::fs::write(&part, &small).await.is_err() {
-        return None;
-    }
-    if tokio::fs::rename(&part, &path).await.is_err() {
-        let _ = tokio::fs::remove_file(&part).await;
-        return None;
-    }
+    crate::files::keep(&path, &small).await.ok()?;
     Some(format!("file://{}", path.display()))
 }
 
@@ -260,7 +260,8 @@ pub async fn resolve(ids: &[String]) -> std::collections::BTreeMap<String, Strin
             Some(url) => {
                 out.insert(id.clone(), url.clone());
             }
-            None => wanted.push(id.clone()),
+            None if is_emote_id(id) => wanted.push(id.clone()),
+            None => {}
         }
     }
 
@@ -286,7 +287,7 @@ pub async fn resolve(ids: &[String]) -> std::collections::BTreeMap<String, Strin
 pub async fn restore_cached(path: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::Context;
     let id = path.file_stem().and_then(|n| n.to_str()).context("not a cached emote")?;
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+    if !is_emote_id(id) {
         anyhow::bail!("not a cached emote");
     }
     let client = http().context("no client to fetch it with")?;
@@ -411,5 +412,15 @@ mod tests {
         assert!(is_gif(b"GIF87a\x00\x00"));
         assert!(!is_gif(b"\x89PNG\r\n\x1a\n"));
         assert!(!is_gif(b""));
+    }
+
+    /// Finding D12: the id comes out of a message's text and names a file.
+    #[tokio::test]
+    async fn an_emotes_id_is_a_number_and_nothing_else_is_looked_for() {
+        assert!(is_emote_id("1082364"));
+        for no in ["", "../x", "1/2", "1a", "1.png", "-1", "\u{661}", "123456789012345678901"] {
+            assert!(!is_emote_id(no), "{no:?}");
+            assert_eq!(local_copy(&reqwest::Client::new(), no).await, None);
+        }
     }
 }

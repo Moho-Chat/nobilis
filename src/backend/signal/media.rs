@@ -42,26 +42,8 @@ fn hash(text: &str) -> String {
     format!("{h:016x}")
 }
 
-fn extension_of(name: Option<&str>, content_type: Option<&str>) -> String {
-    if let Some(ext) = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())) {
-        return ext;
-    }
-    match content_type.unwrap_or("") {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "image/heic" => "heic",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        "video/quicktime" => "mov",
-        "audio/mpeg" => "mp3",
-        "audio/aac" | "audio/mp4" => "m4a",
-        "audio/ogg" => "ogg",
-        "application/pdf" => "pdf",
-        _ => "bin",
-    }
-    .to_string()
+fn extension_of(name: Option<&str>, content_type: Option<&str>) -> &'static str {
+    crate::files::cache_extension(name, content_type, "bin")
 }
 
 fn kind_of(content_type: &str) -> &'static str {
@@ -129,13 +111,7 @@ pub fn avatar_of(account_id: &str, who: &Uuid) -> Option<String> {
 /// Keeps a person's picture, whole and renamed into place.
 pub async fn keep_avatar(account_id: &str, who: &Uuid, bytes: &[u8]) -> Result<()> {
     let path = avatar_path(account_id, who);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let part = path.with_extension("part");
-    tokio::fs::write(&part, bytes).await?;
-    tokio::fs::rename(&part, &path).await.with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    crate::files::keep(&path, bytes).await.with_context(|| format!("writing {}", path.display()))
 }
 
 /// The data message a stored content carries, whichever way it came: from somebody, from the phone, or as an edit.
@@ -223,12 +199,7 @@ pub async fn restore_cached(state: &AppState, path: &Path) -> Result<PathBuf> {
     let author = source["author"].as_str().and_then(|a| Uuid::parse_str(a).ok());
     let handle = state.runtime.signal_handle(account).ok_or_else(|| anyhow!("that Signal account is not connected"))?;
     let bytes = fetch(&handle, thread, ts, index, author).await?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let part = path.with_extension("part");
-    tokio::fs::write(&part, &bytes).await?;
-    tokio::fs::rename(&part, path).await.with_context(|| format!("writing {}", path.display()))?;
+    crate::files::keep(path, &bytes).await.with_context(|| format!("writing {}", path.display()))?;
     Ok(path.to_path_buf())
 }
 
@@ -274,7 +245,7 @@ mod tests {
         assert_eq!((list[0].width, list[0].height, list[0].size, list[0].blurhash.as_deref()), (Some(3), Some(4), Some(10), Some("LKO2")));
         assert_eq!(list[2].filename.as_deref(), Some("a.pdf"));
         let paths: Vec<_> = list.iter().map(|a| a.path.clone().unwrap()).collect();
-        assert!(paths[0].ends_with(".jpg") && paths[2].ends_with(".pdf"), "{paths:?}");
+        assert!(paths[0].ends_with(".jpg") && paths[2].ends_with(".bin"), "{paths:?}");
         assert!(paths[0].replace('\\', "/").contains("/signal-media/"), "{paths:?}");
         assert_eq!(paths.iter().collect::<std::collections::HashSet<_>>().len(), 3, "each has a name of its own");
         // The same attachment is the same file on the next run.

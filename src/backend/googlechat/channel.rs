@@ -17,6 +17,7 @@
 //! A session id is given up after an hour and a half (a long-lived one runs into a server bug), and when the server
 //! says it does not know it ("Unknown SID"): the caller registers again.
 
+use crate::net::body::Bounded as _;
 use super::pb;
 use super::session::{GcError, Session, BASE};
 use futures::StreamExt;
@@ -131,7 +132,7 @@ impl<'a> Channel<'a> {
         self.session.absorb(&response);
         let status = response.status().as_u16();
         if status != 200 {
-            let body = response.text().await.unwrap_or_default();
+            let body = response.read_text().await.unwrap_or_default();
             return Err(GcError::Status { status, body });
         }
         Ok(())
@@ -167,7 +168,7 @@ impl<'a> Channel<'a> {
         let status = response.status();
         if !status.is_success() {
             let reason = status.canonical_reason().unwrap_or("").to_string();
-            let body = response.text().await.unwrap_or_default();
+            let body = response.read_text().await.unwrap_or_default();
             return Err(PollError::End(match status.as_u16() {
                 400 if body.contains("Unknown SID") || reason.contains("Unknown SID") => End::UnknownSid,
                 401 => End::SignedOut,
@@ -189,6 +190,8 @@ impl<'a> Channel<'a> {
         }
 
         let mut parser = super::chunk::ChunkParser::default();
+        // The event stream: it has no end, and is parsed as it comes rather than held.
+        #[allow(clippy::disallowed_methods)]
         let mut body = response.bytes_stream();
         loop {
             let next = match tokio::time::timeout(IDLE, body.next()).await {
@@ -228,7 +231,7 @@ impl<'a> Channel<'a> {
         match tokio::time::timeout(Duration::from_secs(30), request).await {
             Ok(Ok(response)) => {
                 self.session.absorb(&response);
-                let _ = tokio::time::timeout(Duration::from_secs(10), response.bytes()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(10), crate::net::body::Bounded::read_text(response)).await;
                 Ok(())
             }
             Ok(Err(e)) => Err(GcError::Network(crate::backend::mattermost::api::network_words(&e))),
@@ -267,7 +270,7 @@ impl<'a> Channel<'a> {
         self.session.absorb(&response);
         let status = response.status().as_u16();
         if status != 200 {
-            let body = response.text().await.unwrap_or_default();
+            let body = response.read_text().await.unwrap_or_default();
             return Err(GcError::Status { status, body });
         }
         Ok(())

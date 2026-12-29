@@ -22,6 +22,7 @@
 //! Each account has one session of its kind, so run this with those accounts
 //! signed out of any moho that is open, or it takes their place.
 
+use crate::net::body::Bounded as _;
 use super::connect;
 use super::history::Past;
 use crate::accounts::SteamAccountConfig;
@@ -1413,7 +1414,7 @@ async fn the_websites_account_answers_look_like_this() {
         .send()
         .await
         .unwrap();
-    let made_text = made.text().await.unwrap_or_default();
+    let made_text = made.read_text().await.unwrap_or_default();
     let made_value: serde_json::Value =
         serde_json::from_str(&made_text).unwrap_or(serde_json::Value::Null);
     println!("SHAPE create -> {}", shape(&made_value, 0));
@@ -1454,7 +1455,7 @@ async fn the_websites_account_answers_look_like_this() {
             .await
             .unwrap();
         let status = r.status();
-        let text = r.text().await.unwrap_or_default();
+        let text = r.read_text().await.unwrap_or_default();
         println!(
             "REVOKE {path} -> {status} {}",
             text.chars()
@@ -1478,7 +1479,7 @@ async fn the_websites_account_answers_look_like_this() {
             .await
             .unwrap();
         let status = r.status();
-        let text = r.text().await.unwrap_or_default();
+        let text = r.read_text().await.unwrap_or_default();
         let value: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
         println!(
@@ -1561,15 +1562,15 @@ async fn invite_links_are_listed_made_and_revoked() {
 async fn a_scan_to_sign_in_begins_and_waits_for_a_phone() {
     crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-qr");
-    let key = crate::net::route::pending_key("steam");
-    let servers = super::cm::discover(&key, 0)
+    let route = crate::net::route::SignInRoute::capture("steam", false, false);
+    let servers = super::cm::discover(route.key(), 0)
         .await
         .expect("Steam's server list");
     let urls: Vec<String> = servers.iter().take(4).map(|s| s.url()).collect();
     let (cancel, cancelled) = tokio::sync::mpsc::unbounded_channel::<String>();
     let task = tokio::spawn({
         let state = state.clone();
-        async move { super::login::flow_qr(&state, "probe-qr", &urls, cancelled).await }
+        async move { super::login::flow_qr(&state, "probe-qr", &urls, route, cancelled).await }
     });
     tokio::time::sleep(Duration::from_secs(8)).await;
     let path = crate::media_cache::transient_dir().join("moho-steam-qr-probe-qr.png");

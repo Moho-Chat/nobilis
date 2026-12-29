@@ -26,7 +26,7 @@ pub struct Principal {
 impl Principal {
     /// A principal as a `presence` or `joined` frame lists one.
     pub fn from_value(v: &Value) -> Option<Self> {
-        let uuid = v["principal_uuid"].as_str()?.to_string();
+        let uuid = v["principal_uuid"].as_str().filter(|u| crate::files::is_id(u))?.to_string();
         let name = v["display_name"].as_str().filter(|n| !n.is_empty())?.to_string();
         let avatar = v["avatar_url"].as_str().filter(|a| !a.is_empty()).map(str::to_string);
         let badges = v["badges"].as_array().map(|b| b.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -111,7 +111,7 @@ impl Entry {
     /// name and picture are carried.
     pub fn row_author(&self) -> Option<Principal> {
         let html = self.html.as_deref()?;
-        let uuid = attr(html, "data-author-uuid").or_else(|| self.author.clone())?;
+        let uuid = attr(html, "data-author-uuid").or_else(|| self.author.clone()).filter(|u| crate::files::is_id(u))?;
         let name = between(html, "class=\"chat-author\">", "</span>").map(|n| unescape_html(n).trim().to_string()).filter(|n| !n.is_empty())?;
         let avatar = tag_with_class(html, "img", "chat-avatar").and_then(|tag| attr(tag, "src")).map(|s| unescape_html(&s));
         let mut badges = Vec::new();

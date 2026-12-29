@@ -39,7 +39,25 @@ pub(super) fn announce_stream(state: &AppState, buffer_id: &str, channel: &api::
         "following": following,
     });
     state.runtime.set_kick_stream(buffer_id, stream.clone());
+    state.runtime.mark_kick_stream_fetched(buffer_id);
     state.events.emit("kickStream", stream);
+    if let Some((account_id, _)) = buffer_id.split_once('|') {
+        let stream_id = channel.live.as_ref().and_then(|l| l.id).map(|id| id.to_string());
+        let title = channel.live.as_ref().map(|l| l.title.as_str());
+        let category = channel.live.as_ref().and_then(|l| l.category.as_deref());
+        let display = if channel.username.is_empty() { channel.slug.as_str() } else { channel.username.as_str() };
+        state.runtime.observe_live_status(
+            state,
+            account_id,
+            buffer_id,
+            display,
+            channel.live.is_some(),
+            stream_id.as_deref(),
+            title,
+            category,
+            channel.avatar_url.as_deref(),
+        );
+    }
 }
 
 /// How long before an address stops being accepted a new one is asked for.
@@ -63,7 +81,7 @@ pub(super) async fn playback_for(state: &AppState, buffer_id: &str, http: &reqwe
     match api::playback(http, &channel.slug).await {
         Ok(p) => {
             if p.ads_opt_out == Some(false) {
-                tracing::warn!("kick: the address for {} no longer opts out of ads", channel.slug);
+                tracing::warn!("kick: a channel's address no longer opts out of ads");
             }
             Some(p)
         }
@@ -129,45 +147,69 @@ pub async fn refresh_standing(state: &AppState, buffer_id: &str) {
 /// the same channel cost what one does rather than twice what one does.
 pub(super) const DIRECT_REFRESH: Duration = Duration::from_secs(50);
 
-/// Live state for everything this account follows, in one request.
+/// Live state for everything this account follows, in one bulk fetch.
 ///
-/// Only channels this client actually has open are updated: the follow list
-/// can be longer than the buffers, and a stream state for a buffer that does
-/// not exist has nobody to tell.
-pub(super) async fn refresh_followed_live(state: &AppState, http: &reqwest::Client, account_id: &str, token: &str) {
+/// Updates every Kick channel buffer this account holds - idle or connected -
+/// so no live dot ever goes stale when chat disconnects. Returns the set of
+/// normalised slugs that the follow list covered.
+pub async fn refresh_followed_live_now(
+    state: &AppState,
+    http: &reqwest::Client,
+    account_id: &str,
+    token: &str,
+) -> std::collections::HashSet<String> {
+    refresh_followed_live(state, http, account_id, token).await
+}
+
+pub(super) async fn refresh_followed_live(
+    state: &AppState,
+    http: &reqwest::Client,
+    account_id: &str,
+    token: &str,
+) -> std::collections::HashSet<String> {
+    let mut covered = std::collections::HashSet::new();
     let rows = match api::followed_live(http, token).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::debug!("kick[{account_id}]: polling live channels: {e:#}");
-            return;
+            return covered;
         }
     };
     for row in rows {
+        covered.insert(row.slug.clone());
         let buffer_id = crate::model::buffer_id(account_id, &row.slug);
-        // A channel with no chat connection is one this client does not have
-        // open, whatever the follow list says.
-        if state.runtime.kick_channel(&buffer_id).is_none() {
+        if state.runtime.get_buffer(&buffer_id).is_none() {
             continue;
+        }
+        if let Some(avatar) = row.avatar_url.as_deref().filter(|a| !a.is_empty()) {
+            state.runtime.set_buffer_avatar(state, &buffer_id, avatar);
         }
         let mut stream = state.runtime.kick_stream(&buffer_id).unwrap_or_else(|| {
             serde_json::json!({ "bufferId": buffer_id, "live": false })
         });
+        let was_live = stream["live"].as_bool().unwrap_or(false);
         let before = stream.clone();
         stream["live"] = serde_json::json!(row.live);
         stream["viewers"] = serde_json::json!(row.viewers);
         if row.live {
+            if let Some(id) = row.livestream_id {
+                stream["livestreamId"] = serde_json::json!(id);
+            }
             // The full follow list carries no session title, so a title
             // already known from the channel itself is better than none.
-            if let Some(title) = row.title {
+            if let Some(ref title) = row.title {
                 stream["title"] = serde_json::json!(title);
             }
-            if let Some(category) = row.category {
+            if let Some(ref category) = row.category {
                 stream["category"] = serde_json::json!(category);
             }
         } else {
             stream["title"] = serde_json::Value::Null;
             stream["category"] = serde_json::Value::Null;
             stream["startedTs"] = serde_json::Value::Null;
+            stream["livestreamId"] = serde_json::Value::Null;
+            stream["playbackUrl"] = serde_json::Value::Null;
+            stream["playbackExpires"] = serde_json::Value::Null;
         }
         // This list says nothing about whether the account follows the
         // channel - it is the follow list, so it does, and anything already
@@ -177,7 +219,62 @@ pub(super) async fn refresh_followed_live(state: &AppState, http: &reqwest::Clie
         }
         if stream != before {
             state.runtime.set_kick_stream(&buffer_id, stream.clone());
-            state.events.emit("kickStream", stream);
+            state.events.emit("kickStream", stream.clone());
+        }
+        // When a channel with live alerts just transitioned off -> live and the
+        // bulk row carried no livestream id, do one paced lookup for that single
+        // channel so we record the real stream id for once-per-stream dedup and
+        // grab its playback URL; if that fails, still observe with what we have.
+        let known_id = stream["livestreamId"].as_u64().map(|n| n.to_string());
+        if row.live && !was_live && known_id.is_none() && state.accounts.is_channel_notify_live(account_id, &row.slug) {
+            if let Ok(fresh) = api::channel(http, &row.slug).await {
+                let playback = fresh.playback_url.as_deref().filter(|_| fresh.live.is_some()).map(api::Playback::of);
+                announce_stream(state, &buffer_id, &fresh, Some(true), playback.as_ref());
+                continue;
+            }
+        }
+        state.runtime.observe_live_status(
+            state,
+            account_id,
+            &buffer_id,
+            &row.slug,
+            row.live,
+            known_id.as_deref(),
+            stream["title"].as_str(),
+            stream["category"].as_str(),
+            row.avatar_url.as_deref(),
+        );
+    }
+    covered
+}
+
+/// How many unfollowed/signed-out Kick channels to check in one slow background
+/// pass so live dots stay honest without triggering rate limits.
+pub(super) const UNCOVERED_LIVE_BATCH: usize = 3;
+
+/// Slowly polls live status for saved Kick channels not covered by the bulk
+/// follow list (signed-out accounts or channels the user does not follow).
+pub(super) async fn refresh_uncovered_live(
+    state: &AppState,
+    http: &reqwest::Client,
+    account_id: &str,
+    slugs: &[String],
+) {
+    for slug in slugs {
+        let buffer_id = crate::model::buffer_id(account_id, slug);
+        if state.runtime.get_buffer(&buffer_id).is_none() {
+            continue;
+        }
+        match api::channel_in_background(http, slug).await {
+            Ok(fresh) => {
+                if let Some(avatar) = fresh.avatar_url.as_deref().filter(|a| !a.is_empty()) {
+                    state.runtime.set_buffer_avatar(state, &buffer_id, avatar);
+                }
+                let known_following = state.runtime.kick_stream(&buffer_id).and_then(|s| s["following"].as_bool());
+                let playback = fresh.playback_url.as_deref().filter(|_| fresh.live.is_some()).map(api::Playback::of);
+                announce_stream(state, &buffer_id, &fresh, known_following, playback.as_ref());
+            }
+            Err(e) => tracing::debug!("kick[{account_id}]: live check for {slug}: {e:#}"),
         }
     }
 }
@@ -197,17 +294,23 @@ pub async fn refresh_stream(state: &AppState, buffer_id: &str) {
 /// The same, for a caller that has already decided the answer is stale - a
 /// stream going on or off air, or the channel somebody is looking at.
 pub async fn refresh_stream_now(state: &AppState, buffer_id: &str) {
-    let Some(channel) = state.runtime.kick_channel(buffer_id) else { return };
+    let slug = match state.runtime.kick_channel(buffer_id) {
+        Some(ch) => ch.slug,
+        None => match state.runtime.get_buffer(buffer_id).filter(|b| b.account_id.starts_with("kick:")) {
+            Some(b) => b.name,
+            None => return,
+        },
+    };
     let Ok(http) = api::client() else { return };
     let account_id = state.runtime.get_buffer(buffer_id).map(|b| b.account_id).unwrap_or_default();
     let known = state.runtime.kick_stream(buffer_id).and_then(|s| s["following"].as_bool());
-    match api::channel(&http, &channel.slug).await {
+    match api::channel(&http, &slug).await {
         Ok(fresh) => {
-            let following = following_now(state, &http, &account_id, &channel.slug, known).await;
+            let following = following_now(state, &http, &account_id, &slug, known).await;
             let playback = playback_for(state, buffer_id, &http, &fresh).await;
             announce_stream(state, buffer_id, &fresh, following, playback.as_ref());
         }
-        Err(e) => tracing::debug!("kick: refreshing {}: {e:#}", channel.slug),
+        Err(e) => tracing::debug!("kick: refreshing {slug}: {e:#}"),
     }
 }
 

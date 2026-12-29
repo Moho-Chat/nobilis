@@ -25,7 +25,7 @@ pub(super) mod live_probe {
         let manager = TorManager::new(&dir);
         let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");
 
-        let http = HttpClient::new(Transport::Tor(client), CookieJar::new(), crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
+        let http = HttpClient::new(Transport::Tor(client), CookieJar::for_site(&format!("https://{}", crate::backend::sneedchat::DEFAULT_ONION)), crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
         let url = format!("https://{}/", crate::backend::sneedchat::DEFAULT_ONION);
 
         let resp = http.get(&url).await.expect("initial GET failed");
@@ -66,7 +66,7 @@ pub(super) mod live_probe {
         let manager = TorManager::new(&dir);
         let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");
 
-        let jar = CookieJar::new();
+        let jar = CookieJar::for_site(&format!("https://{}", crate::backend::sneedchat::DEFAULT_ONION));
         for pair in cookies.split(';') {
             let Some((name, value)) = pair.trim().split_once('=') else { continue };
             println!("restoring cookie {name} ({} chars)", value.len());
@@ -100,7 +100,7 @@ pub(super) mod live_probe {
         let dir = std::env::temp_dir().join("nobilis-tor-spike");
         let manager = TorManager::new(&dir);
         let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");
-        let http = HttpClient::new(Transport::Tor(client), CookieJar::new(), crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
+        let http = HttpClient::new(Transport::Tor(client), CookieJar::for_site(&format!("https://{}", crate::backend::sneedchat::DEFAULT_ONION)), crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
         let base = format!("https://{}", crate::backend::sneedchat::DEFAULT_ONION);
 
         // The login page first, both for the site key and for the clearance
@@ -144,7 +144,7 @@ pub(super) mod live_probe {
         let manager = TorManager::new(&dir);
         let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");
 
-        let http = HttpClient::new(Transport::Tor(client), CookieJar::new(), crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
+        let http = HttpClient::new(Transport::Tor(client), CookieJar::for_site(&format!("https://{}", crate::backend::sneedchat::DEFAULT_ONION)), crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
         let url = format!("https://{}{}", crate::backend::sneedchat::DEFAULT_ONION, path);
         let mut resp = http.get(&url).await.expect("GET failed");
         if resp.status == pow::GATE_STATUS {
@@ -172,7 +172,7 @@ pub(super) mod live_probe {
         let manager = TorManager::new(&dir);
         let client = manager.get_or_bootstrap(|msg| println!("progress: {msg}")).await.expect("Tor bootstrap failed");
 
-        let http = HttpClient::new(Transport::Tor(client), CookieJar::new(), crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
+        let http = HttpClient::new(Transport::Tor(client), CookieJar::for_site(&format!("https://{}", crate::backend::sneedchat::DEFAULT_ONION)), crate::backend::sneedchat::DEFAULT_USER_AGENT.to_string());
         let url = format!("https://{}/login/", crate::backend::sneedchat::DEFAULT_ONION);
         let mut resp = http.get(&url).await.expect("GET /login/ failed");
         if resp.status == pow::GATE_STATUS {

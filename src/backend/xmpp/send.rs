@@ -372,7 +372,7 @@ pub async fn send_files(state: &AppState, buffer: &Buffer, caption: &str, files:
                 waveform: None,
                 voice: voice.is_some(),
                 processing: false,
-                path: Some(format!("file://{path}")),
+                path: Some(super::media::cached_sent(&buffer.account_id, &slot.get, path, &name, content_type).await),
                 thumbnail_path: None,
                 url: Some(slot.get.clone()),
             };

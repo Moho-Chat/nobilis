@@ -16,7 +16,8 @@ pub fn start(state: &AppState, aci: String, routed: bool) {
     // What was read from the storage service goes from memory too: linked again, the account would have been taken for up
     // to date with settings its new store does not have.
     super::storage::forget(&account_id);
-    let path = store::path_for(&aci);
+    let files = store::AccountFiles::of(&aci);
+    let path = files.current();
     let state = state.clone();
     if !path.exists() {
         return;
@@ -35,7 +36,7 @@ pub fn start(state: &AppState, aci: String, routed: bool) {
         }
         // Asking Signal can take a while (Tor), long enough to link the account again: that link's keys are not to go.
         if state.accounts.get_signal(&account_id).is_none() {
-            store::delete_files(&path);
+            files.delete();
         }
     });
     // Nobody waits for it; the thread ends with the work.

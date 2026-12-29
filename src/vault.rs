@@ -49,7 +49,11 @@
 //! is and immediately writes it back sealed, through a temporary file and a
 //! rename, so an interrupted upgrade leaves either the old file or the new one
 //! and never half of either.
+//!
+//! That is for a file this computer never sealed. Once one has been, plaintext
+//! in its place is refused and left alone: see `atrest` for how that is known.
 
+use crate::atrest::Ledger;
 use anyhow::{anyhow, bail, Context, Result};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -72,6 +76,10 @@ pub mod label {
     pub const TELEGRAM_SESSION: &str = "telegram-session";
     pub const TELEGRAM_SECRET: &str = "telegram-secret";
     pub const XMPP_OMEMO: &str = "xmpp-omemo";
+    pub const DISCORD_SESSION: &str = "discord-session";
+    /// Not files of the vault's but stores sealed under keys it gives out: see [`super::Vault::subkey`].
+    pub const SIGNAL_STORE: &str = "signal-store";
+    pub const MATRIX_STORE: &str = "matrix-store";
 }
 
 /// Whether these bytes are a sealed file (rather than the plaintext an older version wrote).
@@ -93,6 +101,16 @@ impl Vault {
         let mut key = Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(key.as_mut());
         Self { key }
+    }
+
+    /// A key of its own for one purpose, for what is not a file the vault seals whole. Knowing it says nothing about
+    /// the vault's key or another purpose's.
+    pub fn subkey(&self, purpose: &str) -> Zeroizing<[u8; 32]> {
+        use hmac012::Mac;
+        let mut mac = <hmac012::Hmac<sha2::Sha256> as Mac>::new_from_slice(self.key.as_ref()).expect("HMAC takes a key of any length");
+        mac.update(b"nobilis vault subkey v1\0");
+        mac.update(purpose.as_bytes());
+        Zeroizing::new(mac.finalize().into_bytes().into())
     }
 
     fn cipher(&self) -> XChaCha20Poly1305 {
@@ -148,18 +166,27 @@ impl Vault {
 ///
 /// A plaintext file (one an older version wrote) is returned as it is and
 /// rewritten sealed straight away; if that rewrite fails, the plaintext is
-/// still returned and the next save seals it.
-pub fn read_with(vault: &Vault, path: &Path, label: &str) -> Result<Option<Vec<u8>>> {
+/// still returned and the next save seals it. Plaintext where this computer
+/// has already sealed a file is not that: it is refused with
+/// [`Refused`](crate::atrest::Refused), and stays as it is.
+pub fn read_with(vault: &Vault, ledger: &Ledger, path: &Path, label: &str) -> Result<Option<Vec<u8>>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     if is_sealed(&bytes) {
-        return vault.open(label, &bytes).map(Some).with_context(|| format!("opening {}", path.display()));
+        let plain = vault.open(label, &bytes).with_context(|| format!("opening {}", path.display()))?;
+        ledger.sealed(label, &name_of(path));
+        finish_wiping(path);
+        return Ok(Some(plain));
+    }
+    if ledger.was_sealed(label, &name_of(path)) {
+        tracing::error!("{} was sealed before and is not now; it is refused", path.display());
+        return Err(crate::atrest::refused_file(label).into());
     }
     let plain = Zeroizing::new(bytes);
-    match write_with(vault, path, label, &plain) {
+    match write_with(vault, ledger, path, label, &plain) {
         Ok(()) => tracing::info!("sealed {} at rest", path.display()),
         Err(e) => tracing::warn!("could not seal {} at rest yet: {e:#}", path.display()),
     }
@@ -167,7 +194,7 @@ pub fn read_with(vault: &Vault, path: &Path, label: &str) -> Result<Option<Vec<u
 }
 
 /// Writes `plain` sealed: to a private temporary file beside it, then renamed over it.
-pub fn write_with(vault: &Vault, path: &Path, label: &str, plain: &[u8]) -> Result<()> {
+pub fn write_with(vault: &Vault, ledger: &Ledger, path: &Path, label: &str, plain: &[u8]) -> Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| format!("making {}", parent.display()))?;
@@ -184,10 +211,53 @@ pub fn write_with(vault: &Vault, path: &Path, label: &str, plain: &[u8]) -> Resu
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("writing {}", tmp.display()));
     }
+    // What is about to be replaced, if it is plaintext, keeps a second name so that it can be overwritten once the
+    // sealed file has taken its place. The rename itself stays the one step it was.
+    finish_wiping(path);
+    if starts_sealed(path) == Some(false) {
+        if let Err(e) = std::fs::hard_link(path, plaintext_beside(path)) {
+            tracing::debug!("{} will be deleted without being overwritten: {e}", path.display());
+        }
+    }
     std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    finish_wiping(path);
     // A file restored from a backup keeps whatever mode it had otherwise.
     crate::secure::restrict_file_to_owner(path)?;
+    ledger.sealed(label, &name_of(path));
     Ok(())
+}
+
+/// What the ledger calls a file: where it is, however its folder was spelled.
+fn name_of(path: &Path) -> String {
+    let folder = path.parent().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())).unwrap_or_default();
+    folder.join(path.file_name().unwrap_or_default()).to_string_lossy().into_owned()
+}
+
+/// Whether the file there is sealed; `None` when there is none to read.
+fn starts_sealed(path: &Path) -> Option<bool> {
+    use std::io::Read;
+    let mut start = Vec::with_capacity(MAGIC.len());
+    std::fs::File::open(path).ok()?.take(MAGIC.len() as u64).read_to_end(&mut start).ok()?;
+    Some(is_sealed(&start))
+}
+
+/// Overwrites and deletes the plaintext a sealed file replaced. Also what a stop half way through left: before the
+/// rename both names are the one file still in use, and only the second name goes.
+fn finish_wiping(path: &Path) {
+    let old = plaintext_beside(path);
+    if !old.exists() {
+        return;
+    }
+    let done = if starts_sealed(path) == Some(true) { crate::atrest::wipe(&old) } else { std::fs::remove_file(&old) };
+    if let Err(e) = done {
+        tracing::warn!("{} is still there: {e}", old.display());
+    }
+}
+
+fn plaintext_beside(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".vault-old");
+    path.with_file_name(name)
 }
 
 fn temporary_beside(path: &Path) -> PathBuf {
@@ -198,12 +268,22 @@ fn temporary_beside(path: &Path) -> PathBuf {
 
 /// [`read_with`], under this data directory's key.
 pub fn read(path: &Path, label: &str) -> Result<Option<Vec<u8>>> {
-    read_with(&*vault()?, path, label)
+    read_with(&*vault()?, crate::atrest::ledger(), path, label)
 }
 
 /// [`write_with`], under this data directory's key.
 pub fn write(path: &Path, label: &str, plain: &[u8]) -> Result<()> {
-    write_with(&*vault()?, path, label, plain)
+    write_with(&*vault()?, crate::atrest::ledger(), path, label, plain)
+}
+
+/// Seals something small that is kept inside another file, a database's row for one.
+pub fn seal_value(label: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    Ok(vault()?.seal(label, plain))
+}
+
+/// Opens what [`seal_value`] made.
+pub fn open_value(label: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+    vault()?.open(label, sealed)
 }
 
 // ---- the key -----------------------------------------------------------------
@@ -216,7 +296,7 @@ pub fn set_key_dir(dir: PathBuf) {
     let _ = KEY_DIR.set(dir);
 }
 
-fn key_dir() -> PathBuf {
+pub fn key_dir() -> PathBuf {
     if let Some(dir) = KEY_DIR.get() {
         return dir.clone();
     }
@@ -231,11 +311,12 @@ fn key_dir() -> PathBuf {
     }
 }
 
-fn vault() -> Result<std::sync::Arc<Vault>> {
+pub fn vault() -> Result<std::sync::Arc<Vault>> {
     let mut slot = VAULT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(v) = slot.as_ref() {
         return Ok(v.clone());
     }
+    refuse_to_replace_a_lost_key(&key_dir())?;
     let v = std::sync::Arc::new(load_or_create_key(&key_dir())?);
     *slot = Some(v.clone());
     Ok(v)
@@ -247,6 +328,15 @@ const KEY_MAGIC: &[u8; 7] = b"\x89NBVKEY";
 const KEY_SCHEME_FILE: u8 = 1;
 #[cfg_attr(not(windows), allow(dead_code))]
 const KEY_SCHEME_DPAPI: u8 = 2;
+
+/// A new key beside accounts sealed under another would never open them, and would stand in the way of the right one
+/// when it is put back.
+fn refuse_to_replace_a_lost_key(dir: &Path) -> Result<()> {
+    if !dir.join("vault.key").exists() && starts_sealed(&dir.join("accounts.toml")) == Some(true) {
+        bail!("there is no vault.key in {}, and the accounts there are sealed under one", dir.display());
+    }
+    Ok(())
+}
 
 /// The key in `dir/vault.key`, made the first time.
 pub fn load_or_create_key(dir: &Path) -> Result<Vault> {
@@ -427,6 +517,11 @@ mod tests {
         Vault::from_key([7; 32])
     }
 
+    /// A ledger beside the test's folder, not in it.
+    fn ledger(dir: &Path) -> Ledger {
+        Ledger::open(&dir.with_extension("state"), dir)
+    }
+
     #[test]
     fn what_is_sealed_opens_and_looks_nothing_like_what_went_in() {
         let v = vault();
@@ -471,7 +566,7 @@ mod tests {
         let path = dir.join("accounts.toml");
         std::fs::write(&path, b"[[irc_account]]\npassword = \"hunter2\"\n").unwrap();
         let v = vault();
-        let first = read_with(&v, &path, label::ACCOUNTS).unwrap().unwrap();
+        let first = read_with(&v, &ledger(&dir), &path, label::ACCOUNTS).unwrap().unwrap();
         assert_eq!(first, b"[[irc_account]]\npassword = \"hunter2\"\n");
         let on_disk = std::fs::read(&path).unwrap();
         assert!(is_sealed(&on_disk), "resealed in place");
@@ -483,9 +578,52 @@ mod tests {
         }
         assert!(!temporary_beside(&path).exists(), "no temporary file left behind");
         // Idempotent: the second load reads the sealed file and does not rewrite it.
-        let second = read_with(&v, &path, label::ACCOUNTS).unwrap().unwrap();
+        let second = read_with(&v, &ledger(&dir), &path, label::ACCOUNTS).unwrap().unwrap();
         assert_eq!(second, first);
         assert_eq!(std::fs::read(&path).unwrap(), on_disk, "a sealed file is not rewritten by reading it");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// D8: what was sealed once is not taken unsealed again, whoever put it there.
+    #[test]
+    fn plaintext_in_place_of_a_file_that_was_sealed_is_refused_and_left_alone() {
+        let dir = dir("downgrade");
+        let path = dir.join("accounts.toml");
+        let v = vault();
+        write_with(&v, &ledger(&dir), &path, label::ACCOUNTS, b"mine").unwrap();
+        std::fs::write(&path, b"planted").unwrap();
+        // Opened afresh, as after a restart.
+        let error = read_with(&v, &ledger(&dir), &path, label::ACCOUNTS).unwrap_err();
+        assert!(error.downcast_ref::<crate::atrest::Refused>().is_some(), "{error:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"planted");
+        // Another file of the same kind that never was sealed is an old one, and taken.
+        let other = dir.join("other.toml");
+        std::fs::write(&other, b"old").unwrap();
+        assert_eq!(read_with(&v, &ledger(&dir), &other, label::ACCOUNTS).unwrap().unwrap(), b"old");
+        // The person says it is theirs: a backup from before there was a vault.
+        ledger(&dir).accept_what_is_there().unwrap();
+        assert_eq!(read_with(&v, &ledger(&dir), &path, label::ACCOUNTS).unwrap().unwrap(), b"planted");
+        assert!(is_sealed(&std::fs::read(&path).unwrap()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The plaintext a sealed file replaces is overwritten, and a stop at any step leaves a file that opens.
+    #[test]
+    fn a_stop_between_any_two_steps_of_sealing_leaves_the_file_whole() {
+        let dir = dir("stops");
+        let path = dir.join("f");
+        let old = plaintext_beside(&path);
+        let v = vault();
+        // Stopped before the rename: both names are the plaintext in use.
+        std::fs::write(&path, b"secret").unwrap();
+        std::fs::hard_link(&path, &old).unwrap();
+        std::fs::write(temporary_beside(&path), b"half").unwrap();
+        assert_eq!(read_with(&v, &ledger(&dir), &path, label::ACCOUNTS).unwrap().unwrap(), b"secret");
+        assert!(is_sealed(&std::fs::read(&path).unwrap()) && !old.exists() && !temporary_beside(&path).exists());
+        // Stopped after it: the second name is all that is left of the plaintext.
+        std::fs::write(&old, b"secret").unwrap();
+        assert_eq!(read_with(&v, &ledger(&dir), &path, label::ACCOUNTS).unwrap().unwrap(), b"secret");
+        assert!(!old.exists());
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -493,14 +631,14 @@ mod tests {
     fn a_missing_file_is_none_and_a_tampered_one_is_an_error() {
         let dir = dir("missing");
         let v = vault();
-        assert!(read_with(&v, &dir.join("nope"), label::ACCOUNTS).unwrap().is_none());
+        assert!(read_with(&v, &ledger(&dir), &dir.join("nope"), label::ACCOUNTS).unwrap().is_none());
         let path = dir.join("f");
-        write_with(&v, &path, label::ACCOUNTS, b"abc").unwrap();
+        write_with(&v, &ledger(&dir), &path, label::ACCOUNTS, b"abc").unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0x80;
         std::fs::write(&path, &bytes).unwrap();
-        assert!(read_with(&v, &path, label::ACCOUNTS).is_err());
+        assert!(read_with(&v, &ledger(&dir), &path, label::ACCOUNTS).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "a file that fails to open is left as it is");
         std::fs::remove_dir_all(dir).ok();
     }
@@ -525,6 +663,21 @@ mod tests {
         // Another directory, another key.
         let other = dir.join("other");
         assert_ne!(*load_or_create_key(&other).unwrap().key, *a.key);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_lost_key_is_not_replaced_while_there_are_accounts_sealed_under_it() {
+        let dir = dir("lostkey");
+        assert!(refuse_to_replace_a_lost_key(&dir).is_ok(), "nothing there yet");
+        write_with(&load_or_create_key(&dir).unwrap(), &ledger(&dir), &dir.join("accounts.toml"), label::ACCOUNTS, b"x").unwrap();
+        assert!(refuse_to_replace_a_lost_key(&dir).is_ok());
+        std::fs::remove_file(dir.join("vault.key")).unwrap();
+        let error = refuse_to_replace_a_lost_key(&dir).unwrap_err();
+        let line = crate::atrest::startup_problem(&dir, &error).unwrap();
+        assert!(line.contains("vault.key") && line.contains("\"accept\":null"), "{line}");
+        let refused = anyhow::Error::from(crate::atrest::refused_file(label::ACCOUNTS)).context("opening account store");
+        assert!(crate::atrest::startup_problem(&dir, &refused).unwrap().contains("Use the file that is there"));
         std::fs::remove_dir_all(dir).ok();
     }
 

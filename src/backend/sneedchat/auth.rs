@@ -113,13 +113,13 @@ pub struct Session {
 impl Session {
     #[cfg(test)]
     pub fn new(transport: Transport, base: String, user_agent: String) -> Self {
-        Self { http: HttpClient::new(transport, CookieJar::new(), user_agent), base }
+        Self { http: HttpClient::new(transport, CookieJar::for_site(&base), user_agent), base }
     }
 
     /// A session whose requests the web helper makes - the only kind the
     /// site's gate now admits (see net/webhelper.rs).
     pub fn via_browser(route: super::http::BrowserRoute, base: String) -> Self {
-        Self { http: HttpClient::via_browser(route, CookieJar::new(), String::new()), base }
+        Self { http: HttpClient::via_browser(route, CookieJar::for_site(&base), String::new()), base }
     }
 
     /// Whether the current session is authenticated, costing one request.
@@ -318,6 +318,10 @@ impl Session {
             }
             let Some(location) = redirect_target(&resp) else { return Ok(resp) };
             let next = absolute(&url, &location)?;
+            // What is being posted is the password.
+            if !self.http.jar.belongs(&url::Url::parse(&next)?) {
+                bail!("the site asked for the sign-in to be sent somewhere else, and it was not");
+            }
             tracing::info!("re-posting to {next} after {} redirect", resp.status);
             url = next;
         }

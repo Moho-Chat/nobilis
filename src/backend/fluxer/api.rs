@@ -6,6 +6,7 @@
 //! out before it is asked again. A 429 that does come waits `retry_after` (seconds, with a fraction) and is never taken
 //! as an answer; a 503 waits its `Retry-After`. A 401 means the session is over, and nothing more is sent with it.
 
+use crate::net::body::Bounded as _;
 use reqwest::Method;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -246,12 +247,12 @@ impl Api {
         }
         let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg").to_string();
         if !(200..300).contains(&status) {
-            let text = response.text().await.unwrap_or_default();
+            let text = response.read_text().await.unwrap_or_default();
             let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             return Err(ApiError::Refused { status, code: json["code"].as_str().unwrap_or("").to_string(), detail: json });
         }
-        let bytes = response.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-        Ok(Some((content_type, bytes.to_vec())))
+        let bytes = response.read_bytes(crate::net::body::PICTURE).await.map_err(|e| ApiError::Network(e.to_string()))?;
+        Ok(Some((content_type, bytes)))
     }
 
     /// A message with files, as `multipart/form-data`: `payload_json` and `files[n]` (`http-api/index.md`).
@@ -283,7 +284,7 @@ impl Api {
             self.learn(&key, response.headers());
             let status = response.status().as_u16();
             let retry_header = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<f64>().ok());
-            let text = response.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
+            let text = response.read_text().await.map_err(|e| ApiError::Network(e.to_string()))?;
             let json: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::Null) };
             let code = json["code"].as_str().unwrap_or("").to_string();
             if status == 429 && code == "RATE_LIMITED" || status == 429 && json["retry_after"].is_number() && code.is_empty() {

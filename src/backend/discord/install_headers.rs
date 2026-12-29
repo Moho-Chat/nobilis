@@ -126,6 +126,7 @@ mod tests {
             let _ = client.get(url).send().await;
             server.await.unwrap()
         }
+        crate::net::route::router().mark("a-test-token", false);
         let api = request_seen_by_a_listener(crate::backend::discord::http::http_client_for("a-test-token")).await;
         assert!(api.contains("x-installation-id: "), "{api}");
         assert!(api.contains("user-agent: moho/"), "{api}");

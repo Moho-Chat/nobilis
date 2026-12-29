@@ -40,7 +40,14 @@ pub enum Dcc {
     /// The second half of RESUME: we say where we got to, they say where they
     /// will start. Their answer is the one that counts - a sender is free to
     /// answer with a different position, or not to answer at all.
-    Accept { file_name: String, port: u16, position: u64 },
+    Accept {
+        file_name: String,
+        port: u16,
+        position: u64,
+        /// Only on the answer about a passive offer, where the port is 0 and
+        /// the token is what says which offer is meant.
+        token: Option<String>,
+    },
     /// Recognised but not offered here - DCC CHAT and friends. Kept apart from
     /// "not DCC at all" so it can be answered with a reason rather than shown
     /// as a line of control characters.
@@ -95,28 +102,34 @@ pub fn parse_dcc(body: &str) -> Option<Dcc> {
     parse_send(args).map(Dcc::Send)
 }
 
-/// `DCC ACCEPT <filename> <port> <position>`.
+/// `DCC ACCEPT <filename> <port> <position>`, and for a passive offer
+/// `DCC ACCEPT <filename> 0 <position> <token>` (the shape irssi writes and
+/// reads, `src/irc/dcc/dcc-resume.c`).
 ///
 /// The filename is echoed back and may be quoted, may contain spaces, and is
-/// not to be trusted as a path - it is matched against what we asked about
-/// and otherwise ignored. The port is what identifies the transfer.
+/// not to be trusted as a path - it is otherwise ignored. Who sent the answer,
+/// the port and the token are what identify the transfer.
 fn parse_accept(args: &str) -> Option<Dcc> {
     let args = args.trim();
     let (name, rest) = if let Some(rest) = args.strip_prefix('"') {
         let (name, rest) = rest.split_once('"')?;
-        (name.to_string(), rest)
+        (name.to_string(), rest.to_string())
     } else {
-        let mut fields: Vec<&str> = args.rsplitn(3, char::is_whitespace).collect();
-        fields.reverse();
-        if fields.len() < 3 {
+        // The numbers come off the end, where the shape of the line is fixed.
+        let fields: Vec<&str> = args.split_whitespace().collect();
+        let n = fields.len();
+        let passive = n >= 4 && fields[n - 3] == "0" && fields[n - 2].parse::<u64>().is_ok();
+        let numbers = if passive { 3 } else { 2 };
+        if n <= numbers {
             return None;
         }
-        (fields[0].to_string(), &args[fields[0].len()..])
+        (fields[..n - numbers].join(" "), fields[n - numbers..].join(" "))
     };
     let mut numbers = rest.split_whitespace();
     let port: u16 = numbers.next()?.parse().ok()?;
     let position: u64 = numbers.next()?.parse().ok()?;
-    Some(Dcc::Accept { file_name: name, port, position })
+    let token = numbers.next().filter(|_| port == 0).map(str::to_string);
+    Some(Dcc::Accept { file_name: name, port, position, token })
 }
 
 /// `<name> <address> <port> <size> [token]`, where the name may be quoted.
@@ -159,8 +172,8 @@ fn parse_send(args: &str) -> Option<DccSend> {
     let token = fields.get(3).map(|t| t.to_string());
 
     Some(DccSend {
-        file_name: safe_file_name(&raw_name),
-        raw_name,
+        file_name: defused(safe_file_name(&raw_name)),
+        raw_name: shown(&raw_name),
         addr,
         port,
         size,
@@ -176,18 +189,30 @@ fn parse_send(args: &str) -> Option<DccSend> {
 /// or its own network segment are refused: the only thing this module ever
 /// sends is an eight-byte acknowledgement, so the reach is small, but there is
 /// no reason for somebody else's offer to name our loopback.
+///
+/// An IPv4 address written as IPv6 (`::ffff:127.0.0.1`) is judged, and dialled,
+/// as the IPv4 address it is. Private addresses (10/8, 192.168/16, `fc00::/7`)
+/// are accepted: a file from somebody on the same network is an ordinary thing,
+/// and nothing is connected to before the offer is accepted.
 fn parse_address(field: &str) -> Option<IpAddr> {
     let addr = if let Ok(n) = field.parse::<u32>() {
         IpAddr::V4(Ipv4Addr::from(n))
     } else {
         field.parse::<IpAddr>().ok()?
-    };
+    }
+    .to_canonical();
     if addr.is_loopback() || addr.is_unspecified() || addr.is_multicast() {
         return None;
     }
     if let IpAddr::V4(v4) = addr {
         // 169.254/16, and 255.255.255.255.
         if v4.is_link_local() || v4.is_broadcast() {
+            return None;
+        }
+    }
+    // fe80::/10.
+    if let IpAddr::V6(v6) = addr {
+        if v6.segments()[0] & 0xffc0 == 0xfe80 {
             return None;
         }
     }
@@ -199,13 +224,6 @@ fn parse_address(field: &str) -> Option<IpAddr> {
 /// Comfortably inside every filesystem's own limit while leaving room for the
 /// `.part` suffix and a " (2)" from deduplication.
 const MAX_NAME_CHARS: usize = 120;
-
-/// Windows keeps these reserved whatever extension follows, and opening one
-/// talks to a device instead of a file.
-const RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
-    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
 
 /// A name safe to join onto the download directory, from one that is not.
 ///
@@ -228,8 +246,9 @@ pub fn safe_file_name(raw: &str) -> String {
 
     let cleaned: String = base
         .chars()
+        .filter(|c| !crate::files::draws_as_nothing(*c))
         .map(|c| {
-            if "<>:\"/\\|?*".contains(c) || (c as u32) < 0x20 || c == '\u{7f}' {
+            if "<>:\"/\\|?*".contains(c) || c.is_control() || crate::files::reorders_text(c) {
                 '_'
             } else {
                 c
@@ -243,14 +262,42 @@ pub fn safe_file_name(raw: &str) -> String {
     let trimmed = cleaned.trim_start_matches('.').trim_end_matches(['.', ' ']);
     let capped = cap_length(trimmed);
 
-    let stem = capped.split('.').next().unwrap_or("");
-    if RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)) {
+    // Windows keeps these reserved whatever extension follows, and opening one
+    // talks to a device instead of a file.
+    if crate::files::is_device(&capped) {
         return format!("_{capped}");
     }
     if capped.is_empty() {
         return "download".to_string();
     }
     capped
+}
+
+/// The kinds of file Windows Explorer reads by itself, on showing the folder
+/// they are in: an icon or a location in one is fetched without it being opened.
+const EXPLORER_ENDINGS: &[&str] =
+    &["url", "scf", "lnk", "library-ms", "searchconnector-ms", "search-ms", "website", "theme", "themepack", "deskthemepack"];
+const EXPLORER_NAMES: &[&str] = &["desktop.ini", "autorun.inf"];
+
+/// A safe name for a file that is arriving: one Explorer would read by itself
+/// gets an ending that means nothing.
+pub fn defused(name: String) -> String {
+    let ending = name.rsplit_once('.').map(|(_, end)| end);
+    let read = ending.is_some_and(|end| EXPLORER_ENDINGS.iter().any(|e| end.eq_ignore_ascii_case(e)))
+        || EXPLORER_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n));
+    if read {
+        format!("{name}.download")
+    } else {
+        name
+    }
+}
+
+/// What they called it, as it may be shown: in the order it is written, with
+/// nothing in it that cannot be seen.
+fn shown(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !crate::files::reorders_text(*c) && !crate::files::draws_as_nothing(*c))
+        .collect()
 }
 
 /// Shortens a long name while keeping what it is a file of.
@@ -274,12 +321,35 @@ fn cap_length(name: &str) -> String {
     }
 }
 
-/// Senders that have been asked to resume, and are yet to answer.
+/// Which offer a resume was asked about: who made it, and where.
 ///
-/// Keyed by port, which is what a `DCC ACCEPT` carries and what makes one
-/// offer different from another: the filename comes back echoed and quoted
-/// differently by every bot, and is not something to match on.
-static AWAITING_ACCEPT: std::sync::Mutex<Option<std::collections::HashMap<u16, tokio::sync::oneshot::Sender<u64>>>> =
+/// A `DCC ACCEPT` is believed only from the nick that was asked, on the same
+/// account, for the same port - and, since every passive offer is on port 0,
+/// the same token. The filename comes back echoed and quoted differently by
+/// every bot, and is not something to match on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AcceptKey {
+    account_id: String,
+    /// Lowercased, the way nicks are compared.
+    nick: String,
+    port: u16,
+    token: Option<String>,
+}
+
+impl AcceptKey {
+    fn new(account_id: &str, nick: &str, port: u16, token: Option<&str>) -> Self {
+        Self {
+            account_id: account_id.to_string(),
+            nick: nick.to_lowercase(),
+            port,
+            // Only a passive offer's answer carries one.
+            token: token.filter(|_| port == 0).map(str::to_string),
+        }
+    }
+}
+
+/// Senders that have been asked to resume, and are yet to answer.
+static AWAITING_ACCEPT: std::sync::Mutex<Option<std::collections::HashMap<AcceptKey, tokio::sync::oneshot::Sender<u64>>>> =
     std::sync::Mutex::new(None);
 
 /// How long to wait for a `DCC ACCEPT` before starting from nothing.
@@ -290,36 +360,162 @@ static AWAITING_ACCEPT: std::sync::Mutex<Option<std::collections::HashMap<u16, t
 /// being transferred.
 const ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
-fn park_for_accept(port: u16) -> tokio::sync::oneshot::Receiver<u64> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+/// Nothing, when a question with the same key is already out: the answer could
+/// not be told apart, so the second transfer starts from nothing instead.
+fn park_for_accept(key: &AcceptKey) -> Option<tokio::sync::oneshot::Receiver<u64>> {
     let mut held = AWAITING_ACCEPT.lock().unwrap();
-    held.get_or_insert_with(std::collections::HashMap::new).insert(port, tx);
-    rx
+    let map = held.get_or_insert_with(std::collections::HashMap::new);
+    if map.contains_key(key) {
+        return None;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    map.insert(key.clone(), tx);
+    Some(rx)
 }
 
-fn stop_waiting(port: u16) {
+fn stop_waiting(key: &AcceptKey) {
     if let Some(map) = AWAITING_ACCEPT.lock().unwrap().as_mut() {
-        map.remove(&port);
+        map.remove(key);
     }
 }
 
 /// Hands a sender's answer to whoever asked for it.
-fn deliver_accept(port: u16, position: u64) -> bool {
-    let waiting = AWAITING_ACCEPT.lock().unwrap().as_mut().and_then(|m| m.remove(&port));
+fn deliver_accept(key: &AcceptKey, position: u64) -> bool {
+    let waiting = AWAITING_ACCEPT.lock().unwrap().as_mut().and_then(|m| m.remove(key));
     match waiting {
         Some(tx) => tx.send(position).is_ok(),
         None => false,
     }
 }
 
+// --- part files ----------------------------------------------------------
+
+/// Whose a part file is: the account, the nick that offered it, and how big
+/// they said it was. It is part of the part file's name, so that a later offer
+/// can only continue what the same sender left, also after a restart.
+///
+/// Not the port or the token: a bot picks new ones for every offer, and a
+/// resume is by definition a later offer.
+fn sender_tag(account_id: &str, nick: &str, size: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(account_id.as_bytes());
+    hash.update([0]);
+    hash.update(nick.to_lowercase().as_bytes());
+    hash.update([0]);
+    hash.update(size.to_be_bytes());
+    hex::encode(&hash.finalize()[..6])
+}
+
 /// Where a transfer is written while it is still running.
 ///
 /// Alongside the eventual file rather than in a temp directory, so the rename
 /// at the end cannot cross a filesystem, and so an abandoned one is obvious.
-pub fn part_path(target: &Path) -> PathBuf {
+pub fn part_path(target: &Path, tag: &str) -> PathBuf {
     let mut name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".");
+    name.push(tag);
     name.push(".part");
     target.with_file_name(name)
+}
+
+/// The part files being written now.
+static BUSY: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = std::sync::Mutex::new(None);
+
+/// A part file that one transfer is writing, and no other may until this is
+/// dropped.
+struct Claim {
+    part: PathBuf,
+}
+
+impl Claim {
+    fn take(part: PathBuf) -> Option<Self> {
+        let free = BUSY.lock().unwrap().get_or_insert_with(std::collections::HashSet::new).insert(part.clone());
+        // Built only when the insert took: dropping one releases the path.
+        free.then(|| Self { part })
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Some(busy) = BUSY.lock().unwrap().as_mut() {
+            busy.remove(&self.part);
+        }
+    }
+}
+
+/// A part file to carry on with, and where the sender agreed to start.
+pub struct Resume {
+    position: u64,
+    part: Claim,
+}
+
+/// `target`, then "name (2).ext", "name (3).ext"...
+fn numbered(target: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    std::iter::once(target.to_path_buf()).chain((2..1000).map(move |n| target.with_file_name(format!("{stem} ({n}){ext}"))))
+}
+
+/// Whether anything at all is at `path`, a link to nowhere included.
+fn taken(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+/// A name in `dir` for a transfer starting from nothing, and its part file.
+///
+/// Receiving the same file twice should leave two of them, the way a browser's
+/// download does, rather than quietly replacing the first.
+fn reserve(dir: &Path, name: &str, tag: &str) -> Result<(PathBuf, Claim)> {
+    let wanted = dir.join(name);
+    let found = numbered(&wanted).find_map(|target| {
+        let part = part_path(&target, tag);
+        if taken(&target) || taken(&part) {
+            return None;
+        }
+        Claim::take(part).map(|claim| (target, claim))
+    });
+    found.context("there are too many files of that name already")
+}
+
+/// Moves `from` to `to` only if nothing is there, with no moment in between in
+/// which something could appear and be replaced.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {
+            // Left behind, it is a second name for a whole file, which nothing
+            // resumes into.
+            let _ = std::fs::remove_file(from);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        // A disk with no hard links (FAT, some network drives).
+        Err(_) => move_over_placeholder(from, to),
+    }
+}
+
+/// The same, by taking the name with an empty file of our own first.
+fn move_over_placeholder(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    std::fs::rename(from, to).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
+}
+
+/// Gives a whole file its name: `target`, or the next free one if something has
+/// appeared there since the transfer began.
+fn move_into_place(part: &Path, target: &Path) -> std::io::Result<PathBuf> {
+    for candidate in numbered(target) {
+        match move_new(part, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// How far along, in the width the sender is expecting.
@@ -335,39 +531,6 @@ fn acknowledgement(received: u64, size: u64) -> Vec<u8> {
     } else {
         (received as u32).to_be_bytes().to_vec()
     }
-}
-
-/// The file a `.part` is on its way to becoming.
-fn target_of(part: &Path) -> PathBuf {
-    let name = part.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    part.with_file_name(name.strip_suffix(".part").unwrap_or(&name))
-}
-
-/// A path in `dir` that nothing is using yet, suffixing "(2)", "(3)"...
-///
-/// Receiving the same file twice should leave two of them, the way a browser's
-/// download does, rather than quietly replacing the first.
-///
-/// A name is only free if its part file is free too. Two transfers of the same
-/// name starting together would otherwise agree on a target that neither had
-/// created yet, and then write into one another's part file.
-pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let free = |p: &Path| !p.exists() && !part_path(p).exists();
-    let target = dir.join(name);
-    if free(&target) {
-        return target;
-    }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
-        _ => (name, String::new()),
-    };
-    for n in 2..1000 {
-        let candidate = dir.join(format!("{stem} ({n}){ext}"));
-        if free(&candidate) {
-            return candidate;
-        }
-    }
-    dir.join(format!("{stem}-{}{ext}", std::process::id()))
 }
 
 /// Confirms a target really does sit directly inside the download directory.
@@ -719,7 +882,8 @@ impl RateLimiter {
 ///
 /// Written to a `.part` file and renamed only once it is whole, so an
 /// interrupted transfer never leaves something that looks like a finished
-/// file. The part file is removed on every failure path.
+/// file. A part file is kept after a failure only where it holds something a
+/// later resume could continue from.
 #[allow(clippy::too_many_arguments)]
 pub async fn receive(
     offer: &DccSend,
@@ -727,13 +891,11 @@ pub async fn receive(
     dir: &Path,
     max_bytes: u64,
     max_rate: u64,
-    // Where the file already gets to, agreed with the sender beforehand;
-    // zero for an ordinary transfer, which is every one that cannot resume.
-    // The part file it counts bytes of comes with it, because the same
-    // reasoning picked that file when the resume was negotiated and two
-    // answers to "which file" is one too many.
-    resume_from: u64,
-    part_override: Option<PathBuf>,
+    // Whose offer this is (`sender_tag`), which names the part file.
+    tag: &str,
+    // What an earlier attempt left and the sender agreed to carry on from;
+    // nothing for an ordinary transfer.
+    resume: Option<Resume>,
     cancel: &std::sync::atomic::AtomicBool,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<PathBuf> {
@@ -750,21 +912,26 @@ pub async fn receive(
         .await
         .with_context(|| format!("creating {}", dir.display()))?;
 
-    // A resume already knows which part file it is continuing, and asking
-    // `unique_path` again would answer with a fresh name beside it.
-    let (target, part): (PathBuf, PathBuf) = match part_override {
-        Some(part) => (target_of(&part), part),
-        None => {
-            let target = unique_path(dir, &offer.file_name);
-            let part = part_path(&target);
-            (target, part)
-        }
-    };
+    let (target, claim, position) = place(dir, offer, tag, resume)?;
     // Checked before anything is opened, and again on the finished file.
     assert_inside(dir, &target)?;
 
-    let result = stream_to(offer, transport, &part, max_rate, resume_from, cancel, &mut on_progress).await;
-    finish(result, &part, &target, dir, cancel).await
+    let result = stream_to(offer, transport, &claim.part, max_rate, position, cancel, &mut on_progress).await;
+    finish(result, claim, &target, dir, cancel).await
+}
+
+/// Where a transfer is to be written: the part being continued, or a new one.
+/// The last value is where to continue from.
+fn place(dir: &Path, offer: &DccSend, tag: &str, resume: Option<Resume>) -> Result<(PathBuf, Claim, Option<u64>)> {
+    Ok(match resume {
+        // A resume already holds its part file; asking for a free name again
+        // would answer with a fresh one beside it.
+        Some(Resume { position, part }) => (dir.join(&offer.file_name), part, Some(position)),
+        None => {
+            let (target, claim) = reserve(dir, &offer.file_name, tag)?;
+            (target, claim, None)
+        }
+    })
 }
 
 /// Puts a finished transfer in its place, or decides what to do with what
@@ -774,18 +941,20 @@ pub async fn receive(
 /// whichever end opened the socket.
 async fn finish(
     result: Result<()>,
-    part: &Path,
+    // Held until the part file has its final name or is gone.
+    claim: Claim,
     target: &Path,
     dir: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<PathBuf> {
+    let part = claim.part.as_path();
     match result {
         Ok(()) => {
-            tokio::fs::rename(part, target)
-                .await
-                .with_context(|| format!("moving {} into place", part.display()))?;
-            assert_inside(dir, target)?;
-            Ok(target.to_path_buf())
+            // Marked before it has its name, so that it is never there without.
+            crate::files::mark_from_network(part);
+            let saved = move_into_place(part, target).with_context(|| format!("moving {} into place", part.display()))?;
+            assert_inside(dir, &saved)?;
+            Ok(saved)
         }
         Err(e) => {
             // What arrived is kept, where keeping it is worth something: a
@@ -801,7 +970,7 @@ async fn finish(
             if scrap {
                 let _ = tokio::fs::remove_file(part).await;
             } else {
-                tracing::info!("dcc: keeping {} to resume from", part.display());
+                tracing::info!("dcc: keeping the part file to resume from");
             }
             Err(e)
         }
@@ -814,7 +983,7 @@ async fn stream_to(
     transport: &crate::net::tor::Transport,
     part: &Path,
     max_rate: u64,
-    resume_from: u64,
+    resume_from: Option<u64>,
     cancel: &std::sync::atomic::AtomicBool,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<()> {
@@ -837,7 +1006,7 @@ async fn stream_socket<S>(
     offer: &DccSend,
     part: &Path,
     max_rate: u64,
-    resume_from: u64,
+    resume_from: Option<u64>,
     cancel: &std::sync::atomic::AtomicBool,
     on_progress: &mut impl FnMut(Progress),
 ) -> Result<()>
@@ -845,26 +1014,62 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
 
-    // Appending when resuming, and create_new otherwise: if the check that
-    // picked this name raced with another transfer, a fresh one is an error
-    // rather than two writers sharing a file. A resume has already looked at
-    // the file it means to continue, so for that one the file existing is
-    // the point.
-    let mut file = if resume_from > 0 {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(part)
+    // create_new unless resuming: if something is already under the name this
+    // transfer was given, that is an error rather than two writers sharing a
+    // file. A resume holds a part file of its own, and cuts it to the position
+    // the sender will send from, so that what follows lands where it belongs.
+    let mut file = match resume_from {
+        Some(position) => open_to_continue(part, position)
             .await
-            .with_context(|| format!("re-opening {} to continue it", part.display()))?
-    } else {
-        tokio::fs::OpenOptions::new()
+            .with_context(|| format!("re-opening {} to continue it", part.display()))?,
+        None => tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(part)
             .await
-            .with_context(|| format!("creating {}", part.display()))?
+            .with_context(|| format!("creating {}", part.display()))?,
     };
+    let resume_from = resume_from.unwrap_or(0);
 
+    let moved = pump(&mut stream, &mut file, offer, max_rate, resume_from, cancel, on_progress).await;
+    // Flushed however it ended: a write still on its way would otherwise land
+    // after the next attempt had looked at the file.
+    let flushed = file.flush().await.context("flushing to disk");
+    let received = moved?;
+    flushed?;
+    if received < offer.size {
+        bail!("connection ended after {received} of {} bytes", offer.size);
+    }
+    Ok(())
+}
+
+async fn open_to_continue(part: &Path, position: u64) -> Result<tokio::fs::File> {
+    use tokio::io::AsyncSeekExt;
+    let found = tokio::fs::symlink_metadata(part).await?;
+    if !found.is_file() || found.len() < position {
+        bail!("it is not the file the resume was agreed for");
+    }
+    let mut file = tokio::fs::OpenOptions::new().write(true).open(part).await?;
+    file.set_len(position).await?;
+    file.seek(std::io::SeekFrom::Start(position)).await?;
+    Ok(file)
+}
+
+/// Copies from the sender to the file until the offered size has arrived or
+/// they close, and says how far it got.
+#[allow(clippy::too_many_arguments)]
+async fn pump<S>(
+    stream: &mut S,
+    file: &mut tokio::fs::File,
+    offer: &DccSend,
+    max_rate: u64,
+    resume_from: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: &mut impl FnMut(Progress),
+) -> Result<u64>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let mut limiter = RateLimiter::new(max_rate);
     let mut buf = vec![0u8; CHUNK];
     // Counts the whole file, not this attempt: the acknowledgements a sender
@@ -936,11 +1141,7 @@ where
         }
     }
 
-    file.flush().await.context("flushing to disk")?;
-    if received < offer.size {
-        bail!("connection ended after {received} of {} bytes", offer.size);
-    }
-    Ok(())
+    Ok(received)
 }
 
 // --- offering a file -----------------------------------------------------
@@ -1023,7 +1224,7 @@ pub async fn offer_file(state: &AppState, account_id: &str, nick: &str, path: &s
     sender
         .send(irc::proto::Command::PRIVMSG(nick.to_string(), ctcp))
         .map_err(|e| anyhow!("telling {nick} about it: {e}"))?;
-    tracing::info!("dcc: offering \"{name}\" ({size} bytes) to {nick} on {advertise}:{port}");
+    tracing::info!("dcc: offering a file ({size} bytes) on {advertise}:{port}");
 
     let prefs_rate = state.dcc_prefs.get().max_rate;
     let id = transfer.id.clone();
@@ -1073,7 +1274,8 @@ pub async fn offer_file(state: &AppState, account_id: &str, nick: &str, path: &s
                 }
             }
             Err(e) => {
-                tracing::warn!("dcc: sending failed: {e:#}");
+                // The chain names the person and the file; the root says what went wrong.
+                tracing::warn!("dcc: sending failed: {}", e.root_cause());
                 fail(&state, &id, &format!("{e:#}"));
             }
         }
@@ -1127,11 +1329,11 @@ async fn serve_file(
 ) -> Result<()> {
     // The listener is dropped either way once this returns, so an offer that
     // nobody took does not leave a port open behind it.
-    let (mut sock, peer) = wait_for_taker(&listener, OFFER_TIMEOUT, cancel).await?;
+    let (mut sock, _) = wait_for_taker(&listener, OFFER_TIMEOUT, cancel).await?;
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         bail!("cancelled");
     }
-    tracing::info!("dcc: {peer} is taking the file");
+    tracing::info!("dcc: the other side is taking the file");
     on_accepted();
 
     let mut file = tokio::fs::File::open(path).await.with_context(|| format!("opening {path}"))?;
@@ -1239,8 +1441,8 @@ pub async fn incoming(state: &AppState, account_id: &str, from: &str, buffer: &s
         // Not an offer: an answer to one already in flight. Nothing is said
         // in the conversation about it - the transfer itself reports what it
         // is doing, and a line for every step of a handshake would be noise.
-        Dcc::Accept { port, position, .. } => {
-            if !deliver_accept(port, position) {
+        Dcc::Accept { port, position, token, .. } => {
+            if !deliver_accept(&AcceptKey::new(account_id, from, port, token.as_deref()), position) {
                 tracing::debug!("dcc: a DCC ACCEPT arrived for port {port}, which nothing is waiting on");
             }
             return;
@@ -1341,7 +1543,7 @@ pub async fn incoming(state: &AppState, account_id: &str, from: &str, buffer: &s
     announce(state, &transfer);
 
     if prefs.auto_accept {
-        tracing::info!("dcc: accepting \"{}\" from {from} automatically", transfer.file_name);
+        tracing::info!("dcc: accepting an offered file automatically");
         accept(state, &transfer.id);
     }
 }
@@ -1375,26 +1577,16 @@ pub fn accept(state: &AppState, id: &str) {
         if let Some(t) = state.runtime.update_dcc(&id, |t| t.state = crate::runtime::DccState::Receiving) {
             announce(&state, &t);
         }
-        tracing::info!(
-            "dcc: receiving \"{}\" from {} over {}",
-            offer.file_name,
-            transport.describe(),
-            dir.display()
-        );
+        tracing::info!("dcc: receiving a file over {}", transport.describe());
 
         // Where a previous attempt at this exact file got to, and whether
         // the sender will carry on from there. Both answers can be no, and
         // the transfer starts from nothing when they are.
-        let (resume_from, part_override) =
-            negotiate_resume(&state, &transfer.account_id, &transfer.from, &offer, &dir).await;
-        if resume_from > 0 {
-            tracing::info!(
-                "dcc: {} agreed to continue \"{}\" from {}",
-                transfer.from,
-                offer.file_name,
-                human_size(resume_from)
-            );
-            if let Some(t) = state.runtime.update_dcc(&id, |t| t.received = resume_from) {
+        let tag = sender_tag(&transfer.account_id, &transfer.from, offer.size);
+        let resume = negotiate_resume(&state, &transfer.account_id, &transfer.from, &offer, &dir, &tag).await;
+        if let Some(from) = resume.as_ref().map(|r| r.position).filter(|p| *p > 0) {
+            tracing::info!("dcc: the sender agreed to continue from {}", human_size(from));
+            if let Some(t) = state.runtime.update_dcc(&id, |t| t.received = from) {
                 announce(&state, &t);
             }
         }
@@ -1421,21 +1613,21 @@ pub fn accept(state: &AppState, id: &str) {
                 &dir,
                 prefs.max_bytes,
                 prefs.max_rate,
-                resume_from,
-                part_override,
+                &tag,
+                resume,
                 &cancel,
                 report,
             )
             .await
         } else {
-            receive(&offer, &transport, &dir, prefs.max_bytes, prefs.max_rate, resume_from, part_override, &cancel, report)
+            receive(&offer, &transport, &dir, prefs.max_bytes, prefs.max_rate, &tag, resume, &cancel, report)
                 .await
         };
 
         match result {
             Ok(path) => {
-                tracing::info!("dcc: saved {}", path.display());
-                stop_chasing(&part_path(&path));
+                tracing::info!("dcc: a file was saved");
+                stop_chasing(&part_path(&dir.join(&offer.file_name), &tag));
                 if let Some(t) = state.runtime.update_dcc(&id, |t| {
                     t.state = crate::runtime::DccState::Done;
                     t.received = t.size;
@@ -1446,11 +1638,11 @@ pub fn accept(state: &AppState, id: &str) {
                 }
             }
             Err(e) => {
-                tracing::warn!("dcc: {:#}", e);
+                tracing::warn!("dcc: receiving failed: {}", e.root_cause());
                 fail(&state, &id, &format!("{e:#}"));
                 // Asked for again, if asking again is likely to help. See
                 // `ask_again` for the four things that have to be true.
-                ask_again(&state, &transfer.account_id, &transfer.from, &offer, &dir).await;
+                ask_again(&state, &transfer.account_id, &transfer.from, &offer, &dir, &tag).await;
             }
         }
         // The address and port are of no further use, and a settled transfer
@@ -1480,11 +1672,11 @@ pub fn accept(state: &AppState, id: &str) {
 ///
 /// The last is the real brake. A bot that hangs up in the same place every
 /// time, or has stopped answering, gets asked twice and then left alone.
-async fn ask_again(state: &AppState, account_id: &str, from: &str, offer: &DccSend, dir: &Path) {
+async fn ask_again(state: &AppState, account_id: &str, from: &str, offer: &DccSend, dir: &Path, tag: &str) {
     if !state.dcc_prefs.get().auto_resume {
         return;
     }
-    let part = part_path(&dir.join(&offer.file_name));
+    let part = part_path(&dir.join(&offer.file_name), tag);
     let Ok(meta) = tokio::fs::metadata(&part).await else { return };
     let have = meta.len();
     if have == 0 || have >= offer.size {
@@ -1496,10 +1688,7 @@ async fn ask_again(state: &AppState, account_id: &str, from: &str, offer: &DccSe
         return;
     };
     if !should_ask_again(&part, have) {
-        tracing::info!(
-            "dcc: not asking {from} for \"{}\" again - the last attempt brought nothing more, or it has been asked enough",
-            offer.file_name
-        );
+        tracing::info!("dcc: not asking for the file again - the last attempt brought nothing more, or it has been asked enough");
         return;
     }
 
@@ -1511,12 +1700,7 @@ async fn ask_again(state: &AppState, account_id: &str, from: &str, offer: &DccSe
     if sender.send(irc::proto::Command::PRIVMSG(from.to_string(), request.clone())).is_err() {
         return;
     }
-    tracing::info!(
-        "dcc: asking {from} again for \"{}\" ({} of {} so far): {request}",
-        offer.file_name,
-        human_size(have),
-        human_size(offer.size)
-    );
+    tracing::info!("dcc: asking again for a file ({} of {} so far)", human_size(have), human_size(offer.size));
 }
 
 /// How long to hold a passive listener open waiting to be dialled.
@@ -1547,8 +1731,8 @@ async fn receive_passive(
     dir: &Path,
     max_bytes: u64,
     max_rate: u64,
-    resume_from: u64,
-    part_override: Option<PathBuf>,
+    tag: &str,
+    resume: Option<Resume>,
     cancel: &std::sync::atomic::AtomicBool,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<PathBuf> {
@@ -1559,14 +1743,7 @@ async fn receive_passive(
     let sender = state.runtime.irc_sender(account_id).context("that connection is no longer up")?;
 
     tokio::fs::create_dir_all(dir).await.with_context(|| format!("creating {}", dir.display()))?;
-    let (target, part): (PathBuf, PathBuf) = match part_override {
-        Some(part) => (target_of(&part), part),
-        None => {
-            let target = unique_path(dir, &offer.file_name);
-            let part = part_path(&target);
-            (target, part)
-        }
-    };
+    let (target, claim, position) = place(dir, offer, tag, resume)?;
     assert_inside(dir, &target)?;
 
     // Bound before anything is published, because the reply has to carry the
@@ -1585,7 +1762,7 @@ async fn receive_passive(
     sender
         .send(irc::proto::Command::PRIVMSG(from.to_string(), reply))
         .map_err(|e| anyhow!("answering {from}'s passive offer: {e}"))?;
-    tracing::info!("dcc: listening on {advertise}:{port} for {from} to send \"{}\"", offer.file_name);
+    tracing::info!("dcc: listening on {advertise}:{port} for a file to be sent");
 
     let accepted = tokio::time::timeout(PASSIVE_WAIT, listener.accept()).await;
     let (stream, peer) = match accepted {
@@ -1600,72 +1777,85 @@ async fn receive_passive(
         bail!("something at {} connected instead of {}", peer.ip(), offer.addr);
     }
 
-    let result = stream_socket(stream, offer, &part, max_rate, resume_from, cancel, &mut on_progress).await;
-    finish(result, &part, &target, dir, cancel).await
+    let result = stream_socket(stream, offer, &claim.part, max_rate, position, cancel, &mut on_progress).await;
+    finish(result, claim, &target, dir, cancel).await
 }
 
 /// Asks the sender to carry on from where a previous attempt stopped.
 ///
-/// Answers with the offset to start at and the part file it belongs to, or
-/// `(0, None)` for every case that cannot resume - which is most of them, and
-/// none of which is an error:
+/// Answers with nothing for every case that cannot resume - which is most of
+/// them, and none of which is an error:
 ///
-/// - nothing half-finished is sitting there under that name;
-/// - what is there is a different size from what is on offer, so it is a
-///   different file that happens to share a name;
+/// - this sender has left nothing half-finished under that name and size on
+///   this account (`sender_tag`), or another transfer is writing it now;
 /// - the sender never answered, which is how a client that does not do
 ///   RESUME declines: the protocol has no "no".
 ///
-/// The size check is the load-bearing one. A part file is matched by name,
-/// and a name is the weakest thing on the wire - appending the wrong 400 MB
-/// to the right file produces something of exactly the right length and
-/// entirely corrupt, which nothing downstream would catch.
+/// Appending the wrong 400 MB to the right file produces something of exactly
+/// the right length and entirely corrupt, which nothing downstream would
+/// catch: hence a part file that only its own sender can continue.
 async fn negotiate_resume(
     state: &AppState,
     account_id: &str,
     from: &str,
     offer: &DccSend,
     dir: &Path,
-) -> (u64, Option<PathBuf>) {
-    let part = part_path(&dir.join(&offer.file_name));
-    let Ok(meta) = tokio::fs::metadata(&part).await else { return (0, None) };
-    let have = meta.len();
-    if have == 0 || have >= offer.size {
-        return (0, None);
-    }
-    let Some(sender) = state.runtime.irc_sender(account_id) else { return (0, None) };
+    tag: &str,
+) -> Option<Resume> {
+    let (claim, have) = resumable(dir, offer, tag)?;
+    let sender = state.runtime.irc_sender(account_id)?;
 
-    let waiting = park_for_accept(offer.port);
-    // Quoted, because the name may contain spaces and the sender has to
-    // match it against its own record of what it offered.
-    let ask = format!("\u{1}DCC RESUME \"{}\" {} {}\u{1}", offer.file_name, offer.port, have);
+    let key = AcceptKey::new(account_id, from, offer.port, offer.token.as_deref());
+    let waiting = park_for_accept(&key)?;
+    let ask = resume_request(offer, have);
     if sender.send(irc::proto::Command::PRIVMSG(from.to_string(), ask)).is_err() {
-        stop_waiting(offer.port);
-        return (0, None);
+        stop_waiting(&key);
+        return None;
     }
-    tracing::info!("dcc: asking {from} to continue \"{}\" from {have} of {}", offer.file_name, offer.size);
+    tracing::info!("dcc: asking the sender to continue from {have} of {}", offer.size);
 
     match tokio::time::timeout(ACCEPT_WAIT, waiting).await {
-        Ok(Ok(position)) if position <= have => (position, Some(part)),
+        Ok(Ok(position)) if position <= have => Some(Resume { position, part: claim }),
         // A sender answering with an offset past what we hold would have us
         // write a hole into the middle of the file.
         Ok(Ok(position)) => {
-            tracing::warn!("dcc: {from} wants to start at {position}, past the {have} bytes held; starting over");
-            (0, None)
+            tracing::warn!("dcc: the sender wants to start at {position}, past the {have} bytes held; starting over");
+            None
         }
-        Ok(Err(_)) => (0, None),
+        Ok(Err(_)) => None,
         Err(_) => {
-            stop_waiting(offer.port);
-            tracing::info!("dcc: {from} did not answer the resume; starting over");
-            (0, None)
+            stop_waiting(&key);
+            tracing::info!("dcc: the sender did not answer the resume; starting over");
+            None
         }
     }
+}
+
+/// The part file this offer could continue, claimed, and how much it holds.
+fn resumable(dir: &Path, offer: &DccSend, tag: &str) -> Option<(Claim, u64)> {
+    let claim = Claim::take(part_path(&dir.join(&offer.file_name), tag))?;
+    let found = claim.part.symlink_metadata().ok()?;
+    let worth_it = found.is_file() && found.len() > 0 && found.len() < offer.size;
+    worth_it.then_some((claim, found.len()))
+}
+
+/// `DCC RESUME <name> <port> <position>`, with the offer's token after it when
+/// the port is 0 (as irssi's `dcc-resume.c` writes it).
+///
+/// Quoted, because the name may contain spaces and the sender has to match it
+/// against its own record of what it offered.
+fn resume_request(offer: &DccSend, have: u64) -> String {
+    let token = offer.token.as_ref().filter(|_| offer.port == 0).map(|t| format!(" {t}")).unwrap_or_default();
+    format!("\u{1}DCC RESUME \"{}\" {} {have}{token}\u{1}", offer.file_name, offer.port)
 }
 
 /// Turns an offer down, or stops one already running.
 pub fn cancel(state: &AppState, id: &str, why: &str) {
     let Some(transfer) = state.runtime.dcc_transfer(id) else { return };
     transfer.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    if transfer.kind == crate::runtime::TransferKind::Export {
+        return crate::export::cancelled(state, id);
+    }
     // A transfer already running ends through its own error path, which is
     // what removes the part file; only an unanswered offer is closed here.
     if transfer.state == crate::runtime::DccState::Offered {
@@ -1933,7 +2123,7 @@ mod name_tests {
             let safe = safe_file_name(raw);
             let stem = safe.split('.').next().unwrap();
             assert!(
-                !RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)),
+                !crate::files::is_device(stem),
                 "{raw:?} -> {safe:?} still names a device"
             );
         }
@@ -2018,6 +2208,8 @@ mod transfer_tests {
         }
     }
 
+    const TAG: &str = "0123456789ab";
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("nobilis-dcc-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2027,7 +2219,7 @@ mod transfer_tests {
 
     async fn run(dir: &Path, offer: &DccSend, max: u64) -> Result<PathBuf> {
         let cancel = AtomicBool::new(false);
-        receive(offer, &crate::net::tor::Transport::Direct, dir, max, 0, 0, None, &cancel, |_| {}).await
+        receive(offer, &crate::net::tor::Transport::Direct, dir, max, 0, TAG, None, &cancel, |_| {}).await
     }
 
     #[tokio::test]
@@ -2040,7 +2232,7 @@ mod transfer_tests {
         assert_eq!(path, dir.join("thing.bin"));
         assert_eq!(std::fs::read(&path).unwrap(), body);
         // Nothing half-finished is left beside it.
-        assert!(!part_path(&path).exists(), "the part file should be gone");
+        assert!(!part_path(&path, TAG).exists(), "the part file should be gone");
     }
 
     #[tokio::test]
@@ -2053,7 +2245,7 @@ mod transfer_tests {
 
         assert!(format!("{err:#}").contains("more than"), "{err:#}");
         assert!(!dir.join("liar.bin").exists(), "nothing should have been kept");
-        assert!(!part_path(&dir.join("liar.bin")).exists(), "no part file should survive");
+        assert!(!part_path(&dir.join("liar.bin"), TAG).exists(), "no part file should survive");
     }
 
     #[tokio::test]
@@ -2068,7 +2260,7 @@ mod transfer_tests {
         // But kept, because it is the only thing a later RESUME can continue
         // from, and a sender hanging up two thirds of the way through a large
         // file is the ordinary case rather than the strange one.
-        let part = part_path(&dir.join("short.bin"));
+        let part = part_path(&dir.join("short.bin"), TAG);
         assert!(part.exists(), "the part file should be kept to resume from");
         assert_eq!(std::fs::metadata(&part).unwrap().len(), 50);
     }
@@ -2081,26 +2273,27 @@ mod transfer_tests {
         let port = serve(vec![3u8; 100_000]).await;
         let cancel = std::sync::atomic::AtomicBool::new(true);
         let offer = offer_of(port, "stopped.bin", 100_000);
-        let err = receive(&offer, &crate::net::tor::Transport::Direct, &dir, 0, 0, 0, None, &cancel, |_| {})
+        let err = receive(&offer, &crate::net::tor::Transport::Direct, &dir, 0, 0, TAG, None, &cancel, |_| {})
             .await
             .unwrap_err();
 
         assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
-        assert!(!part_path(&dir.join("stopped.bin")).exists(), "a cancelled transfer leaves nothing");
+        assert!(!part_path(&dir.join("stopped.bin"), TAG).exists(), "a cancelled transfer leaves nothing");
     }
 
     #[tokio::test]
     async fn a_resumed_transfer_appends_rather_than_starting_over() {
         let dir = temp_dir("resume");
         std::fs::create_dir_all(&dir).unwrap();
-        let part = part_path(&dir.join("half.bin"));
+        let part = part_path(&dir.join("half.bin"), TAG);
         std::fs::write(&part, vec![7u8; 40]).unwrap();
 
         // The sender picks up at 40, so it sends only the remaining 60.
         let port = serve(vec![9u8; 60]).await;
         let offer = offer_of(port, "half.bin", 100);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let got = receive(&offer, &crate::net::tor::Transport::Direct, &dir, 0, 0, 40, Some(part), &cancel, |_| {})
+        let resume = Resume { position: 40, part: Claim::take(part).unwrap() };
+        let got = receive(&offer, &crate::net::tor::Transport::Direct, &dir, 0, 0, TAG, Some(resume), &cancel, |_| {})
             .await
             .expect("the transfer should complete");
 
@@ -2256,7 +2449,7 @@ mod transfer_tests {
 
         let began = std::time::Instant::now();
         let offer = offer_of(port, "slow.bin", body.len() as u64);
-        receive(&offer, &crate::net::tor::Transport::Direct, &dir, 0, 20 * 1024, 0, None, &cancel, |_| {})
+        receive(&offer, &crate::net::tor::Transport::Direct, &dir, 0, 20 * 1024, TAG, None, &cancel, |_| {})
             .await
             .expect("should still arrive");
         let took = began.elapsed();
@@ -2274,7 +2467,7 @@ mod transfer_tests {
         let seen = std::sync::Mutex::new(Vec::new());
 
         let offer = offer_of(port, "measured.bin", body.len() as u64);
-        receive(&offer, &crate::net::tor::Transport::Direct, &dir, 0, 16 * 1024, 0, None, &cancel, |p| {
+        receive(&offer, &crate::net::tor::Transport::Direct, &dir, 0, 16 * 1024, TAG, None, &cancel, |p| {
             seen.lock().unwrap().push((p.received, p.rate));
         })
         .await
@@ -2312,6 +2505,166 @@ mod transfer_tests {
 
         assert_eq!(path.parent().unwrap(), dir, "it must sit directly in the download folder");
         assert_eq!(path.file_name().unwrap(), "escaped.bin");
+    }
+}
+
+/// D10: what a resume may continue, and what completion may replace.
+#[cfg(test)]
+mod part_file_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tokio::net::TcpListener;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nobilis-dcc-part-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn offer(port: u16, size: u64) -> DccSend {
+        DccSend { raw_name: "f.bin".into(), file_name: "f.bin".into(), addr: "127.0.0.1".parse().unwrap(), port, size, token: None }
+    }
+
+    async fn serve(body: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&body).await.unwrap();
+            let mut sink = [0u8; 4096];
+            while matches!(sock.read(&mut sink).await, Ok(n) if n > 0) {}
+        });
+        port
+    }
+
+    async fn run(dir: &Path, offer: &DccSend, tag: &str, resume: Option<Resume>) -> Result<PathBuf> {
+        let cancel = AtomicBool::new(false);
+        receive(offer, &crate::net::tor::Transport::Direct, dir, 0, 0, tag, resume, &cancel, |_| {}).await
+    }
+
+    #[tokio::test]
+    async fn a_resume_cuts_the_part_to_the_agreed_position() {
+        let dir = temp_dir("cut");
+        let tag = sender_tag("irc:a", "bot", 100);
+        std::fs::write(part_path(&dir.join("f.bin"), &tag), [7u8; 60]).unwrap();
+        let o = offer(serve(vec![9u8; 70]).await, 100);
+        let (part, have) = resumable(&dir, &o, &tag).unwrap();
+        assert_eq!(have, 60);
+        // The sender starts earlier than what is held.
+        let got = run(&dir, &o, &tag, Some(Resume { position: 30, part })).await.unwrap();
+        let whole = std::fs::read(got).unwrap();
+        assert_eq!(whole.len(), 100);
+        assert_eq!((&whole[..30], &whole[30..]), (&[7u8; 30][..], &[9u8; 70][..]));
+    }
+
+    #[tokio::test]
+    async fn a_resume_that_stops_early_keeps_nothing_past_what_came() {
+        let dir = temp_dir("cutshort");
+        let part = part_path(&dir.join("f.bin"), "aa");
+        std::fs::write(&part, [7u8; 60]).unwrap();
+        let o = offer(serve_and_close(vec![9u8; 10]).await, 100);
+        let (held, _) = resumable(&dir, &o, "aa").unwrap();
+        run(&dir, &o, "aa", Some(Resume { position: 30, part: held })).await.unwrap_err();
+        let kept = std::fs::read(&part).unwrap();
+        assert_eq!(kept, [[7u8; 30].as_slice(), &[9u8; 10]].concat(), "bytes past the agreed position stayed");
+    }
+
+    /// Sends `body` and hangs up.
+    async fn serve_and_close(body: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&body).await.unwrap();
+            sock.shutdown().await.unwrap();
+            let mut sink = [0u8; 4096];
+            while matches!(sock.read(&mut sink).await, Ok(n) if n > 0) {}
+        });
+        port
+    }
+
+    #[test]
+    fn only_the_same_sender_can_continue_a_part_and_only_one_at_a_time() {
+        let dir = temp_dir("whose");
+        let o = offer(5000, 100);
+        let tag = sender_tag("irc:a", "Bot", 100);
+        std::fs::write(part_path(&dir.join("f.bin"), &tag), [1u8; 40]).unwrap();
+        // Another nick, account or size is another file.
+        for other in [sender_tag("irc:a", "stranger", 100), sender_tag("irc:b", "bot", 100), sender_tag("irc:a", "bot", 101)] {
+            assert!(resumable(&dir, &o, &other).is_none());
+        }
+        // A part from before senders were recorded is nobody's.
+        std::fs::write(dir.join("f.bin.part"), [1u8; 40]).unwrap();
+        assert!(resumable(&dir, &o, &sender_tag("irc:a", "stranger", 100)).is_none());
+        // The same nick, however it is capitalised.
+        let held = resumable(&dir, &o, &sender_tag("irc:a", "BOT", 100)).unwrap();
+        assert!(resumable(&dir, &o, &tag).is_none(), "a part being written was handed out twice");
+        drop(held);
+        assert!(resumable(&dir, &o, &tag).is_some());
+    }
+
+    #[test]
+    fn two_transfers_at_once_never_share_a_part() {
+        let dir = temp_dir("shared");
+        // Neither has made its file yet.
+        let (first, one) = reserve(&dir, "f.bin", "aa").unwrap();
+        let (second, two) = reserve(&dir, "f.bin", "aa").unwrap();
+        assert_ne!(one.part, two.part);
+        assert_eq!((first, second), (dir.join("f.bin"), dir.join("f (2).bin")));
+    }
+
+    #[tokio::test]
+    async fn completion_replaces_nothing_that_appeared_meanwhile() {
+        let dir = temp_dir("appeared");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let taken = dir.join("f.bin");
+        let appears = taken.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // The transfer has its name by now; somebody else takes it.
+            std::fs::write(appears, b"mine").unwrap();
+            sock.write_all(&[5u8; 10]).await.unwrap();
+            let mut sink = [0u8; 64];
+            while matches!(sock.read(&mut sink).await, Ok(n) if n > 0) {}
+        });
+        let got = run(&dir, &offer(port, 10), "aa", None).await.unwrap();
+        assert_eq!(got, dir.join("f (2).bin"));
+        assert_eq!(std::fs::read(taken).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&got).unwrap(), [5u8; 10]);
+        assert!(!part_path(&dir.join("f.bin"), "aa").exists());
+    }
+
+    #[test]
+    fn a_disk_without_hard_links_replaces_nothing_either() {
+        let dir = temp_dir("nolink");
+        let (from, to) = (dir.join("part"), dir.join("whole"));
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        assert_eq!(move_over_placeholder(&from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        std::fs::remove_file(&to).unwrap();
+        move_over_placeholder(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
+    }
+
+    #[tokio::test]
+    async fn an_answer_counts_only_from_whoever_was_asked() {
+        let asked = AcceptKey::new("irc:accept", "Bot", 0, Some("11"));
+        let waiting = park_for_accept(&asked).unwrap();
+        assert!(park_for_accept(&asked).is_none());
+        for other in [
+            AcceptKey::new("irc:accept", "stranger", 0, Some("11")),
+            AcceptKey::new("irc:other", "bot", 0, Some("11")),
+            AcceptKey::new("irc:accept", "bot", 0, Some("12")),
+            AcceptKey::new("irc:accept", "bot", 5000, None),
+        ] {
+            assert!(!deliver_accept(&other, 1), "{other:?}");
+        }
+        assert!(deliver_accept(&AcceptKey::new("irc:accept", "bot", 0, Some("11")), 42));
+        assert_eq!(waiting.await.unwrap(), 42);
     }
 }
 
@@ -2374,9 +2727,58 @@ mod parse_tests {
             "\u{1}DCC SEND f 0 5000 1\u{1}",
             "\u{1}DCC SEND f 2851995649 5000 1\u{1}", // 169.254.0.1
             "\u{1}DCC SEND f ::1 5000 1\u{1}",
+            "\u{1}DCC SEND f ::ffff:127.0.0.1 5000 1\u{1}",
+            "\u{1}DCC SEND f ::ffff:0.0.0.0 5000 1\u{1}",
+            "\u{1}DCC SEND f ::ffff:169.254.1.1 5000 1\u{1}",
+            "\u{1}DCC SEND f ::ffff:224.0.0.1 5000 1\u{1}",
+            "\u{1}DCC SEND f fe80::1 5000 1\u{1}",
+            "\u{1}DCC SEND f febf::1 5000 1\u{1}",
         ] {
             assert!(parse_dcc(body).is_none(), "{body:?} should not parse into an offer");
         }
+    }
+
+    #[test]
+    fn addresses_on_the_local_network_are_still_taken() {
+        for (field, read) in [("192.168.1.20", "192.168.1.20"), ("10.1.2.3", "10.1.2.3"), ("fd00::5", "fd00::5"), ("::ffff:192.168.1.20", "192.168.1.20")] {
+            let s = send(&format!("\u{1}DCC SEND f {field} 5000 1\u{1}"));
+            assert_eq!(s.addr, read.parse::<IpAddr>().unwrap(), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_passive_resume_carries_the_token_both_ways() {
+        assert_eq!(
+            parse_dcc("\u{1}DCC ACCEPT \"two words.bin\" 0 4096 77\u{1}"),
+            Some(Dcc::Accept { file_name: "two words.bin".into(), port: 0, position: 4096, token: Some("77".into()) })
+        );
+        assert_eq!(
+            parse_dcc("\u{1}DCC ACCEPT two words.bin 0 4096 77\u{1}"),
+            Some(Dcc::Accept { file_name: "two words.bin".into(), port: 0, position: 4096, token: Some("77".into()) })
+        );
+        let mut offer = send("\u{1}DCC SEND f.bin 3232235777 0 100 812345\u{1}");
+        assert_eq!(resume_request(&offer, 40), "\u{1}DCC RESUME \"f.bin\" 0 40 812345\u{1}");
+        offer.port = 5000;
+        offer.token = None;
+        assert_eq!(resume_request(&offer, 40), "\u{1}DCC RESUME \"f.bin\" 5000 40\u{1}");
+    }
+
+    #[test]
+    fn a_name_is_shown_as_it_is_written_and_hides_nothing() {
+        let s = send("\u{1}DCC SEND photo\u{202e}gpj\u{200b}.exe 3232235777 5000 1\u{1}");
+        assert_eq!(s.raw_name, "photogpj.exe");
+        assert_eq!(s.file_name, "photo_gpj.exe");
+        assert_eq!(send("\u{1}DCC SEND NUL\u{feff}.txt 3232235777 5000 1\u{1}").file_name, "_NUL.txt");
+        assert_eq!(send("\u{1}DCC SEND \"NUL .txt\" 3232235777 5000 1\u{1}").file_name, "_NUL .txt");
+    }
+
+    #[test]
+    fn a_name_explorer_would_read_by_itself_is_defused() {
+        for name in ["a.url", "a.SCF", "a.library-ms", "a.lnk", "a.theme", "Desktop.ini", "autorun.inf"] {
+            let s = send(&format!("\u{1}DCC SEND {name} 3232235777 5000 1\u{1}"));
+            assert_eq!(s.file_name, format!("{name}.download"));
+        }
+        assert_eq!(send("\u{1}DCC SEND settings.ini 3232235777 5000 1\u{1}").file_name, "settings.ini");
     }
 
     #[test]
@@ -2397,19 +2799,19 @@ mod parse_tests {
         // ACCEPT is the answer to ours, and is read.
         assert_eq!(
             parse_dcc("\u{1}DCC ACCEPT file.bin 5000 4096\u{1}"),
-            Some(Dcc::Accept { file_name: "file.bin".into(), port: 5000, position: 4096 })
+            Some(Dcc::Accept { file_name: "file.bin".into(), port: 5000, position: 4096, token: None })
         );
         // Quoted, which is how every sender echoes a name with a space in it.
         assert_eq!(
             parse_dcc("\u{1}DCC ACCEPT \"two words.bin\" 5000 4096\u{1}"),
-            Some(Dcc::Accept { file_name: "two words.bin".into(), port: 5000, position: 4096 })
+            Some(Dcc::Accept { file_name: "two words.bin".into(), port: 5000, position: 4096, token: None })
         );
         // Unquoted with spaces, which some senders do: the two numbers are
         // taken from the end, where the shape of the line is fixed, and
         // everything before them is the name.
         assert_eq!(
             parse_dcc("\u{1}DCC ACCEPT two words.bin 5000 4096\u{1}"),
-            Some(Dcc::Accept { file_name: "two words.bin".into(), port: 5000, position: 4096 })
+            Some(Dcc::Accept { file_name: "two words.bin".into(), port: 5000, position: 4096, token: None })
         );
         // Not a resume at all, and not to be mistaken for one.
         assert_eq!(parse_dcc("\u{1}DCC ACCEPT nonsense\u{1}"), Some(Dcc::Unsupported("ACCEPT".into())));

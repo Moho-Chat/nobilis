@@ -443,6 +443,8 @@ pub async fn backfill(
             return None;
         }
     };
+    let buffer_id = crate::model::buffer_id(account_id, slug);
+    state.runtime.set_replaying(&buffer_id, true);
     for msg in messages.iter().rev() {
         if msg.content.is_empty() {
             continue;
@@ -469,6 +471,7 @@ pub async fn backfill(
             Some(style_of(msg.sender.identity.as_ref())),
         );
     }
+    state.runtime.set_replaying(&buffer_id, false);
     next
 }
 

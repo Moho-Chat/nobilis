@@ -66,6 +66,13 @@ pub(super) async fn run_with_retry(state: &AppState, config: &MatrixAccountConfi
         };
         let detail = match result {
             Ok(Ok(())) => "sync loop ended".to_string(),
+            // This device's keys are not to be used, or are gone: said, not retried for ever.
+            Ok(Err(e)) if e.downcast_ref::<crate::atrest::Refused>().is_some() => {
+                let words = e.downcast_ref::<crate::atrest::Refused>().map(ToString::to_string).unwrap_or_default();
+                tracing::error!("matrix[{account_id}]: stopped: {e:#}");
+                state.runtime.set_conn_state(state, account_id, ConnState::AuthFailed, Some(&words));
+                return;
+            }
             Ok(Err(e)) => {
                 // The whole chain, not just the outermost context. This said
                 // "sync request failed" and nothing else for every failure
@@ -122,8 +129,10 @@ pub(super) async fn ensure_login(state: &AppState, config: &MatrixAccountConfig,
     // re-login below ran against an empty password, that failed, and the
     // account sat in a reconnect loop saying "connecting" for ever while
     // every request answered M_UNKNOWN_TOKEN.
+    let router = crate::net::route::router();
+    let routed = router.routed(account_id);
     if !config.oauth_refresh_token.is_empty() && !config.oauth_client_id.is_empty() {
-        match refresh_oauth_session(state, config, account_id).await {
+        match refresh_oauth_session(state, config, account_id, routed).await {
             Ok(token) => return Ok((token, config.device_id.clone())),
             // Falls through to the password path rather than giving up: a
             // refresh token can be revoked or rotated out from under us, and
@@ -137,20 +146,24 @@ pub(super) async fn ensure_login(state: &AppState, config: &MatrixAccountConfig,
         }
     }
     let device_id = if config.device_id.is_empty() { None } else { Some(config.device_id.as_str()) };
-    let login = auth::login(&config.homeserver_url, &config.user_id, &config.password, device_id)
+    let login = auth::login_routed(&config.homeserver_url, &config.user_id, &config.password, device_id, routed)
         .await
         .context("logging in")?;
+    // Mark the freshly obtained token before any request uses it (D20).
+    router.mark(&login.access_token, config.use_tor);
     let _ = state.accounts.set_matrix_session(account_id, &login.access_token, &login.device_id);
     Ok((login.access_token, login.device_id))
 }
 
 /// Trades the stored refresh token for a fresh access token, and keeps both.
-async fn refresh_oauth_session(state: &AppState, config: &MatrixAccountConfig, account_id: &str) -> Result<String> {
-    let metadata = oidc::auth_metadata(&config.homeserver_url)
+async fn refresh_oauth_session(state: &AppState, config: &MatrixAccountConfig, account_id: &str, routed: bool) -> Result<String> {
+    let metadata = oidc::auth_metadata(&config.homeserver_url, routed)
         .await?
         .context("this homeserver no longer says where its accounts live")?;
     let (access, rotated) =
-        oidc::refresh(&metadata, &config.oauth_client_id, &config.oauth_refresh_token).await?;
+        oidc::refresh(&metadata, &config.oauth_client_id, &config.oauth_refresh_token, routed).await?;
+    // Mark the renewed access token before any request uses it (D20).
+    crate::net::route::router().mark(&access, config.use_tor);
     // The device id does not change on a refresh - the token is bound to the
     // same one - so only the session is rewritten.
     let _ = state.accounts.set_matrix_session(account_id, &access, &config.device_id);
@@ -292,10 +305,10 @@ pub(super) async fn run_sync(state: &AppState, config: &MatrixAccountConfig, acc
     // Asked for by this account, and offered by its homeserver. Both, in that
     // order - an account that has not asked never has its server questioned.
     let use_sliding = config.prefer_sliding_sync
-        && match http::get_json_anonymous(&format!(
-        "{}/_matrix/client/versions",
-        config.homeserver_url.trim_end_matches('/')
-    ))
+        && match http::get_json_routed(
+            &format!("{}/_matrix/client/versions", config.homeserver_url.trim_end_matches('/')),
+            crate::net::route::router().routed(account_id),
+        )
     .await
     {
         Ok(v) => sliding::supported_in_versions(&v),
@@ -1215,5 +1228,70 @@ fn apply_user_emotes(state: &AppState, account_id: &str, content: &Value) {
 pub(super) async fn load_user_emotes(state: &AppState, account_id: &str, base: &str, token: &str, user_id: &str) {
     if let Some(content) = super::ssss::read_account_data(base, token, user_id, "im.ponies.user_emotes").await {
         apply_user_emotes(state, account_id, &content);
+    }
+}
+
+#[cfg(test)]
+mod renewal_route_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn oauth_renewal_marks_the_new_token_with_the_accounts_route() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let base_bg = base.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let body = if head.starts_with("GET /_matrix/client/v1/auth_metadata") {
+                    serde_json::json!({
+                        "issuer": base_bg,
+                        "device_authorization_endpoint": format!("{base_bg}/device"),
+                        "token_endpoint": format!("{base_bg}/token"),
+                        "registration_endpoint": format!("{base_bg}/register"),
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "access_token": "renewed-d20-token-direct",
+                        "refresh_token": "rotated-refresh"
+                    })
+                    .to_string()
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let state = crate::backend::kick::testkit::simulated_daemon("matrix-d20-renew");
+        let cfg = MatrixAccountConfig {
+            homeserver_url: base,
+            user_id: "@alice:example.org".into(),
+            password: String::new(),
+            access_token: "old-token".into(),
+            device_id: "DEV1".into(),
+            oauth_refresh_token: "old-refresh".into(),
+            oauth_client_id: "client-1".into(),
+            use_tor: false,
+            ..Default::default()
+        };
+        let saved = state.accounts.add_matrix(cfg).unwrap();
+        let id = saved.account_id();
+        crate::net::route::router().mark(&id, false);
+
+        // Before renewal, the new token is unknown -> fails closed.
+        assert!(crate::net::route::router().routed_token("renewed-d20-token-direct"));
+        let (tok, _) = ensure_login(&state, &saved, &id).await.unwrap();
+        assert_eq!(tok, "renewed-d20-token-direct");
+        // After renewal, the new token is marked with the account's route (false).
+        assert!(!crate::net::route::router().routed_token(&tok));
+        server.abort();
     }
 }

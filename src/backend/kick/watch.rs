@@ -45,6 +45,7 @@
 //! trade for points and it was made deliberately; keeping it to what is
 //! displayed is what keeps the claim honest.
 
+use crate::net::body::Bounded as _;
 use anyhow::{bail, Context, Result};
 
 /// Where the realtime endpoints live. Not `API_ROOT` - these are on a
@@ -131,7 +132,7 @@ async fn post(http: &reqwest::Client, token: &str, url: &str, body: serde_json::
     if !status.is_success() {
         bail!("Kick answered {status}");
     }
-    resp.json().await.context("unreadable answer")
+    resp.read_json().await.context("unreadable answer")
 }
 
 /// Centrifugo's own frames, as far as watching needs them.

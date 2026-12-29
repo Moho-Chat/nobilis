@@ -5,6 +5,7 @@
 //! workspace's and is served only with the session, so it is fetched through the account's client - and only from
 //! Slack's own hosts, so a message cannot get the session sent anywhere else.
 
+use crate::net::body::Bounded as _;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -22,24 +23,8 @@ fn hash(text: &str) -> String {
     format!("{h:016x}")
 }
 
-fn extension_of(name: Option<&str>, content_type: Option<&str>) -> String {
-    if let Some(ext) = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())) {
-        return ext;
-    }
-    match content_type.unwrap_or("") {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        "audio/mpeg" => "mp3",
-        "audio/ogg" => "ogg",
-        "audio/mp4" => "m4a",
-        "application/pdf" => "pdf",
-        _ => "bin",
-    }
-    .to_string()
+fn extension_of(name: Option<&str>, content_type: Option<&str>) -> &'static str {
+    crate::files::cache_extension(name, content_type, "bin")
 }
 
 /// A public picture on Slack's image hosts (a person's, the workspace's icon, an emoji), as the `file://` address the
@@ -54,8 +39,7 @@ pub fn public(account_id: &str, dir: &str, url: &str) -> Option<String> {
     if path.to_ascii_lowercase().ends_with(".svg") {
         return None;
     }
-    let ext = extension_of(Some(path), Some("image/png"));
-    let ext = if ext == "bin" { "png".to_string() } else { ext };
+    let ext = crate::files::picture_extension(url);
     let file = crate::media_cache::dir(dir).join(format!("{}.{ext}", hash(url)));
     crate::media_cache::record(&file, json!({ "url": url, "account": account_id }));
     Some(format!("file://{}", file.display()))
@@ -71,38 +55,23 @@ pub fn private(account_id: &str, url: &str, name: Option<&str>, content_type: Op
     Some(format!("file://{}", file.display()))
 }
 
-async fn write(file: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = file.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let part = file.with_extension("part");
-    tokio::fs::write(&part, bytes).await?;
-    tokio::fs::rename(&part, file).await.with_context(|| format!("writing {}", file.display()))?;
-    Ok(())
-}
-
 /// Fetches a cached file again, from the address recorded for it.
 pub async fn restore_cached(state: &crate::state::AppState, file: &Path) -> Result<PathBuf> {
     let source = crate::media_cache::source(file).ok_or_else(|| anyhow!("nothing says where this file came from"))?;
     let account = source["account"].as_str().unwrap_or("");
     if let Some(url) = source["private"].as_str() {
         let handle = state.runtime.slack_handle(account).ok_or_else(|| anyhow!("that Slack account is not connected"))?;
-        let (bytes, _) = handle.api.bytes(url).await.map_err(|e| anyhow!("{e}"))?;
-        write(file, &bytes).await?;
+        handle.api.save(url, file).await.map_err(|e| anyhow!("{e}"))?;
         return Ok(file.to_path_buf());
     }
     let url = source["url"].as_str().ok_or_else(|| anyhow!("no address was recorded for this file"))?;
-    if !url.starts_with("https://") {
-        bail!("not an address");
-    }
-    let router = crate::net::route::router();
-    let client = router.client_if("slack", router.routed(account), |b| b.user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))).timeout(std::time::Duration::from_secs(60)));
-    let response = client.get(url).send().await.context("fetching the picture")?;
+    // An app's message names a picture anywhere it likes: only somewhere on the open internet is asked for one.
+    let routed = crate::net::route::router().routed(account);
+    let response = crate::net::address::get_for(["slack-links", "slack-links-own"], routed, url, &Default::default(), true).await.context("fetching the picture")?;
     if !response.status().is_success() {
         bail!("the picture answered {}", response.status());
     }
-    let bytes = response.bytes().await.context("reading the picture")?;
-    write(file, &bytes).await?;
+    response.read_to_file(file, crate::media_cache::limit_for(file)).await.context("reading the picture")?;
     Ok(file.to_path_buf())
 }
 

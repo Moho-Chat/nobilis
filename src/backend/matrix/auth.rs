@@ -13,7 +13,6 @@
 
 use super::*;
 use anyhow::bail;
-use super::http::post_json;
 use anyhow::{Context, Result};
 use serde_json::json;
 
@@ -40,7 +39,14 @@ pub struct LoginResult {
 /// list of logins is the one that gets revoked - possibly the wrong one.
 pub const DEVICE_DISPLAY_NAME: &str = "moho";
 
+#[cfg(test)]
 pub async fn login(homeserver_url: &str, username: &str, password: &str, device_id: Option<&str>) -> Result<LoginResult> {
+    let res = login_routed(homeserver_url, username, password, device_id, false).await?;
+    crate::net::route::router().mark(&res.access_token, false);
+    Ok(res)
+}
+
+pub async fn login_routed(homeserver_url: &str, username: &str, password: &str, device_id: Option<&str>, routed: bool) -> Result<LoginResult> {
     let url = format!("{}/_matrix/client/v3/login", homeserver_url.trim_end_matches('/'));
     let mut body = json!({
         "type": "m.login.password",
@@ -52,7 +58,7 @@ pub async fn login(homeserver_url: &str, username: &str, password: &str, device_
         body["device_id"] = json!(device_id);
     }
 
-    let resp = post_json(&url, None, body).await.context("login request failed")?;
+    let resp = http::post_json_routed(&url, body, routed).await.context("login request failed")?;
     let user_id = resp["user_id"].as_str().context("login response missing user_id")?.to_string();
     let access_token = resp["access_token"].as_str().context("login response missing access_token")?.to_string();
     let device_id = resp["device_id"].as_str().context("login response missing device_id")?.to_string();
@@ -65,9 +71,9 @@ pub async fn login(homeserver_url: &str, username: &str, password: &str, device_
 /// Asked before anything is typed, because the answer decides what to ask
 /// for: a server with only `m.login.sso` has no password to take, and a form
 /// that demands one there is a form nobody can complete.
-pub(super) async fn flows_at(homeserver_url: &str) -> Result<Vec<String>> {
+pub(super) async fn flows_at(homeserver_url: &str, routed: bool) -> Result<Vec<String>> {
     let url = format!("{}/_matrix/client/v3/login", homeserver_url.trim_end_matches('/'));
-    let resp = super::http::get_json_anonymous(&url).await.context("asking how to sign in")?;
+    let resp = super::http::get_json_routed(&url, routed).await.context("asking how to sign in")?;
     Ok(resp["flows"]
         .as_array()
         .into_iter()
@@ -82,7 +88,7 @@ pub(super) async fn flows_at(homeserver_url: &str) -> Result<Vec<String>> {
 /// The same endpoint as a password login, with the type that says a third
 /// party already did the identifying. `device_id` is reused for exactly the
 /// reason the module doc gives - the identity has to survive.
-pub async fn login_with_token(homeserver_url: &str, token: &str, device_id: Option<&str>) -> Result<LoginResult> {
+pub async fn login_with_token(homeserver_url: &str, token: &str, device_id: Option<&str>, routed: bool) -> Result<LoginResult> {
     let url = format!("{}/_matrix/client/v3/login", homeserver_url.trim_end_matches('/'));
     let mut body = json!({
         "type": "m.login.token",
@@ -92,7 +98,7 @@ pub async fn login_with_token(homeserver_url: &str, token: &str, device_id: Opti
     if let Some(device_id) = device_id {
         body["device_id"] = json!(device_id);
     }
-    let resp = post_json(&url, None, body).await.context("finishing the sign-in")?;
+    let resp = http::post_json_routed(&url, body, routed).await.context("finishing the sign-in")?;
     Ok(LoginResult {
         user_id: resp["user_id"].as_str().context("login response missing user_id")?.to_string(),
         access_token: resp["access_token"].as_str().context("login response missing access_token")?.to_string(),
@@ -150,9 +156,9 @@ mod tests {
 /// (see rpc/methods.rs's addMatrixAccount).
 /// Which ways a homeserver will let somebody sign in, resolving delegation
 /// first - the address somebody types is often not where the API lives.
-pub async fn login_flows(homeserver_url: &str) -> Result<Vec<String>> {
-    let resolved = http::resolve_homeserver(homeserver_url).await?;
-    flows_at(&resolved).await
+pub async fn login_flows(homeserver_url: &str, routed: bool) -> Result<Vec<String>> {
+    let resolved = http::resolve_homeserver_routed(homeserver_url, routed).await?;
+    flows_at(&resolved, routed).await
 }
 
 /// Makes a new account on a homeserver.
@@ -182,8 +188,9 @@ pub async fn register(
     username: &str,
     password: &str,
     token: Option<&str>,
+    routed: bool,
 ) -> Result<(String, String, String)> {
-    let resolved = http::resolve_homeserver(homeserver_url).await?;
+    let resolved = http::resolve_homeserver_routed(homeserver_url, routed).await?;
     let base = resolved.trim_end_matches('/');
     let url = format!("{base}/_matrix/client/v3/register");
     let body = json!({
@@ -197,7 +204,7 @@ pub async fn register(
         // logging in would mean immediately logging in again.
     });
 
-    let mut attempt = http::post_json_uia(&url, body.clone()).await?;
+    let mut attempt = http::post_json_uia(&url, body.clone(), routed).await?;
     let mut last_stage = "";
     // Bounded rather than `loop`: a homeserver that keeps asking for a stage
     // it has already been given would otherwise spin here for ever, sending a
@@ -231,7 +238,7 @@ pub async fn register(
         if let Some(object) = authed.as_object_mut() {
             object.insert("auth".to_string(), auth);
         }
-        attempt = http::post_json_uia(&url, authed).await?;
+        attempt = http::post_json_uia(&url, authed, routed).await?;
     }
     bail!("this homeserver kept asking for more to register than can be done from here")
 }
@@ -318,10 +325,10 @@ fn wanted_stages(flows: &[Value]) -> Vec<String> {
 /// is closed to new accounts refuses it outright instead, which is a
 /// different answer and is reported as one - a greyed-out button with a
 /// reason beats a form that fails on submit.
-pub async fn registration_flows(homeserver_url: &str) -> Result<(bool, bool, Vec<String>)> {
-    let resolved = http::resolve_homeserver(homeserver_url).await?;
+pub async fn registration_flows(homeserver_url: &str, routed: bool) -> Result<(bool, bool, Vec<String>)> {
+    let resolved = http::resolve_homeserver_routed(homeserver_url, routed).await?;
     let url = format!("{}/_matrix/client/v3/register", resolved.trim_end_matches('/'));
-    let challenge = match http::post_json_uia(&url, json!({})).await {
+    let challenge = match http::post_json_uia(&url, json!({}), routed).await {
         Ok(http::Attempt::NeedsAuth(challenge)) => challenge,
         // Answering an empty registration outright would be a homeserver
         // making an account with no name and no password, which none do.
@@ -369,9 +376,9 @@ fn readable_stage(stage: &str) -> String {
 /// the desktop, works the same on every platform, and cannot be claimed by
 /// another application: the port is chosen by the kernel a moment before it
 /// is used, and nothing else knows it.
-pub fn start_sso_login(state: AppState, login_id: String, homeserver_url: String, provider: Option<String>) {
+pub fn start_sso_login(state: AppState, login_id: String, homeserver_url: String, provider: Option<String>, route: crate::net::route::SignInRoute) {
     tokio::spawn(async move {
-        let result = std::panic::AssertUnwindSafe(try_sso_login(&state, &login_id, &homeserver_url, provider.as_deref())).catch_unwind().await;
+        let result = std::panic::AssertUnwindSafe(try_sso_login(&state, &login_id, &homeserver_url, provider.as_deref(), route)).catch_unwind().await;
         let error = match result {
             Ok(Ok(())) => return,
             Ok(Err(e)) => format!("{e:#}"),
@@ -388,10 +395,10 @@ pub fn start_sso_login(state: AppState, login_id: String, homeserver_url: String
 /// addition: `matrixDeviceCode`, carrying the code to show and where to type
 /// it. The RPC that starts this answers immediately - the flow takes as long
 /// as somebody takes to walk to a browser.
-pub fn start_device_login(state: AppState, login_id: String, homeserver_url: String) {
+pub fn start_device_login(state: AppState, login_id: String, homeserver_url: String, route: crate::net::route::SignInRoute) {
     tokio::spawn(async move {
         let result =
-            std::panic::AssertUnwindSafe(try_device_login(&state, &login_id, &homeserver_url)).catch_unwind().await;
+            std::panic::AssertUnwindSafe(try_device_login(&state, &login_id, &homeserver_url, route)).catch_unwind().await;
         let error = match result {
             Ok(Ok(())) => return,
             Ok(Err(e)) => format!("{e:#}"),
@@ -413,11 +420,12 @@ fn fresh_device_id() -> String {
     (0..10).map(|_| ALPHABET[rand::random::<usize>() % ALPHABET.len()] as char).collect()
 }
 
-pub(super) async fn try_device_login(state: &AppState, login_id: &str, homeserver_url: &str) -> Result<()> {
+pub(super) async fn try_device_login(state: &AppState, login_id: &str, homeserver_url: &str, route: crate::net::route::SignInRoute) -> Result<()> {
+    let routed = route.routed();
     state.events.emit("matrixLoginStatus", serde_json::json!({ "loginId": login_id, "detail": "finding the server..." }));
-    let homeserver_url = http::resolve_homeserver(homeserver_url).await?;
+    let homeserver_url = http::resolve_homeserver_routed(homeserver_url, routed).await?;
 
-    let metadata = oidc::auth_metadata(&homeserver_url)
+    let metadata = oidc::auth_metadata(&homeserver_url, routed)
         .await?
         // Said plainly, because it is a property of the homeserver rather
         // than a failure: most of Matrix still holds its own accounts, and
@@ -425,9 +433,9 @@ pub(super) async fn try_device_login(state: &AppState, login_id: &str, homeserve
         .context("this homeserver holds its own accounts, so there is no code to sign in with - use a password")?;
 
     state.events.emit("matrixLoginStatus", serde_json::json!({ "loginId": login_id, "detail": "asking for a code..." }));
-    let client_id = oidc::register_client(&metadata).await?;
+    let client_id = oidc::register_client(&metadata, routed).await?;
     let device_id = fresh_device_id();
-    let grant = oidc::request_device_code(&metadata, &client_id, &device_id).await?;
+    let grant = oidc::request_device_code(&metadata, &client_id, &device_id, routed).await?;
 
     // The code itself, to be shown. Never logged: it is a credential for as
     // long as it lives, and a log is the one place a screen is not.
@@ -459,7 +467,7 @@ pub(super) async fn try_device_login(state: &AppState, login_id: &str, homeserve
             anyhow::bail!("the sign-in code expired before it was approved");
         }
         tokio::time::sleep(interval).await;
-        match oidc::poll_once(&metadata, &client_id, &grant.device_code).await {
+        match oidc::poll_once(&metadata, &client_id, &grant.device_code, route.routed()).await {
             oidc::Poll::Pending => {}
             // Told to back off, and it stays backed off: a provider that
             // said this once will say it again at the old rate.
@@ -479,6 +487,11 @@ pub(super) async fn try_device_login(state: &AppState, login_id: &str, homeserve
             }
         }
     };
+
+    // Mark the freshly obtained token with this sign-in's route before the
+    // very first request that carries it (D20).
+    route.mark_token(&access_token);
+    route.prepare(|_| {}).await.context("starting Tor or reaching the proxy")?;
 
     state.events.emit("matrixLoginStatus", serde_json::json!({ "loginId": login_id, "detail": "signing in..." }));
     // Who this turned out to be. The grant knows nothing about Matrix ids -
@@ -522,7 +535,7 @@ pub(super) async fn try_device_login(state: &AppState, login_id: &str, homeserve
     }
 
     let config = MatrixAccountConfig {
-        use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("matrix")),
+        use_tor: route.use_tor(),
         // Never strict at sign-in; the account store keeps an existing
         // account's strict routing across a re-login.
         strict_route: false,
@@ -544,6 +557,7 @@ pub(super) async fn try_device_login(state: &AppState, login_id: &str, homeserve
         rtc_focus_url: None,
     };
     let saved = state.accounts.add_matrix(config)?;
+    crate::net::route::router().mark(&saved.access_token, saved.use_tor);
     let account = crate::accounts::matrix_account_to_json(&saved, "connecting", false);
     spawn(state.clone(), saved);
     state.events.emit("matrixLoginResult", serde_json::json!({ "loginId": login_id, "success": true, "account": account }));
@@ -560,9 +574,10 @@ fn offers_sso(flow: &str) -> bool {
 /// How long to hold the loopback listener open waiting for the browser.
 pub(super) const SSO_TIMEOUT: Duration = Duration::from_secs(300);
 
-pub(super) async fn try_sso_login(state: &AppState, login_id: &str, homeserver_url: &str, provider: Option<&str>) -> Result<()> {
+pub(super) async fn try_sso_login(state: &AppState, login_id: &str, homeserver_url: &str, provider: Option<&str>, route: crate::net::route::SignInRoute) -> Result<()> {
+    let routed = route.routed();
     state.events.emit("matrixLoginStatus", serde_json::json!({ "loginId": login_id, "detail": "finding the server..." }));
-    let homeserver_url = http::resolve_homeserver(homeserver_url).await?;
+    let homeserver_url = http::resolve_homeserver_routed(homeserver_url, routed).await?;
     let base = homeserver_url.trim_end_matches('/');
 
     // m.login.sso and nothing else, deliberately. m.login.token used to count
@@ -571,7 +586,7 @@ pub(super) async fn try_sso_login(state: &AppState, login_id: &str, homeserver_u
     // sessions and has no sign-in page at all. matrix.salastil.com is exactly
     // that, and the redirect this flow then opened answered 403 - a browser
     // window onto an error, offered as a way in.
-    let flows = auth::login_flows(&homeserver_url).await.unwrap_or_default();
+    let flows = auth::login_flows(&homeserver_url, routed).await.unwrap_or_default();
     if !flows.iter().any(|flow| offers_sso(flow)) {
         anyhow::bail!("this homeserver does not offer single sign-on");
     }
@@ -607,10 +622,12 @@ pub(super) async fn try_sso_login(state: &AppState, login_id: &str, homeserver_u
         .context("waiting for the browser to come back")?;
 
     state.events.emit("matrixLoginStatus", serde_json::json!({ "loginId": login_id, "detail": "logging in..." }));
-    let login = auth::login_with_token(&homeserver_url, &token, None).await.context("finishing the sign-in")?;
+    route.prepare(|_| {}).await.context("starting Tor or reaching the proxy")?;
+    let login = auth::login_with_token(&homeserver_url, &token, None, route.routed()).await.context("finishing the sign-in")?;
+    route.mark_token(&login.access_token);
 
     let config = MatrixAccountConfig {
-        use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("matrix")),
+        use_tor: route.use_tor(),
         // Never strict at sign-in; the account store keeps an existing
         // account's strict routing across a re-login.
         strict_route: false,
@@ -633,6 +650,7 @@ pub(super) async fn try_sso_login(state: &AppState, login_id: &str, homeserver_u
             rtc_focus_url: None,
         };
     let saved = state.accounts.add_matrix(config)?;
+    crate::net::route::router().mark(&saved.access_token, saved.use_tor);
     let account = crate::accounts::matrix_account_to_json(&saved, "connecting", false);
     spawn(state.clone(), saved);
     state.events.emit("matrixLoginResult", serde_json::json!({ "loginId": login_id, "success": true, "account": account }));
@@ -684,10 +702,10 @@ pub(super) async fn wait_for_sso_token(listener: tokio::net::TcpListener) -> Res
 /// The same shape as `start_login` on purpose: a client that can already
 /// follow a sign-in follows this with no new machinery, and what somebody sees
 /// is a form that either works or explains itself.
-pub fn start_registration(state: AppState, login_id: String, homeserver_url: String, username: String, password: String, token: Option<String>) {
+pub fn start_registration(state: AppState, login_id: String, homeserver_url: String, username: String, password: String, token: Option<String>, route: crate::net::route::SignInRoute) {
     tokio::spawn(async move {
         let result =
-            std::panic::AssertUnwindSafe(try_registration(&state, &login_id, &homeserver_url, &username, &password, token.as_deref())).catch_unwind().await;
+            std::panic::AssertUnwindSafe(try_registration(&state, &login_id, &homeserver_url, &username, &password, token.as_deref(), route)).catch_unwind().await;
         let error = match result {
             Ok(Ok(())) => return,
             Ok(Err(e)) => format!("{e:#}"),
@@ -698,9 +716,10 @@ pub fn start_registration(state: AppState, login_id: String, homeserver_url: Str
     });
 }
 
-async fn try_registration(state: &AppState, login_id: &str, homeserver_url: &str, username: &str, password: &str, token: Option<&str>) -> Result<()> {
+async fn try_registration(state: &AppState, login_id: &str, homeserver_url: &str, username: &str, password: &str, token: Option<&str>, route: crate::net::route::SignInRoute) -> Result<()> {
+    let routed = route.routed();
     state.events.emit("matrixLoginStatus", serde_json::json!({ "loginId": login_id, "detail": "finding the server..." }));
-    let homeserver_url = &http::resolve_homeserver(homeserver_url).await?;
+    let homeserver_url = &http::resolve_homeserver_routed(homeserver_url, routed).await?;
     state.events.emit("matrixLoginStatus", serde_json::json!({ "loginId": login_id, "detail": "making the account..." }));
 
     // Nothing is stored before it works, unlike the login path. A login saves
@@ -708,10 +727,11 @@ async fn try_registration(state: &AppState, login_id: &str, homeserver_url: &str
     // no equivalent here, because a registration that failed left no account
     // to retry against - the name may now be taken, by us, or not exist at
     // all, and guessing which would be storing a guess.
-    let (user_id, access_token, device_id) = register(homeserver_url, username, password, token).await?;
+    let (user_id, access_token, device_id) = register(homeserver_url, username, password, token, routed).await?;
+    route.mark_token(&access_token);
 
     let config = MatrixAccountConfig {
-        use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("matrix")),
+        use_tor: route.use_tor(),
         // Never strict at sign-in; the account store keeps an existing
         // account's strict routing across a re-login.
         strict_route: false,
@@ -730,6 +750,7 @@ async fn try_registration(state: &AppState, login_id: &str, homeserver_url: &str
         rtc_focus_url: None,
     };
     let saved = state.accounts.add_matrix(config)?;
+    crate::net::route::router().mark(&saved.access_token, saved.use_tor);
     state.events.emit(
         "matrixLoginResult",
         serde_json::json!({ "loginId": login_id, "success": true, "accountId": saved.account_id() }),
@@ -738,9 +759,9 @@ async fn try_registration(state: &AppState, login_id: &str, homeserver_url: &str
     Ok(())
 }
 
-pub fn start_login(state: AppState, login_id: String, homeserver_url: String, username: String, password: String) {
+pub fn start_login(state: AppState, login_id: String, homeserver_url: String, username: String, password: String, route: crate::net::route::SignInRoute) {
     tokio::spawn(async move {
-        let result = std::panic::AssertUnwindSafe(try_login(&state, &login_id, &homeserver_url, &username, &password)).catch_unwind().await;
+        let result = std::panic::AssertUnwindSafe(try_login(&state, &login_id, &homeserver_url, &username, &password, route)).catch_unwind().await;
         let error = match result {
             Ok(Ok(())) => return,
             Ok(Err(e)) => format!("{e:#}"),
@@ -751,7 +772,8 @@ pub fn start_login(state: AppState, login_id: String, homeserver_url: String, us
     });
 }
 
-pub(super) async fn try_login(state: &AppState, login_id: &str, homeserver_url: &str, username: &str, password: &str) -> Result<()> {
+pub(super) async fn try_login(state: &AppState, login_id: &str, homeserver_url: &str, username: &str, password: &str, route: crate::net::route::SignInRoute) -> Result<()> {
+    let routed = route.routed();
     // Where the client API actually is, before anything is stored or tried.
     //
     // Resolved here rather than at every call site, and the *resolved* address
@@ -759,7 +781,7 @@ pub(super) async fn try_login(state: &AppState, login_id: &str, homeserver_url: 
     // rather than on every request forever, and an account that works keeps
     // working if the well-known later goes away.
     state.events.emit("matrixLoginStatus", serde_json::json!({ "loginId": login_id, "detail": "finding the server..." }));
-    let homeserver_url = &http::resolve_homeserver(homeserver_url).await?;
+    let homeserver_url = &http::resolve_homeserver_routed(homeserver_url, routed).await?;
     state.events.emit("matrixLoginStatus", serde_json::json!({ "loginId": login_id, "detail": "logging in..." }));
 
     // Saved before the login is attempted, so a failure leaves an account to
@@ -773,7 +795,7 @@ pub(super) async fn try_login(state: &AppState, login_id: &str, homeserver_url: 
     // is not here, and a corrected password overwrites in place because the
     // account id comes from the user id.
     let pending = MatrixAccountConfig {
-        use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("matrix")),
+        use_tor: route.use_tor(),
         // Never strict at sign-in; the account store keeps an existing
         // account's strict routing across a re-login.
         strict_route: false,
@@ -791,12 +813,18 @@ pub(super) async fn try_login(state: &AppState, login_id: &str, homeserver_url: 
         display_name: None,
             rtc_focus_url: None,
         };
-    state.accounts.add_matrix(pending.clone())?;
+    // Not over an account that is signed in, though: its device and its token
+    // are what it goes on with if this comes to nothing (#372).
+    let has_a_device = state.accounts.get_matrix(&pending.account_id()).is_some_and(|a| !a.device_id.is_empty());
+    if !has_a_device {
+        state.accounts.add_matrix(pending.clone())?;
+    }
 
-    let login = auth::login(homeserver_url, username, password, None).await.context("logging in")?;
+    let login = auth::login_routed(homeserver_url, username, password, None, routed).await.context("logging in")?;
+    route.mark_token(&login.access_token);
 
     let config = MatrixAccountConfig {
-        use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("matrix")),
+        use_tor: route.use_tor(),
         // Never strict at sign-in; the account store keeps an existing
         // account's strict routing across a re-login.
         strict_route: false,
@@ -815,6 +843,7 @@ pub(super) async fn try_login(state: &AppState, login_id: &str, homeserver_url: 
             rtc_focus_url: None,
         };
     let saved = state.accounts.add_matrix(config)?;
+    crate::net::route::router().mark(&saved.access_token, saved.use_tor);
     // The placeholder above was keyed on whatever was typed, and the server
     // answers with the canonical user id - "salastil" against "@salastil:
     // poa.st". When they differ, the placeholder is a second account for the

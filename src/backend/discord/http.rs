@@ -5,6 +5,7 @@
 //! here, alone, because it is the one thing every other module in this folder
 //! needs and none of them should be reimplementing.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 pub(super) const API_BASE: &str = "https://discord.com/api/v10";
@@ -372,6 +373,55 @@ where
     bail!("Discord kept rate-limiting that request")
 }
 
+/// Sends a single user-initiated management write to Discord: paces it, waits out any active hold, and sends it
+/// **once**. Never retries on 429, 403, 400, captcha or two-factor challenges: every refusal stops immediately and
+/// is handed back to the user. A 401 MFA elevation challenge (`code: 60003` or `mfa` object, per
+/// `discord-userdoccers/pages/authentication.mdx`) does not halt the account's token, since the token itself is valid.
+pub(super) async fn send_write_once(request: reqwest::RequestBuilder) -> Result<(reqwest::StatusCode, String)> {
+    let who = inspect(&request);
+    let route = route_key(&who);
+    let route = route.as_deref();
+    preflight(&who)?;
+    wait_out_hold(route).await;
+    pace().await;
+
+    let resp = request.send().await.context("talking to Discord")?;
+    note_bucket(route, &resp);
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        hold_after_429(route, &resp, retry_after(&resp));
+    }
+    let body = resp.read_text().await.unwrap_or_default();
+    let is_mfa_401 = status == reqwest::StatusCode::UNAUTHORIZED && classify_challenge(status, &body) == Some(Challenge::Mfa);
+    if !is_mfa_401 {
+        note_status(&who, status);
+    }
+    Ok((status, body))
+}
+
+/// Sends a single read for server management without retrying after a refusal, and without halting the token on an
+/// MFA elevation 401.
+pub(super) async fn send_read_once(request: reqwest::RequestBuilder) -> Result<(reqwest::StatusCode, String)> {
+    let who = inspect(&request);
+    let route = route_key(&who);
+    let route = route.as_deref();
+    preflight(&who)?;
+    wait_out_hold(route).await;
+
+    let resp = request.send().await.context("talking to Discord")?;
+    note_bucket(route, &resp);
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        hold_after_429(route, &resp, retry_after(&resp));
+    }
+    let body = resp.read_text().await.unwrap_or_default();
+    let is_mfa_401 = status == reqwest::StatusCode::UNAUTHORIZED && classify_challenge(status, &body) == Some(Challenge::Mfa);
+    if !is_mfa_401 {
+        note_status(&who, status);
+    }
+    Ok((status, body))
+}
+
 /// Sends something that changes state, at a civilised pace, and waits out a
 /// rate limit rather than reporting it.
 ///
@@ -406,7 +456,7 @@ pub(super) async fn send_write(request: reqwest::RequestBuilder) -> Result<reqwe
         // A channel's slowmode is answered with a 429 too. It is the person's wait, and a message they have not seen
         // refused is not one to send again for them when it ends.
         let (status, headers) = (resp.status(), resp.headers().clone());
-        let body = resp.bytes().await.context("reading Discord's answer")?;
+        let body = bytes::Bytes::from(resp.read_bytes(crate::net::body::ANSWER).await.context("reading Discord's answer")?);
         if is_slowmode(&body) {
             return Ok(rebuilt(status, headers, body));
         }
@@ -440,26 +490,32 @@ fn pause_for(seconds: Option<&str>) -> Duration {
 
 /// The client for requests made under `key` - the account's token, or its
 /// id - routed through Tor or the configured proxy when that account is.
+/// Unknown tokens fail closed (treated as routed).
 pub(super) fn http_client_for(key: &str) -> reqwest::Client {
-    discord_client(crate::net::route::router().routed(key), true)
+    discord_client(crate::net::route::router().routed_token(key), true)
 }
 
 /// The client for a request that is not for Discord's API but is made on an account's behalf - an upload to the storage
 /// address Discord hands out - routed as the account is, and carrying none of the headers that belong to the API.
 pub(super) fn bare_client_for(key: &str) -> reqwest::Client {
-    discord_client(crate::net::route::router().routed(key), false)
+    discord_client(crate::net::route::router().routed_token(key), false)
 }
 
 /// The client for requests that belong to no account yet - the sign-in - or
 /// that cannot say whose they are, such as a thumbnail off the CDN. Routed
-/// when the add form's switch says so, or when any Discord account is.
+/// when tunnel-all is on or when any Discord account is routed.
 pub(super) fn anonymous_client() -> reqwest::Client {
     let router = crate::net::route::router();
-    discord_client(router.routed(&crate::net::route::pending_key("discord")) || router.wanted(SHARED_KEY), false)
+    discord_client(router.tunnel_all() || router.wanted(SHARED_KEY), false)
+}
+
+/// A Discord client routed explicitly by a per-sign-in choice.
+pub(super) fn client_routed(routed: bool, api: bool) -> reqwest::Client {
+    discord_client(routed, api)
 }
 
 /// Marked while any Discord account is routed.
-pub(super) const SHARED_KEY: &str = "discord:any-routed";
+pub(crate) const SHARED_KEY: &str = "discord:any-routed";
 
 /// `api` clients say which install, language and timezone they are (see `install_headers`); the others - the CDN,
 /// the sign-in before there is an account - do not, since nothing there asks.
@@ -486,6 +542,37 @@ fn discord_client(routed: bool, api: bool) -> reqwest::Client {
     })
 }
 
+/// A Discord refusal that moho intentionally does not answer and sends to discord.com instead:
+/// - `Captcha`: response carries `captcha_key` (`discord-userdoccers/pages/topics/captcha-handling.mdx`).
+/// - `Mfa`: two-factor verification required (`code: 60003` or `mfa` object, `discord-userdoccers/pages/authentication.mdx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Challenge {
+    Captcha,
+    Mfa,
+}
+
+pub(super) fn classify_challenge(_status: reqwest::StatusCode, body: &str) -> Option<Challenge> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    if parsed.get("captcha_key").is_some() {
+        return Some(Challenge::Captcha);
+    }
+    if parsed.get("mfa").is_some() || parsed.get("code").and_then(Value::as_u64) == Some(60003) {
+        return Some(Challenge::Mfa);
+    }
+    None
+}
+
+pub(super) fn challenge_message(challenge: Challenge, doing: &str) -> String {
+    match challenge {
+        Challenge::Captcha => format!(
+            "Discord asked for a captcha before {doing}. moho does not answer Discord's captchas, so this has to be done on discord.com."
+        ),
+        Challenge::Mfa => format!(
+            "Discord asked for two-factor verification before {doing}. Complete it on discord.com instead."
+        ),
+    }
+}
+
 /// Discord's per-field complaints, flattened into one line.
 ///
 /// "Invalid Form Body" on its own says nothing a person can act on; the thing
@@ -508,6 +595,9 @@ pub(super) fn discord_error_text(status: reqwest::StatusCode, body: &str, doing:
         return format!(
             "Discord asked for a captcha before {doing}. moho does not answer Discord's captchas - doing so is what gets an account flagged for spam - so this has to be done on discord.com."
         );
+    }
+    if classify_challenge(status, body) == Some(Challenge::Mfa) {
+        return challenge_message(Challenge::Mfa, doing);
     }
     if let Some(message) = parsed.get("message").and_then(|m| m.as_str()).filter(|m| !m.is_empty()) {
         return message.to_string();
@@ -680,6 +770,72 @@ mod error_tests {
         assert!(is_slowmode(br#"{"message":"The resource is being rate limited.","retry_after":3.5,"code":20016}"#));
         assert!(!is_slowmode(br#"{"message":"You are being rate limited.","retry_after":1.2,"global":false}"#));
         assert!(!is_slowmode(b"not json"));
+    }
+
+    #[test]
+    fn captcha_and_mfa_challenges_are_classified_distinctly() {
+        let captcha = r#"{"captcha_key":["captcha-required"],"captcha_sitekey":"abc"}"#;
+        assert_eq!(classify_challenge(reqwest::StatusCode::BAD_REQUEST, captcha), Some(Challenge::Captcha));
+
+        let mfa_401 = r#"{"message":"Two factor is required for this operation","code":60003,"mfa":{"ticket":"t","methods":[{"type":"totp"}]}}"#;
+        assert_eq!(classify_challenge(reqwest::StatusCode::UNAUTHORIZED, mfa_401), Some(Challenge::Mfa));
+        let text = discord_error_text(reqwest::StatusCode::UNAUTHORIZED, mfa_401, "editing the server");
+        assert!(text.contains("two-factor") && text.contains("discord.com"), "got {text}");
+
+        let mfa_403 = r#"{"message":"Two factor is required for this operation","code":60003}"#;
+        assert_eq!(classify_challenge(reqwest::StatusCode::FORBIDDEN, mfa_403), Some(Challenge::Mfa));
+
+        let plain_401 = r#"{"message":"401: Unauthorized","code":0}"#;
+        assert_eq!(classify_challenge(reqwest::StatusCode::UNAUTHORIZED, plain_401), None);
+    }
+
+    #[tokio::test]
+    async fn send_write_once_never_retries_and_does_not_halt_token_on_mfa_401() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v10/guilds/1", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            let bodies = [
+                ("429 Too Many Requests", "Retry-After: 0.2\r\n", r#"{"message":"You are being rate limited."}"#),
+                ("401 Unauthorized", "", r#"{"message":"Two factor is required","code":60003,"mfa":{"ticket":"abc","methods":[]}}"#),
+                ("200 OK", "", "{}"),
+            ];
+            for (status_line, extra, body) in bodies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await.unwrap();
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let token = "tok-mfa-once-test";
+
+        // 429 is returned immediately without retrying.
+        let (st, _) = send_write_once(client.patch(&url).header("Authorization", token)).await.unwrap();
+        assert_eq!(st, reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "429 must not be retried");
+
+        // MFA 401 returns immediately and does NOT halt the token.
+        let (st, body) = send_write_once(client.patch(&url).header("Authorization", token)).await.unwrap();
+        assert_eq!(st, reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(classify_challenge(st, &body), Some(Challenge::Mfa));
+        assert!(!token_is_halted(token), "MFA 401 must not halt a valid token");
+
+        // A later call with the same token still goes through.
+        let (st, _) = send_write_once(client.patch(&url).header("Authorization", token)).await.unwrap();
+        assert_eq!(st, reqwest::StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        server.await.unwrap();
     }
 }
 

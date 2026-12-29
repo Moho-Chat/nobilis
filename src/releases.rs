@@ -10,6 +10,7 @@
 //! as the retired rolling `latest` are not versions anybody should be told
 //! to install.
 
+use crate::net::body::Bounded as _;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
@@ -80,7 +81,7 @@ pub async fn latest(repo: &str) -> Result<Option<Release>> {
     if !response.status().is_success() {
         bail!("GitHub answered {} for {repo}'s releases", response.status());
     }
-    let listed: serde_json::Value = response.json().await.context("reading GitHub's list of releases")?;
+    let listed: serde_json::Value = response.read_json().await.context("reading GitHub's list of releases")?;
     Ok(newest(&listed))
 }
 

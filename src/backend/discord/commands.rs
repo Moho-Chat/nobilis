@@ -5,6 +5,7 @@
 //! interaction is a request this client makes on somebody's behalf and then
 //! waits to be answered.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// The slash commands this conversation offers.
@@ -36,10 +37,10 @@ pub async fn list_commands(state: &AppState, account_id: &str, buffer_id: &str, 
         .context("reading the commands")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "reading the commands"));
     }
-    let answer: Value = resp.json().await.context("reading the commands")?;
+    let answer: Value = resp.read_json().await.context("reading the commands")?;
 
     // Which bot each command belongs to, so the list can say who answers it -
     // two servers commonly have a /ban that does different things.
@@ -136,7 +137,7 @@ pub(super) async fn interact(state: &AppState, account_id: &str, buffer_id: &str
         .context("sending the interaction")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "sending that"));
     }
     // Nothing comes back but a 204: whatever the bot does about it arrives as
@@ -248,10 +249,10 @@ pub async fn use_component(
         .context("finding out whose button that is")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "finding out whose button that is"));
     }
-    let message: Value = resp.json().await.context("reading that message")?;
+    let message: Value = resp.read_json().await.context("reading that message")?;
     let application_id = message["application_id"]
         .as_str()
         .or_else(|| message["author"]["id"].as_str())
@@ -307,7 +308,7 @@ pub(super) async fn interact_with_message(
         .context("sending the interaction")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "pressing that"));
     }
     Ok(())

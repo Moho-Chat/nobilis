@@ -196,7 +196,7 @@ pub(super) const CACHED_AVATAR_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "
 /// first few bytes are read, so this stays cheap enough to run per message.
 pub(super) async fn cached_avatar_file(dir: &std::path::Path, user_id: &str) -> Option<std::path::PathBuf> {
     for ext in CACHED_AVATAR_EXTS {
-        let path = dir.join(format!("{user_id}.{ext}"));
+        let path = crate::files::in_folder(dir, &format!("{user_id}.{ext}"))?;
         let Ok(mut file) = tokio::fs::File::open(&path).await else { continue };
         let mut head = [0u8; 16];
         use tokio::io::AsyncReadExt;
@@ -246,6 +246,9 @@ async fn versioned(path: &std::path::Path) -> String {
 
 /// Fetches an avatar and keeps it, with the URL it came from.
 async fn fetch_avatar(http: &http::HttpClient, user_id: &str, url: &str) -> Option<std::path::PathBuf> {
+    if !is_avatar_cache_key(user_id) {
+        return None;
+    }
     // Bounded rather than left open-ended: this runs inline in the room's
     // own read loop (see handle_frame), so a slow/stuck fetch (a fresh Tor
     // circuit needed for a host this session hasn't hit before, a route
@@ -295,7 +298,7 @@ async fn fetch_avatar(http: &http::HttpClient, user_id: &str, url: &str) -> Opti
         tracing::info!("sneedchat: the avatar for user {user_id} came back as something other than a picture ({} bytes)", bytes.len());
         return None;
     };
-    let path = dir.join(format!("{user_id}.{ext}"));
+    let path = crate::files::in_folder(&dir, &format!("{user_id}.{ext}"))?;
     // Unchanged bytes are not rewritten, so the version a window holds only
     // moves when the picture does.
     if tokio::fs::read(&path).await.ok().as_deref() != Some(&bytes[..]) {
@@ -304,13 +307,26 @@ async fn fetch_avatar(http: &http::HttpClient, user_id: &str, url: &str) -> Opti
         for other in CACHED_AVATAR_EXTS.iter().filter(|e| **e != ext) {
             let _ = tokio::fs::remove_file(dir.join(format!("{user_id}.{other}"))).await;
         }
-        if let Err(e) = tokio::fs::write(&path, &bytes).await {
+        if let Err(e) = crate::files::keep(&path, &bytes).await {
             tracing::debug!("sneedchat: caching avatar for user {user_id}: {e}");
             return None;
         }
     }
     crate::media_cache::record(&avatar_key(&dir, user_id), serde_json::json!({ "url": url }));
     Some(path)
+}
+
+/// Where a picture the chat names is fetched from: a path on the site, or an address of the forum's own (under any of
+/// its names) or of Gravatar's, which is the one place outside it that forum software keeps avatars. Anything else is
+/// not asked for at all: an address in a frame would otherwise have the daemon call on whatever it named.
+fn picture_url(host: &str, raw: &str) -> Option<String> {
+    let site = url::Url::parse(&format!("https://{host}/")).ok()?;
+    let url = site.join(raw).ok()?;
+    let at = url.host_str()?;
+    let own = at == site.host_str()? && url.port() == site.port();
+    let known = [site.host_str()?, "kiwifarms.net", KIWIFARMS_CLEARNET_HOST, DEFAULT_ONION, "gravatar.com"];
+    let under = url.port().is_none() && known.iter().any(|k| at.strip_suffix(k).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')));
+    (url.scheme() == "https" && (own || under)).then(|| url.to_string())
 }
 
 /// Resolves a wire `avatar_url` (a relative path or an absolute URL)
@@ -327,10 +343,10 @@ async fn fetch_avatar(http: &http::HttpClient, user_id: &str, url: &str) -> Opti
 /// on that person's next message, and nothing is fetched while it stays the
 /// same - no timer, no rescan.
 pub(super) async fn cached_avatar_path(http: &http::HttpClient, host: &str, user_id: &str, raw_avatar_url: &str) -> Option<String> {
-    if raw_avatar_url.is_empty() {
+    if raw_avatar_url.is_empty() || !is_avatar_cache_key(user_id) {
         return None;
     }
-    let url = if raw_avatar_url.starts_with('/') { format!("https://{host}{raw_avatar_url}") } else { raw_avatar_url.to_string() };
+    let url = picture_url(host, raw_avatar_url)?;
 
     let dir = avatar_cache_dir();
     let cached = cached_avatar_file(&dir, user_id).await;
@@ -402,13 +418,14 @@ pub(super) fn note_client(account_id: &str, http: &http::HttpClient, host: &str)
 }
 
 /// The names a picture in the avatar cache can keep, as the key it was fetched
-/// under: a member's numeric id, an emoticon's `emoticon-` plus the sixteen hex
+/// under: a member's id (a number, or the uuid the chat now uses), an emoticon's `emoticon-` plus the sixteen hex
 /// digits of fnv over its address, or a reaction's `reaction-` plus the code
 /// the page gave it (see catalogue.rs's take_emoticons and take_page). A name
 /// that is none of those is not a picture this daemon cached, and there is
-/// nothing recorded for it to be fetched again from.
+/// nothing recorded for it to be fetched again from. Nor is one made: the id
+/// comes off the wire, and only as one of these does it become a file's name.
 fn is_avatar_cache_key(stem: &str) -> bool {
-    if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+    if protocol::is_uuid(stem) || (!stem.is_empty() && stem.len() <= 20 && stem.bytes().all(|b| b.is_ascii_digit())) {
         return true;
     }
     if let Some(hex) = stem.strip_prefix("emoticon-") {
@@ -464,8 +481,7 @@ pub async fn restore_cached(path: &std::path::Path) -> anyhow::Result<std::path:
     if !is_attachment_media(&bytes) {
         anyhow::bail!("the site sent something other than the attachment");
     }
-    tokio::fs::create_dir_all(attachment_cache_dir()).await?;
-    tokio::fs::write(path, &bytes).await?;
+    crate::files::keep(path, &bytes).await?;
     Ok(path.to_path_buf())
 }
 
@@ -485,6 +501,9 @@ pub(super) const ATTACHMENT_EXTS: &[&str] =
 /// "sam-consent-accident-webp") and appending ".<attachment id>/". No
 /// network round-trip is needed just to classify the link as media - only
 /// to actually fetch it (see resolve_attachment below).
+///
+/// The name has to be one: letters, digits, dashes and underscores. A link
+/// whose name goes anywhere else is no attachment link, and stays a link.
 pub(super) fn find_attachment_url(text: &str) -> Option<(&str, &str, &str)> {
     for host in [KIWIFARMS_CLEARNET_HOST, DEFAULT_ONION] {
         let marker_start = format!("https://{host}/attachments/");
@@ -498,6 +517,9 @@ pub(super) fn find_attachment_url(text: &str) -> Option<(&str, &str, &str)> {
         let Some(dot) = segment.rfind('.') else { continue };
         let (name_part, id_part) = (&segment[..dot], &segment[dot + 1..]);
         if id_part.is_empty() || !id_part.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if !name_part.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
             continue;
         }
         let Some(dash) = name_part.rfind('-') else { continue };
@@ -554,11 +576,24 @@ pub(super) fn find_upload_url(text: &str) -> Option<(&str, String, String, Strin
             continue;
         }
         let id: String = stem.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if id.is_empty() || !stem[id.len()..].starts_with('-') {
+        if id.is_empty() || !stem[id.len()..].starts_with('-') || !crate::files::is_id(stem) {
             continue;
         }
-        let matched_end = tail_start + path.len() + if query.is_empty() { 0 } else { 1 + query.len() };
-        let ask = format!("/data/{path}{}", if query.is_empty() { String::new() } else { format!("?{query}") });
+        // The one thing the query holds. Whatever a sentence puts after the link is not part of it.
+        let hash = match query {
+            "" => "",
+            q => {
+                let Some(value) = q.strip_prefix("hash=") else { continue };
+                let hash = value.trim_end_matches(|c: char| ".,;:!)".contains(c));
+                if !crate::files::is_id(hash) {
+                    continue;
+                }
+                hash
+            }
+        };
+        let matched_end = tail_start + path.len() + if hash.is_empty() { 0 } else { "?hash=".len() + hash.len() };
+        // Built from the parts that were checked, not copied from the message.
+        let ask = format!("/data/{kind}/{bucket}/{file}{}", if hash.is_empty() { String::new() } else { format!("?hash={hash}") });
         if best.as_ref().is_none_or(|(m, ..)| start < text.find(m).unwrap_or(usize::MAX)) {
             best = Some((&text[start..matched_end], id, ext, ask));
         }
@@ -591,7 +626,8 @@ fn find_resolvable(body: &str, host: &str) -> Option<Resolvable> {
                 matched: matched.to_string(),
                 id: id.to_string(),
                 ext: ext.to_ascii_lowercase(),
-                fetch_url: format!("https://{host}{}", &matched[at..]),
+                // By its number alone, which is all the forum goes by: the name in front of it is the message's.
+                fetch_url: format!("https://{host}/attachments/{id}/"),
                 page_url: Some(format!("https://{KIWIFARMS_CLEARNET_HOST}{}", &matched[at..])),
             },
         ))
@@ -786,7 +822,7 @@ pub(super) fn spawn_attachment_resolve(state: AppState, http: http::HttpClient, 
         } else {
             match tokio::time::timeout(std::time::Duration::from_secs(30), http.get_bytes(&fetch_url)).await {
                 Ok(Ok((status, bytes))) if is_content(status) && !bytes.is_empty() && is_attachment_media(&bytes) => {
-                    if tokio::fs::create_dir_all(&dir).await.is_ok() && tokio::fs::write(&path, &bytes).await.is_ok() {
+                    if crate::files::keep(&path, &bytes).await.is_ok() {
                         Some(format!("file://{}", path.display()))
                     } else {
                         tracing::debug!("sneedchat: caching attachment {id} failed");
@@ -843,8 +879,8 @@ pub(super) struct FileTile {
     pub label: String,
     /// "image", "video", "audio" or whatever else the chat calls it.
     pub kind: String,
-    /// The signed address on the chat's host, which is what a fetch needs: the
-    /// signature is the site's, so it is read off the row and never built.
+    /// The path on the chat's host, signature and all, which is what a fetch
+    /// needs - as `hosted_path` built it from its parts.
     /// Empty while the file is still being processed.
     pub href: String,
     /// The chat is still processing the file (a video is transcoded, a large
@@ -855,6 +891,20 @@ pub(super) struct FileTile {
     /// `width` and `height` of the tile's placeholder `<svg>`, which is the
     /// size the finished file takes in the site's own page.
     pub size: Option<(u32, u32)>,
+}
+
+/// The path a file the chat hosts is at, put together again from its parts:
+/// the file's id, the site's signature for it, and which view of it. Nothing
+/// when any of them is anything but what it should be, since the path is asked
+/// for with the account's session.
+fn hosted_path(path: &str) -> Option<(String, String)> {
+    let path = path.split(['?', '#']).next()?.strip_prefix("/chat/files/")?;
+    let mut parts = path.split('/');
+    let (Some(token), Some(view), None) = (parts.next(), parts.next(), parts.next()) else { return None };
+    let (uuid, signature) = token.split_once('.')?;
+    let plain_view = !view.is_empty() && view.len() <= 16 && view.bytes().all(|b| b.is_ascii_lowercase());
+    (protocol::is_uuid(uuid) && crate::files::is_id(signature) && plain_view)
+        .then(|| (uuid.to_ascii_lowercase(), format!("/chat/files/{uuid}.{signature}/{view}")))
 }
 
 /// The size a pending tile's placeholder box declares, if it declares a sane one.
@@ -891,14 +941,22 @@ pub(super) fn file_tiles(html: &str) -> Vec<FileTile> {
             continue;
         }
         let pending = classes.split_ascii_whitespace().any(|c| c == "bbcode-file-pending");
-        let Some(uuid) = protocol::attr(tag, "data-attachment-uuid") else { continue };
-        let href = if pending { Some(String::new()) } else { protocol::attr(tag, "href") };
-        let Some(href) = href else { continue };
+        // The id names the file kept for it, so it is an id or there is no tile.
+        let Some(uuid) = protocol::attr(tag, "data-attachment-uuid").filter(|u| protocol::is_uuid(u)).map(|u| u.to_ascii_lowercase()) else { continue };
+        let href = if pending {
+            String::new()
+        } else {
+            let Some(href) = protocol::attr(tag, "href") else { continue };
+            match hosted_path(&protocol::unescape_html(&href)) {
+                Some((of, path)) if of == uuid => path,
+                _ => continue,
+            }
+        };
         out.push(FileTile {
-            uuid: uuid.to_ascii_lowercase(),
+            uuid,
             label: protocol::attr(tag, "title").map(|t| protocol::unescape_html(&t)).unwrap_or_default(),
             kind: protocol::attr(tag, "data-file-kind").unwrap_or_else(|| "file".into()),
-            href: protocol::unescape_html(&href),
+            href,
             pending,
             size: if pending { pending_box(html, end) } else { None },
         });
@@ -1049,7 +1107,8 @@ async fn resolve_files(state: &AppState, http: &http::HttpClient, host: &str, bu
                 "image" | "video" | "audio" => tile.kind.as_str(),
                 _ => "file",
             };
-            let ext = label_extension(&tile.label);
+            // What the caches keep by name; the file's own name is on the attachment.
+            let ext = crate::files::cache_extension(Some(&tile.label), None, crate::files::OTHER);
             // A cached copy, whatever it was named by.
             let mut local: Option<std::path::PathBuf> = None;
             let mut found = tokio::fs::read_dir(&dir).await.ok();
@@ -1093,12 +1152,13 @@ async fn resolve_files(state: &AppState, http: &http::HttpClient, host: &str, bu
                                 refused.insert(tile.uuid.clone());
                                 continue;
                             }
-                            "image" | "video" => sniff_image_ext(&bytes).map(str::to_string).or(ext).unwrap_or_else(|| "bin".into()),
-                            _ => ext.unwrap_or_else(|| "bin".into()),
+                            "image" | "video" => sniff_image_ext(&bytes).unwrap_or(ext),
+                            _ => ext,
                         };
-                        let path = dir.join(format!("{}.{ext}", tile.uuid));
-                        if tokio::fs::create_dir_all(&dir).await.is_ok() && tokio::fs::write(&path, &bytes).await.is_ok() {
-                            local = Some(path);
+                        if let Some(path) = crate::files::in_folder(&dir, &format!("{}.{ext}", tile.uuid)) {
+                            if crate::files::keep(&path, &bytes).await.is_ok() {
+                                local = Some(path);
+                            }
                         }
                     }
                     Ok(Ok((status, _))) => tracing::info!("sneedchat: file {} answered HTTP {status}", tile.uuid),
@@ -1191,7 +1251,7 @@ pub(crate) fn find_hosted_links(body: &str) -> Vec<HostedLink> {
             continue;
         }
         let Some((uuid, sig)) = token.split_once('.') else { continue };
-        if uuid.len() != 36 || !uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') || sig.is_empty() {
+        if !protocol::is_uuid(uuid) || !crate::files::is_id(sig) {
             continue;
         }
         let end = from + len;
@@ -1262,7 +1322,7 @@ pub(crate) fn hosted_links_later(state: &AppState, account_id: &str, buffer_id: 
                     }
                     let ext = sniff_image_ext(&bytes).unwrap_or(if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) { "webm" } else { "bmp" });
                     let path = dir.join(format!("{}.{ext}", link.uuid));
-                    if tokio::fs::create_dir_all(&dir).await.is_ok() && tokio::fs::write(&path, &bytes).await.is_ok() {
+                    if crate::files::keep(&path, &bytes).await.is_ok() {
                         found = Some((path, if matches!(ext, "mp4" | "webm") { "video" } else { "image" }));
                     }
                     break;
@@ -1321,6 +1381,7 @@ mod tests {
         // stops being recognisable here, a picture the sweep has taken stays
         // broken for good (#364).
         assert!(is_avatar_cache_key("7421"));
+        assert!(is_avatar_cache_key("01a1f9da-f862-76ba-96aa-cd33035ff4b0"));
         assert!(is_avatar_cache_key(&format!("emoticon-{:016x}", super::super::catalogue::fnv("https://kiwifarms.st/styles/custom/emotes/svg/chris-smile.svg"))));
         assert!(is_avatar_cache_key(&format!("reaction-{}", "reaction_1")));
         // Names no picture was ever cached under.
@@ -1330,6 +1391,109 @@ mod tests {
         assert!(!is_avatar_cache_key("reaction-"));
         assert!(!is_avatar_cache_key("reaction-reaction_1.png"));
         assert!(!is_avatar_cache_key("../7421"));
+    }
+
+    /// Finding D12: a member's id comes off the wire and names a file.
+    #[tokio::test]
+    async fn an_id_that_is_not_one_touches_neither_the_disk_nor_the_site() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let http = http::HttpClient::new(crate::net::tor::Transport::Direct, http::CookieJar::for_site(&format!("https://{host}")), "t".into());
+        let dir = scratch("ids");
+        std::fs::write(dir.join("kept.png"), b"\x89PNG\r\n\x1a\n.....").unwrap();
+        let below = dir.join("below");
+        std::fs::create_dir(&below).unwrap();
+        for id in ["../kept", "..\\kept", "/etc/passwd", "\\\\host\\share\\x", "C:x", "x:y", "a.b", "", "01a1f9da-f862-76ba-96aa-cd33035ff4b0/.."] {
+            assert!(cached_avatar_path(&http, &host, id, "/data/avatars/1.jpg").await.is_none(), "{id}");
+            assert!(fetch_avatar(&http, id, &format!("https://{host}/a.jpg")).await.is_none(), "{id}");
+            assert!(cached_avatar_file(&below, id).await.is_none(), "{id}");
+        }
+        assert!(dir.join("kept.png").exists());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await.is_err(), "the site was asked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finding D2: an address in a frame is fetched only where the forum's pictures are.
+    #[test]
+    fn a_picture_is_fetched_from_the_forum_and_from_nowhere_a_frame_names() {
+        for (raw, url) in [
+            ("/data/avatars/m/7/7421.jpg?1", "https://kiwifarms.st/data/avatars/m/7/7421.jpg?1"),
+            ("https://uploads.kiwifarms.st/data/a.webp", "https://uploads.kiwifarms.st/data/a.webp"),
+            ("https://no-cookie.kiwifarms.net/a.svg", "https://no-cookie.kiwifarms.net/a.svg"),
+            ("https://secure.gravatar.com/avatar/abc?s=96", "https://secure.gravatar.com/avatar/abc?s=96"),
+        ] {
+            assert_eq!(picture_url("kiwifarms.st", raw).as_deref(), Some(url));
+        }
+        for raw in ["https://example.org/a.png", "//example.org/a.png", "http://kiwifarms.st/a.png", "https://notkiwifarms.st/a.png", "https://kiwifarms.st:8443/a.png", "\\\\example.org\\a.png", "file:///etc/passwd", "https://192.168.1.1/"] {
+            assert_eq!(picture_url("kiwifarms.st", raw), None, "{raw}");
+        }
+        assert_eq!(picture_url("forum.example:8443", "/a.png").as_deref(), Some("https://forum.example:8443/a.png"));
+    }
+
+    const FILE_ID: &str = "01a20121-8d6d-7206-8819-e1a2c93fa812";
+
+    /// Finding D3: what is asked for with the account's session is put together from checked parts.
+    #[test]
+    fn a_link_with_anything_else_in_its_parts_is_left_a_link() {
+        for path in ["x/../../account/a-png.5/", "a\\..\\b-png.5/", "%2e%2e/b-png.5/", "a%2fb-png.5/", "?x=a-png.5/", "a#b-png.5/", "a?b-png.5/", "a.b-png.5/", "a&b-png.5"] {
+            let link = format!("https://kiwifarms.st/attachments/{path}");
+            assert!(find_attachment_url(&link).is_none(), "{link}");
+            assert!(find_resolvable(&link, "kiwifarms.st").is_none(), "{link}");
+            let short = format!("/attachments/{path}");
+            assert_eq!(expand_attachment_paths(&short, "kiwifarms.st"), short);
+        }
+        for path in [
+            "attachments/9671/9671535-a/../b.avif",
+            "attachments/9671/9671535-a\\..\\b.avif",
+            "attachments/9671/9671535-a%2f..b.avif",
+            "attachments/9671/9671535-a#b.avif",
+            "attachments/9671/9671535-a.b.avif",
+            "attachments/9671/9671535-a.avif?x=1",
+            "attachments/9671/9671535-a.avif?hash=a&b=c",
+            "attachments/9671/9671535-a.avif?hash=a/../b",
+            "attachments/9671/9671535-a.avif?hash=a%26b",
+            "attachments/9671/9671535-a.avif?hash=a#b",
+        ] {
+            let link = format!("https://uploads.kiwifarms.st/data/{path}");
+            assert!(find_upload_url(&link).is_none(), "{link}");
+        }
+        for token in ["a/../b", "a\\b", "a%2fb", "a.b", "a#b", ""] {
+            let link = format!("https://kiwifarms.net/chat/files/{FILE_ID}.{token}/view");
+            assert!(find_hosted_links(&link).is_empty(), "{link}");
+        }
+        assert!(find_hosted_links("https://kiwifarms.net/chat/files/------------------------------------.sig/view").is_empty());
+    }
+
+    #[test]
+    fn an_attachment_is_asked_for_by_its_number_and_opened_by_its_link() {
+        let r = find_resolvable("https://kiwifarms.st/attachments/seal-png.9609686/", DEFAULT_ONION).unwrap();
+        assert_eq!(r.fetch_url, format!("https://{DEFAULT_ONION}/attachments/9609686/"));
+        assert_eq!(r.page_url.as_deref(), Some("https://kiwifarms.st/attachments/seal-png.9609686/"));
+        // The end of a sentence is not part of a link.
+        let (matched, .., ask) = find_upload_url("(https://uploads.kiwifarms.st/data/video/9667/9667943-6f0f.mp4?hash=pj-hdmJ9mQ).").unwrap();
+        assert!(matched.ends_with("hash=pj-hdmJ9mQ") && ask.ends_with("9667943-6f0f.mp4?hash=pj-hdmJ9mQ"));
+    }
+
+    #[test]
+    fn a_tile_whose_address_is_not_its_own_file_is_no_tile() {
+        let tile = |uuid: &str, href: &str| file_tiles(&format!(r#"<a class="bbcode-file" title="a.png" data-attachment-uuid="{uuid}" data-file-kind="image" href="{href}">"#));
+        let good = tile(FILE_ID, &format!("/chat/files/{FILE_ID}.sig-1/view"));
+        assert_eq!(good[0].href, format!("/chat/files/{FILE_ID}.sig-1/view"));
+        for href in [
+            "/account/delete".to_string(),
+            format!("@example.org/chat/files/{FILE_ID}.sig/view"),
+            format!(".example.org/chat/files/{FILE_ID}.sig/view"),
+            format!("https://example.org/chat/files/{FILE_ID}.sig/view"),
+            format!("/chat/files/{FILE_ID}.sig/../../account"),
+            format!("/chat/files/{FILE_ID}.a\\b/view"),
+            format!("/chat/files/{FILE_ID}.sig/%2e%2e"),
+            "/chat/files/01a1f9da-f862-76ba-96aa-cd33035ff4b0.sig/view".to_string(),
+        ] {
+            assert!(tile(FILE_ID, &href).is_empty(), "{href}");
+        }
+        for uuid in ["..\\..\\x", "../x", "C:x", ""] {
+            assert!(tile(uuid, &format!("/chat/files/{FILE_ID}.sig/view")).is_empty(), "{uuid}");
+        }
     }
 
     #[test]
@@ -1760,12 +1924,12 @@ mod tests {
 
     #[test]
     fn a_finished_tile_is_read_whatever_else_its_classes_and_element_say() {
-        let row = r#"<div class="chat-body"><div data-file-kind="video" class="bbcode-file bbcode-file-ready" data-attachment-uuid="01A286E3-525F-76C5-834B-C3E86CC41C9E" title="a &amp; b.mp4" href="/chat/files/x.sig/video"><img width="560" height="315" src="/chat/files/x/poster"></div> <span class="bbcode-file-name">not a tile</span></div>"#;
+        let row = r#"<div class="chat-body"><div data-file-kind="video" class="bbcode-file bbcode-file-ready" data-attachment-uuid="01A286E3-525F-76C5-834B-C3E86CC41C9E" title="a &amp; b.mp4" href="/chat/files/01A286E3-525F-76C5-834B-C3E86CC41C9E.sig/video"><img width="560" height="315" src="/chat/files/x/poster"></div> <span class="bbcode-file-name">not a tile</span></div>"#;
         let tiles = file_tiles(row);
         assert_eq!(tiles.len(), 1);
         assert_eq!(tiles[0].uuid, "01a286e3-525f-76c5-834b-c3e86cc41c9e");
         assert_eq!((tiles[0].kind.as_str(), tiles[0].label.as_str(), tiles[0].pending), ("video", "a & b.mp4", false));
-        assert_eq!(tiles[0].href, "/chat/files/x.sig/video");
+        assert_eq!(tiles[0].href, "/chat/files/01A286E3-525F-76C5-834B-C3E86CC41C9E.sig/video");
         // The same tile with extra classes while it is still processing.
         let held = r#"<span class="bbcode-file bbcode-file-pending extra" data-attachment-uuid="01a286e3-525f-76c5-834b-c3e86cc41c9e" data-file-kind="video"><svg class="bbcode-file-box" width="560" height="315"></svg></span>"#;
         let tiles = file_tiles(held);
@@ -1776,7 +1940,7 @@ mod tests {
 
     #[test]
     fn a_file_still_processing_is_a_tile_without_an_address() {
-        let row = r#"<div class="chat-body"><span class="bbcode-file bbcode-file-pending" title="motihoppe.webm" data-attachment-uuid="01a1f9e0-9c3e-72c6-ac3c-ce844e50f937" data-file-kind="video"><svg class="bbcode-file-box" width="560" height="315" viewBox="0 0 560 315" aria-hidden="true"></svg><span class="bbcode-file-name">Processing: motihoppe.webm</span></span> <a class="bbcode-file" title="a.png" data-attachment-uuid="01a1f9da-f862-76ba-96aa-cd33035ff4b0" data-file-kind="image" href="/chat/files/x.sig/view"></a></div>"#;
+        let row = r#"<div class="chat-body"><span class="bbcode-file bbcode-file-pending" title="motihoppe.webm" data-attachment-uuid="01a1f9e0-9c3e-72c6-ac3c-ce844e50f937" data-file-kind="video"><svg class="bbcode-file-box" width="560" height="315" viewBox="0 0 560 315" aria-hidden="true"></svg><span class="bbcode-file-name">Processing: motihoppe.webm</span></span> <a class="bbcode-file" title="a.png" data-attachment-uuid="01a1f9da-f862-76ba-96aa-cd33035ff4b0" data-file-kind="image" href="/chat/files/01a1f9da-f862-76ba-96aa-cd33035ff4b0.sig/view"></a></div>"#;
         let tiles = file_tiles(row);
         assert_eq!(tiles.len(), 2);
         assert!(tiles[0].pending && tiles[0].href.is_empty());

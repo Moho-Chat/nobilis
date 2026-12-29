@@ -26,6 +26,10 @@ pub struct VoiceChannelEntry {
     pub name: String,
     /// 0 is no limit.
     pub user_limit: u64,
+    /// The heading it is under, by the name the guild's text channels carry as theirs (`Buffer::category`), and its
+    /// place in the list, in the same numbers as theirs (`Buffer::position`).
+    pub category: Option<String>,
+    pub position: i64,
     /// A stage (type 13): speakers and an audience, rather than a room
     /// everybody talks in.
     pub stage: bool,
@@ -564,6 +568,13 @@ pub struct Runtime {
     discord_stage_topics: Mutex<HashMap<(String, String), String>>,
     /// Each Discord account's `premium_type`, as READY gave it.
     discord_premium: Mutex<HashMap<String, u8>>,
+    /// The order and folders each Discord account keeps its servers in: see backend/discord/folders.rs.
+    discord_arrangements: Mutex<HashMap<String, crate::backend::discord::folders::Arrangement>>,
+    /// When a Discord account joined each of its servers, by (account, guild).
+    discord_joined: Mutex<HashMap<(String, String), String>>,
+    /// The folders a service keeps an account's rail entries in, as the window draws them. Saved with the layout, so
+    /// that a start shows them before the account has connected.
+    rail_folders: Mutex<HashMap<String, Vec<Value>>>,
     /// Which Kick livestreams each account is claiming to watch, by buffer -
     /// see backend/kick/watch.rs.
     kick_watching: Mutex<HashMap<String, crate::backend::kick::watch::Watching>>,
@@ -714,7 +725,7 @@ pub struct Runtime {
     /// said: what turns an account that is online into one that is idle.
     user_idle: std::sync::atomic::AtomicBool,
     discord_member_list_targets: Mutex<HashMap<(String, String), String>>,
-    /// (account, guild) -> that guild's voice channels, as (id, name, limit).
+    /// (account, guild) -> that guild's voice channels, in the order they are listed.
     discord_voice_channels: Mutex<HashMap<(String, String), Vec<VoiceChannelEntry>>>,
     /// (account, user) -> the voice channel they are in. Absent means not in
     /// one; this is the only record of who is where, since Discord reports
@@ -925,6 +936,10 @@ pub struct Runtime {
     /// and the same nick in three channels is away in all of them.
     /// Who is away, by lowercased nick, and what they said when they went.
     irc_away: Mutex<HashMap<String, HashMap<String, Option<String>>>>,
+    /// On-demand channel connection state machine for Kick and Twitch.
+    demand: Mutex<crate::channel_demand::DemandTracker>,
+    /// Offline -> live transition tracker for Kick and Twitch live notifications.
+    live_notifier: Mutex<crate::channel_demand::LiveNotifier>,
     /// (account, guild id or "@me" for direct messages) -> what that account
     /// has silenced on Discord itself.
     ///
@@ -1179,6 +1194,9 @@ impl Runtime {
             emoji_catalogue: Mutex::new(HashMap::new()),
             emoji_unrestricted: Mutex::new(std::collections::HashSet::new()),
             discord_premium: Mutex::new(HashMap::new()),
+            discord_arrangements: Mutex::new(HashMap::new()),
+            discord_joined: Mutex::new(HashMap::new()),
+            rail_folders: Mutex::new(HashMap::new()),
             discord_stage_topics: Mutex::new(HashMap::new()),
             kick_watching: Mutex::new(HashMap::new()),
             matrix_emoticons: Mutex::new(HashMap::new()),
@@ -1263,6 +1281,8 @@ impl Runtime {
             irc_whois: Mutex::new(HashMap::new()),
             irc_away: Mutex::new(HashMap::new()),
             matrix_presence: Mutex::new(HashMap::new()),
+            demand: Mutex::new(crate::channel_demand::DemandTracker::new()),
+            live_notifier: Mutex::new(crate::channel_demand::LiveNotifier::new()),
         }
     }
 
@@ -1458,6 +1478,17 @@ impl Runtime {
                 // state and the backend say that afresh.
                 buffer.link = None;
                 buffer.syncing = false;
+                buffer.channel_state_error = None;
+                buffer.prior_chat_end = None;
+                if crate::model::is_on_demand_channel(&buffer.account_id, &buffer.kind) {
+                    buffer.channel_state = Some(crate::model::ChannelState::Idle);
+                    buffer.autojoin = state.accounts.is_channel_autojoin(&buffer.account_id, &buffer.name);
+                    buffer.notify_live = state.accounts.is_channel_notify_live(&buffer.account_id, &buffer.name);
+                } else {
+                    buffer.channel_state = None;
+                    buffer.autojoin = false;
+                    buffer.notify_live = false;
+                }
                 // A level the daemon keeps is read from where it is kept, not
                 // from the layout - which was saved before the last change to
                 // it, if it was changed since. One the account keeps stays as
@@ -1477,6 +1508,11 @@ impl Runtime {
             for group in groups.into_iter().filter(|g| known(&g.account_id)) {
                 pending.insert(group.id.clone(), ());
                 live.entry(group.id.clone()).or_insert(group);
+            }
+        }
+        for (account, folders) in state.store.load_folders().unwrap_or_default() {
+            if known(&account) {
+                self.rail_folders.lock().unwrap().entry(account).or_insert(folders);
             }
         }
         if restored > 0 {
@@ -1514,6 +1550,9 @@ impl Runtime {
                 b.last_activity_ts = 0;
                 b.link = None;
                 b.syncing = false;
+                b.channel_state = None;
+                b.channel_state_error = None;
+                b.prior_chat_end = None;
                 serde_json::to_string(&b).unwrap_or_default()
             })
             .collect();
@@ -1523,6 +1562,10 @@ impl Runtime {
             self.buffer_groups.lock().unwrap().values().map(|g| serde_json::to_string(g).unwrap_or_default()).collect();
         groups.sort();
         groups.hash(&mut h);
+        let mut folders: Vec<String> =
+            self.rail_folders.lock().unwrap().iter().map(|(account, f)| format!("{account} {}", serde_json::to_string(f).unwrap_or_default())).collect();
+        folders.sort();
+        folders.hash(&mut h);
         h.finish()
     }
 
@@ -1532,6 +1575,10 @@ impl Runtime {
         let groups: Vec<crate::model::BufferGroup> = self.buffer_groups.lock().unwrap().values().cloned().collect();
         if let Err(e) = state.store.save_layout(&buffers, &groups) {
             tracing::debug!("layout: saving it failed: {e:#}");
+        }
+        let folders = self.rail_folders.lock().unwrap().clone();
+        if let Err(e) = state.store.save_folders(&folders) {
+            tracing::debug!("layout: saving the folders failed: {e:#}");
         }
     }
 
@@ -1613,6 +1660,51 @@ impl Runtime {
             groups.insert(group.id.clone(), group.clone());
         }
         state.events.emit("bufferGroupChange", serde_json::to_value(&group).unwrap());
+    }
+
+    /// Changes a rail entry that is there, announcing it when that made a difference. One that is not is left gone.
+    pub fn update_buffer_group(&self, state: &AppState, group_id: &str, change: impl FnOnce(&mut crate::model::BufferGroup)) {
+        let updated = {
+            let mut groups = self.buffer_groups.lock().unwrap();
+            let Some(group) = groups.get_mut(group_id) else { return };
+            let before = group.clone();
+            change(group);
+            (*group != before).then(|| group.clone())
+        };
+        if let Some(group) = updated {
+            state.events.emit("bufferGroupChange", serde_json::to_value(&group).unwrap());
+        }
+    }
+
+    pub fn discord_arrangement(&self, account_id: &str) -> Option<crate::backend::discord::folders::Arrangement> {
+        self.discord_arrangements.lock().unwrap().get(account_id).cloned()
+    }
+
+    pub fn set_discord_arrangement(&self, account_id: &str, arrangement: crate::backend::discord::folders::Arrangement) {
+        self.discord_arrangements.lock().unwrap().insert(account_id.to_string(), arrangement);
+    }
+
+    pub fn discord_joined_at(&self, account_id: &str, guild_id: &str) -> Option<String> {
+        self.discord_joined.lock().unwrap().get(&(account_id.to_string(), guild_id.to_string())).cloned()
+    }
+
+    pub fn note_discord_joined(&self, account_id: &str, guild_id: &str, at: &str) {
+        self.discord_joined.lock().unwrap().insert((account_id.to_string(), guild_id.to_string()), at.to_string());
+    }
+
+    /// The folders a service keeps this account's rail entries in: `{ id, name, colour?, members }`, members being
+    /// rail entries' ids.
+    pub fn rail_folders(&self, account_id: &str) -> Vec<Value> {
+        self.rail_folders.lock().unwrap().get(account_id).cloned().unwrap_or_default()
+    }
+
+    /// Whether they are now others than they were.
+    pub fn set_rail_folders(&self, account_id: &str, folders: Vec<Value>) -> bool {
+        let mut all = self.rail_folders.lock().unwrap();
+        let held = all.entry(account_id.to_string()).or_default();
+        let changed = *held != folders;
+        *held = folders;
+        changed
     }
 
     /// Lifts the "you cannot speak here yet" flag on a guild.
@@ -1753,8 +1845,8 @@ impl Runtime {
         // every one of those.
         let carried = self.get_buffer(&old_id);
         match state.store.move_buffer(&old_id, &new_id) {
-            Ok(moved) => tracing::info!("{account_id}: \"{old_name}\" is now \"{new_name}\", {moved} messages moved"),
-            Err(e) => tracing::warn!("{account_id}: moving \"{old_name}\" to \"{new_name}\": {e:#}"),
+            Ok(moved) => tracing::info!("{account_id}: a conversation was renamed, {moved} messages moved"),
+            Err(e) => tracing::warn!("{account_id}: moving a renamed conversation's messages: {e:#}"),
         }
         self.remove_buffer(state, &old_id);
         self.ensure_buffer(state, account_id, new_name, kind);
@@ -1799,6 +1891,8 @@ impl Runtime {
 
     pub fn remove_buffer(&self, state: &AppState, buffer_id: &str) {
         self.buffers.lock().unwrap().remove(buffer_id);
+        self.demand.lock().unwrap().forget(buffer_id);
+        self.live_notifier.lock().unwrap().forget(buffer_id);
         // And what pointed at it. A Matrix room whose buffer went away but
         // whose mapping stayed still counted as joined, so the room directory
         // offered "Joined" against a room this account had left - and left no
@@ -1847,6 +1941,7 @@ impl Runtime {
         let last_activity_ts = state.store.last_activity(&id).unwrap_or(0);
         // Defaults to the account's own rail entry; a backend with real
         // grouping moves it with set_buffer_group once it knows where it goes.
+        let on_demand = crate::model::is_on_demand_channel(account_id, kind);
         let buffer = Buffer {
             id: id.clone(),
             account_id: account_id.to_string(),
@@ -1885,6 +1980,11 @@ impl Runtime {
             age_restricted: false,
             unread_seed: 0,
             mentions_seed: 0,
+            channel_state: on_demand.then_some(model::ChannelState::Idle),
+            channel_state_error: None,
+            prior_chat_end: None,
+            autojoin: on_demand && state.accounts.is_channel_autojoin(account_id, name),
+            notify_live: on_demand && state.accounts.is_channel_notify_live(account_id, name),
         };
         buffers.insert(id, buffer.clone());
         state.events.emit("bufferListChange", serde_json::to_value(&buffer).unwrap());
@@ -2272,6 +2372,14 @@ impl Runtime {
         self.presence.lock().unwrap().get(buffer_id).cloned()
     }
 
+    pub fn clear_presence(&self, state: &AppState, buffer_id: &str) {
+        let had = self.presence.lock().unwrap().remove(buffer_id).is_some();
+        self.presence_total.lock().unwrap().remove(buffer_id);
+        if had {
+            state.events.emit("presenceChange", json!({ "bufferId": buffer_id, "members": [] }));
+        }
+    }
+
     pub fn set_discord_buffer_emojis(&self, buffer_id: &str, emojis: Vec<serde_json::Value>) {
         self.discord_buffer_emojis.lock().unwrap().insert(buffer_id.to_string(), emojis);
     }
@@ -2384,8 +2492,13 @@ impl Runtime {
         self.discord_member_list_targets.lock().unwrap().get(&(account_id.to_string(), guild_id.to_string())).cloned()
     }
 
-    pub fn set_discord_voice_channels(&self, account_id: &str, guild_id: &str, channels: Vec<VoiceChannelEntry>) {
-        self.discord_voice_channels.lock().unwrap().insert((account_id.to_string(), guild_id.to_string()), channels);
+    /// Whether the list is now another one than it was.
+    pub fn set_discord_voice_channels(&self, account_id: &str, guild_id: &str, channels: Vec<VoiceChannelEntry>) -> bool {
+        let mut all = self.discord_voice_channels.lock().unwrap();
+        let held = all.entry((account_id.to_string(), guild_id.to_string())).or_default();
+        let changed = *held != channels;
+        *held = channels;
+        changed
     }
 
     pub fn discord_voice_channels(&self, account_id: &str, guild_id: &str) -> Vec<VoiceChannelEntry> {
@@ -4151,6 +4264,304 @@ impl Runtime {
 
     pub fn forget_live_card(&self, buffer_id: &str, kind: &str) {
         self.live_cards.lock().unwrap().remove(&format!("{buffer_id}|{kind}"));
+    }
+
+    /// Clears every active poll/prediction card for a buffer (used when an
+    /// on-demand channel goes idle so stale cards do not linger).
+    pub fn clear_live_cards(&self, state: &AppState, buffer_id: &str) {
+        let prefix = format!("{buffer_id}|");
+        let kinds: Vec<String> = {
+            let mut cards = self.live_cards.lock().unwrap();
+            let found: Vec<String> = cards.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+            let mut kinds = Vec::new();
+            for key in found {
+                if let Some(kind) = key.strip_prefix(&prefix) {
+                    kinds.push(kind.to_string());
+                }
+                cards.remove(&key);
+            }
+            kinds
+        };
+        for kind in kinds {
+            state.events.emit("pollCard", json!({ "bufferId": buffer_id, "kind": kind, "poll": serde_json::Value::Null }));
+        }
+    }
+
+    /// Marks the stream metadata as freshly fetched right now, avoiding a
+    /// redundant direct refresh right after `prepare()` already called `/channels/<slug>`.
+    pub fn mark_kick_stream_fetched(&self, buffer_id: &str) {
+        self.kick_stream_fetched.lock().unwrap().insert(buffer_id.to_string(), std::time::Instant::now());
+    }
+
+    // -----------------------------------------------------------------------
+    // On-demand channel connections (Kick and Twitch)
+    // -----------------------------------------------------------------------
+
+    fn apply_channel_state(
+        &self,
+        state: &AppState,
+        buffer_id: &str,
+        channel_state: model::ChannelState,
+        error: Option<String>,
+        prior_chat_end: Option<model::PriorChatEnd>,
+    ) {
+        let updated = {
+            let mut buffers = self.buffers.lock().unwrap();
+            let Some(b) = buffers.get_mut(buffer_id) else { return };
+            let changed = b.channel_state != Some(channel_state)
+                || b.channel_state_error != error
+                || b.prior_chat_end != prior_chat_end;
+            if !changed {
+                return;
+            }
+            b.channel_state = Some(channel_state);
+            b.channel_state_error = error.clone();
+            b.prior_chat_end = prior_chat_end.clone();
+            b.clone()
+        };
+        let mut payload = json!({
+            "bufferId": buffer_id,
+            "state": channel_state,
+        });
+        if let Some(ref e) = error {
+            payload["error"] = json!(e);
+        }
+        if let Some(ref end) = prior_chat_end {
+            payload["priorChatEnd"] = serde_json::to_value(end).unwrap();
+        }
+        state.events.emit("channelStateChange", payload);
+        state.events.emit("bufferListChange", serde_json::to_value(&updated).unwrap());
+    }
+
+    pub fn channel_state_of(&self, buffer_id: &str) -> Option<model::ChannelState> {
+        self.demand.lock().unwrap().state_of(buffer_id)
+    }
+
+    pub fn set_buffer_channel_flags(&self, state: &AppState, buffer_id: &str, autojoin: Option<bool>, notify_live: Option<bool>) {
+        let updated = {
+            let mut buffers = self.buffers.lock().unwrap();
+            let Some(b) = buffers.get_mut(buffer_id) else { return };
+            let mut changed = false;
+            if let Some(v) = autojoin {
+                if b.autojoin != v {
+                    b.autojoin = v;
+                    changed = true;
+                }
+            }
+            if let Some(v) = notify_live {
+                if b.notify_live != v {
+                    b.notify_live = v;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            b.clone()
+        };
+        state.events.emit("bufferListChange", serde_json::to_value(&updated).unwrap());
+    }
+
+    /// Captures the latest stored message before an idle channel connects, so
+    /// frontends can show where earlier chat ended without saving markers into
+    /// scrollback.
+    fn capture_prior_chat_end(state: &AppState, buffer_id: &str) -> Option<model::PriorChatEnd> {
+        state
+            .store
+            .get_backlog(buffer_id, 0, 1)
+            .ok()
+            .and_then(|mut rows| rows.pop())
+            .map(|m| model::PriorChatEnd { message_id: m.id, ts: m.ts })
+    }
+
+    pub fn demand_register(&self, state: &AppState, account_id: &str, channel: &str) -> bool {
+        let buffer_id = model::buffer_id(account_id, channel);
+        let effective = state.accounts.is_effective_autojoin(account_id, channel);
+        let now = crate::channel_demand::monotonic_ms();
+        let action = self.demand.lock().unwrap().register(&buffer_id, effective, now);
+        action.is_some()
+    }
+
+    pub fn demand_should_be_connected(&self, account_id: &str) -> Vec<String> {
+        let now = crate::channel_demand::monotonic_ms();
+        self.demand.lock().unwrap().should_be_connected(account_id, now)
+    }
+
+    pub fn demand_mark_connecting(&self, state: &AppState, buffer_id: &str) {
+        let prior = Self::capture_prior_chat_end(state, buffer_id);
+        let (st, held_prior) = self.demand.lock().unwrap().mark_connecting(buffer_id, prior);
+        self.apply_channel_state(state, buffer_id, st, None, held_prior);
+    }
+
+    pub fn demand_mark_connected(&self, state: &AppState, buffer_id: &str) {
+        let now = crate::channel_demand::monotonic_ms();
+        let held_prior = self.demand.lock().unwrap().mark_connected(buffer_id, now);
+        self.apply_channel_state(state, buffer_id, model::ChannelState::Connected, None, held_prior);
+    }
+
+    pub fn demand_mark_failed(&self, state: &AppState, buffer_id: &str, error: String) {
+        let held_prior = self.demand.lock().unwrap().mark_failed(buffer_id, error.clone());
+        self.apply_channel_state(state, buffer_id, model::ChannelState::Failed, Some(error), held_prior);
+    }
+
+    pub fn demand_mark_idle(&self, state: &AppState, buffer_id: &str) {
+        self.demand.lock().unwrap().mark_idle(buffer_id);
+        self.clear_presence(state, buffer_id);
+        self.clear_live_cards(state, buffer_id);
+        if buffer_id.starts_with("kick:") {
+            crate::backend::kick::pins::announce(state, buffer_id, None);
+            if let Some(account_id) = buffer_id.split('|').next() {
+                self.set_kick_watching(account_id, buffer_id, None);
+            }
+        }
+        self.apply_channel_state(state, buffer_id, model::ChannelState::Idle, None, None);
+    }
+
+    pub fn demand_set_viewer(&self, state: &AppState, client_id: u64, viewer_id: &str, buffer_ids: HashSet<String>) {
+        let now = crate::channel_demand::monotonic_ms();
+        let actions = self.demand.lock().unwrap().set_viewer(client_id, viewer_id, buffer_ids, now);
+        for action in actions {
+            self.dispatch_demand_action(state, action);
+        }
+    }
+
+    pub fn demand_release_client(&self, state: &AppState, client_id: u64) {
+        let now = crate::channel_demand::monotonic_ms();
+        let actions = self.demand.lock().unwrap().release_client(client_id, now);
+        for action in actions {
+            self.dispatch_demand_action(state, action);
+        }
+    }
+
+    pub fn demand_set_autojoin(&self, state: &AppState, buffer_id: &str, effective_autojoin: bool) {
+        let now = crate::channel_demand::monotonic_ms();
+        let action = self.demand.lock().unwrap().set_autojoin(buffer_id, effective_autojoin, now);
+        if let Some(action) = action {
+            self.dispatch_demand_action(state, action);
+        }
+    }
+
+    pub fn demand_reconcile_service(&self, state: &AppState, service_prefix: &str) {
+        let now = crate::channel_demand::monotonic_ms();
+        let buffer_ids = self.demand.lock().unwrap().buffers_with_prefix(service_prefix);
+        let mut actions = Vec::new();
+        for buffer_id in buffer_ids {
+            let Some((account_id, channel)) = buffer_id.split_once('|') else { continue };
+            let effective = state.accounts.is_effective_autojoin(account_id, channel);
+            if let Some(action) = self.demand.lock().unwrap().set_autojoin(&buffer_id, effective, now) {
+                actions.push(action);
+            }
+        }
+        for action in actions {
+            self.dispatch_demand_action(state, action);
+        }
+    }
+
+    pub fn demand_touch_for_send(&self, state: &AppState, buffer_id: &str) {
+        let now = crate::channel_demand::monotonic_ms();
+        let action = self.demand.lock().unwrap().touch_for_send(buffer_id, now);
+        if let Some(action) = action {
+            self.dispatch_demand_action(state, action);
+        }
+    }
+
+    pub fn demand_reap_idle(&self, state: &AppState) {
+        let now = crate::channel_demand::monotonic_ms();
+        let due = self.demand.lock().unwrap().collect_due_idle(now);
+        for buffer_id in due {
+            self.dispatch_demand_action(state, crate::channel_demand::DemandAction::GoIdle(buffer_id));
+        }
+    }
+
+    pub fn demand_forget_account(&self, account_id: &str) {
+        self.demand.lock().unwrap().forget_account(account_id);
+        self.live_notifier.lock().unwrap().forget_account(account_id);
+    }
+
+    pub fn dispatch_demand_action(&self, state: &AppState, action: crate::channel_demand::DemandAction) {
+        match action {
+            crate::channel_demand::DemandAction::Connect(buffer_id) => {
+                let Some((account_id, channel)) = buffer_id.split_once('|') else { return };
+                if account_id.starts_with("kick:") {
+                    if let Some(sender) = self.kick_sender(account_id) {
+                        let _ = sender.send(crate::backend::kick::Command::Connect(channel.to_string(), None));
+                    }
+                } else if account_id.starts_with("twitch:") {
+                    if let Some(sender) = self.twitch_sender(account_id) {
+                        let _ = sender.send(crate::backend::twitch::Command::Connect(channel.to_string(), None));
+                    }
+                }
+            }
+            crate::channel_demand::DemandAction::GoIdle(buffer_id) => {
+                let Some((account_id, channel)) = buffer_id.split_once('|') else { return };
+                if account_id.starts_with("kick:") {
+                    if let Some(sender) = self.kick_sender(account_id) {
+                        let _ = sender.send(crate::backend::kick::Command::GoIdle(channel.to_string()));
+                    } else {
+                        self.demand_mark_idle(state, &buffer_id);
+                    }
+                } else if account_id.starts_with("twitch:") {
+                    if let Some(sender) = self.twitch_sender(account_id) {
+                        let _ = sender.send(crate::backend::twitch::Command::GoIdle(channel.to_string()));
+                    } else {
+                        self.demand_mark_idle(state, &buffer_id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Feeds a live-status observation into [`LiveNotifier`] and emits the
+    /// standard `"notification"` event when a channel with "Notify me when live"
+    /// transitions from offline to live (once per stream ID, never on startup).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_live_status(
+        &self,
+        state: &AppState,
+        account_id: &str,
+        buffer_id: &str,
+        display_name: &str,
+        live: bool,
+        stream_id: Option<&str>,
+        title: Option<&str>,
+        category: Option<&str>,
+        avatar_url: Option<&str>,
+    ) {
+        let Some(channel) = buffer_id.split_once('|').map(|(_, c)| c) else { return };
+        let notify_enabled = state.accounts.is_channel_notify_live(account_id, channel);
+        let should_notify = self.live_notifier.lock().unwrap().observe(buffer_id, live, stream_id, notify_enabled);
+        if !should_notify {
+            return;
+        }
+        let body = match (title.map(str::trim).filter(|s| !s.is_empty()), category.map(str::trim).filter(|s| !s.is_empty())) {
+            (Some(t), Some(c)) => format!("{t} · {c}"),
+            (Some(t), None) => t.to_string(),
+            (None, Some(c)) => c.to_string(),
+            (None, None) => "Started streaming".to_string(),
+        };
+        let avatar = avatar_url
+            .map(str::to_string)
+            .or_else(|| self.get_buffer(buffer_id).and_then(|b| b.avatar_url));
+        state.events.emit(
+            "notification",
+            json!({
+                "accountId": account_id,
+                "bufferId": buffer_id,
+                "title": format!("{display_name} is live"),
+                "body": body,
+                "avatarUrl": avatar,
+                "kind": "live",
+            }),
+        );
+    }
+
+    pub fn seed_live_notifier_if_live(&self, buffer_id: &str) {
+        if let Some(stream) = self.kick_stream(buffer_id) {
+            if stream["live"].as_bool() == Some(true) {
+                let sid = stream["livestreamId"].as_u64().map(|n| n.to_string());
+                self.live_notifier.lock().unwrap().seed_already_live(buffer_id, sid.as_deref());
+            }
+        }
     }
 
     pub fn kick_stream(&self, buffer_id: &str) -> Option<serde_json::Value> {
@@ -6257,7 +6668,7 @@ impl Runtime {
             matrix_ignored, matrix_verification_peers,
             matrix_push_rules, irc_away, kick_pins,
             matrix_server_facts, irc_isupport, sneedchat_rooms,
-            discord_premium, notify_held,
+            discord_premium, notify_held, discord_arrangements, rail_folders,
         );
         // Keyed by (account, something) or (buffer, something): the first
         // element carries the account either way.
@@ -6270,7 +6681,7 @@ impl Runtime {
             matrix_room_members, matrix_read_receipts,
             irc_whois, irc_keys, discord_mutes, matrix_presence,
             matrix_own_reactions, irc_splits, matrix_widgets,
-            matrix_directs, discord_stage_topics, matrix_verifications,
+            matrix_directs, discord_stage_topics, matrix_verifications, discord_joined,
         );
         sweep_set!(
             discord_history_inflight, matrix_encrypted_rooms, matrix_backup_enabled,

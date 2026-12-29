@@ -5,6 +5,7 @@
 //! 401/403 session halt, multipart uploads (`rooms.upload/{rid}`), authenticated
 //! file downloads, and SOCKS5/Tor routing via `crate::net::route::router()`.
 
+use crate::net::body::Bounded as _;
 use reqwest::Method;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -226,7 +227,7 @@ impl Api {
                 continue;
             }
 
-            let text = resp.text().await.unwrap_or_default();
+            let text = resp.read_text().await.unwrap_or_default();
             let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             let error_type = json["errorType"]
                 .as_str()
@@ -283,7 +284,7 @@ impl Api {
             self.halted.store(true, Ordering::Relaxed);
             return Err(ApiError::Unauthorized);
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if !(200..300).contains(&status) || json["success"].as_bool() == Some(false) {
             return Err(ApiError::Refused {
@@ -302,17 +303,18 @@ impl Api {
         if self.halted() {
             return Err(ApiError::Unauthorized);
         }
-        let url = if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
-            path_or_url.to_string()
-        } else {
-            format!("{}{}", self.base, path_or_url)
+        // The session goes with it, so it is only ever asked of the server itself.
+        let url = match path_or_url.strip_prefix(&self.base) {
+            Some(path) if path.starts_with('/') => path_or_url.to_string(),
+            _ if path_or_url.starts_with('/') => format!("{}{}", self.base, path_or_url),
+            _ => return Err(ApiError::Network("that file is not on this server".into())),
         };
         let mut req = self.authorize(self.http.get(&url));
         let (uid, tok) = self.credentials();
         if let (Some(u), Some(t)) = (uid.filter(|s| !s.is_empty()), tok.filter(|s| !s.is_empty())) {
             req = req.header("Cookie", format!("rc_uid={u}; rc_token={t}"));
         }
-        let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let resp = crate::net::body::begin(req).await.map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status().as_u16();
         if status == 404 {
             return Ok(None);
@@ -333,7 +335,7 @@ impl Api {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-        Ok(Some((ct, bytes.to_vec())))
+        let bytes = resp.read_bytes(crate::net::body::HELD_FILE).await.map_err(|e| ApiError::Network(e.to_string()))?;
+        Ok(Some((ct, bytes)))
     }
 }

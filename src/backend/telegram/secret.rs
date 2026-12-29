@@ -1008,6 +1008,9 @@ pub fn load(path: &Path) -> Saved {
         Ok(None) => Saved::default(),
         Err(e) => {
             tracing::error!("telegram: the secret chats in {} could not be opened: {e:#}", path.display());
+            if let Some(refused) = e.downcast_ref::<crate::atrest::Refused>() {
+                crate::atrest::tell(refused.to_string());
+            }
             set_aside(path);
             Saved::default()
         }
@@ -1210,7 +1213,13 @@ mod tests {
         assert_eq!((back.dh_version, back.dh_g, back.dh_p.as_str()), (3, 7, "c7"));
         assert_eq!(back.files.get("f"), saved.files.get("f"));
 
-        // As an older version wrote it.
+        // Plaintext in its place now is not taken (D8); a copy of it is kept.
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(load(&path).files.is_empty());
+        assert!(dir.join("1.secret.unreadable").exists());
+
+        // As an older version wrote it, for an account whose file was never sealed.
+        let path = dir.join("2.secret");
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let migrated = load(&path);
         assert_eq!(migrated.files.get("f"), saved.files.get("f"));

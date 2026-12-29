@@ -357,8 +357,8 @@ pub struct Response {
 
 /// One HTTP request, cookies and all in `headers`, not following redirects.
 ///
-/// `timeout` is how long the helper waits (a minute when none is given), and
-/// `progress` hears how much of the body has gone out, as it goes - for a file
+/// `limit` is how much of an answer the helper takes before it gives the
+/// request up, and how long it waits for one. `progress` hears how much of the body has gone out, as it goes - for a file
 /// somebody is watching go.
 pub async fn request(
     method: &str,
@@ -366,12 +366,13 @@ pub async fn request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
     proxy: Option<&str>,
-    timeout: Option<Duration>,
+    limit: crate::net::body::Limit,
     progress: Option<UploadFn>,
 ) -> Result<Response> {
     let p = helper().await?;
     let msg = json!({
-        "timeoutMs": timeout.map(|t| t.as_millis() as u64),
+        "timeoutMs": limit.within.as_millis() as u64,
+        "maxBytes": limit.bytes,
         "op": "request",
         "method": method,
         "url": url,
@@ -388,6 +389,10 @@ pub async fn request(
         }
     }
     let body = base64::engine::general_purpose::STANDARD.decode(answer["body"].as_str().unwrap_or_default()).unwrap_or_default();
+    // The helper stops at the limit itself. An older one does not know to, and what it sent is not passed on.
+    if body.len() as u64 > limit.bytes {
+        bail!(crate::net::body::BodyError::TooLarge(limit.bytes));
+    }
     Ok(Response { status: answer["status"].as_u64().unwrap_or(0) as u16, headers: map, body: Bytes::from(body) })
 }
 

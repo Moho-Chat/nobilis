@@ -24,6 +24,7 @@
 //! the account's way, through Tor where the account is, and is never made
 //! directly instead when no route is ready.
 
+use crate::net::body::Bounded as _;
 use crate::model::Embed;
 use crate::state::AppState;
 use std::collections::HashMap;
@@ -140,8 +141,11 @@ fn from_tenor_page(html: &str, url: &str) -> Option<Embed> {
 }
 
 fn is_tenor_media(url: &str) -> bool {
-    let host = url.strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or("");
-    host == "tenor.com" || host.ends_with(".tenor.com")
+    // Read as the window will read it: what looks like Tenor to a search for a slash can be the end of another host's
+    // address.
+    let Ok(url) = url::Url::parse(url) else { return false };
+    let host = url.host_str().unwrap_or("");
+    url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none() && (host == "tenor.com" || host.ends_with(".tenor.com"))
 }
 
 /// A Giphy GIF, from its id alone.
@@ -216,8 +220,8 @@ async fn describe(state: &AppState, account_id: &str, link: &GifLink) -> Option<
     }
     // Only the head of the page: the tags are in it, and the rest is not worth
     // reading however long it is.
-    let html = response.text().await.ok()?;
-    let head = &html[..html.len().min(256 * 1024)];
+    let head = response.read_head(256 * 1024, crate::net::body::PAGE.within).await.ok()?;
+    let head = &String::from_utf8_lossy(&head);
     let found = match link {
         GifLink::Tenor { url } => from_tenor_page(head, url),
         GifLink::Giphy { .. } => None,
@@ -312,6 +316,11 @@ mod tests {
         let page = r#"<meta property="og:video" content="https://tenor.com.evil.example/x.mp4">"#;
         assert!(from_tenor_page(page, "https://tenor.com/view/x-gif-1").is_none());
         assert!(from_tenor_page("<html></html>", "https://tenor.com/view/x-gif-1").is_none());
+        // Finding D12: read as an address, not up to the first slash.
+        for elsewhere in ["https://evil.example#.tenor.com/x.mp4", "https://evil.example?.tenor.com/x.mp4", "https://evil.example\\.tenor.com/x.mp4", "https://tenor.com@evil.example/x.mp4", "https://media.tenor.com:8443/x.mp4", "http://media.tenor.com/x.mp4", "file://media.tenor.com/x.mp4", "media.tenor.com/x.mp4"] {
+            assert!(!is_tenor_media(elsewhere), "{elsewhere}");
+        }
+        assert!(is_tenor_media("https://media1.tenor.com/m/a/b.gif"));
     }
 
     #[test]

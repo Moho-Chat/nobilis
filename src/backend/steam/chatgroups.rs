@@ -1325,7 +1325,7 @@ pub async fn catch_up(state: &AppState, link: &Link, account_id: &str, roster: &
         let past = match fetch(link, own, group, room, None).await {
             Ok((p, _)) => p,
             Err(e) => {
-                tracing::info!("steam[{account_id}]: could not catch up on {name}: {e}");
+                tracing::info!("steam[{account_id}]: could not catch up on a conversation: {e}");
                 continue;
             }
         };

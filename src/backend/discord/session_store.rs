@@ -87,11 +87,11 @@ impl SessionFile {
     /// The saved session as READY and GUILD_CREATE dispatches in the order they were first received, with the
     /// position to resume from; `None` when there is nothing fresh enough to resume.
     pub fn load(&mut self, token: &str, now: i64) -> Option<(Position, Vec<Value>)> {
-        let position: Position = serde_json::from_str(&std::fs::read_to_string(self.path("pos")).ok()?).ok()?;
+        let position: Position = serde_json::from_slice(&read(&self.path("pos"))?).ok()?;
         if !resumable(&position, &self.user_id, token, now) {
             return None;
         }
-        let state: State = serde_json::from_str(&std::fs::read_to_string(self.path("state")).ok()?).ok()?;
+        let state: State = serde_json::from_slice(&read(&self.path("state"))?).ok()?;
         if state.session_id != position.session_id || state.ready.is_null() {
             return None;
         }
@@ -120,6 +120,14 @@ impl SessionFile {
     pub fn dms(&mut self, list: Vec<Value>) {
         if let Some(state) = self.state.as_mut() {
             state.ready["moho_dms"] = Value::Array(list);
+            self.state_dirty = true;
+        }
+    }
+
+    /// The order and folders of the servers after a change to them, kept with READY: a resume does not say them again.
+    pub fn folders(&mut self, list: Vec<Value>) {
+        if let Some(state) = self.state.as_mut() {
+            state.ready[super::folders::KEPT] = Value::Array(list);
             self.state_dirty = true;
         }
     }
@@ -207,8 +215,8 @@ impl SessionFile {
         self.position = None;
         self.state = None;
         self.state_dirty = false;
-        let _ = std::fs::remove_file(self.path("pos"));
-        let _ = std::fs::remove_file(self.path("state"));
+        let _ = crate::atrest::wipe(&self.path("pos"));
+        let _ = crate::atrest::wipe(&self.path("state"));
     }
 
     fn write(&mut self) {
@@ -217,7 +225,7 @@ impl SessionFile {
         if self.state_dirty {
             match serde_json::to_string(state) {
                 Ok(text) if text.len() <= MAX_STATE_BYTES => {
-                    if write_private(&self.path("state"), &text) {
+                    if write_sealed(&self.path("state"), &text) {
                         self.state_dirty = false;
                     }
                 }
@@ -232,7 +240,7 @@ impl SessionFile {
             }
         }
         if let Ok(text) = serde_json::to_string(position) {
-            write_private(&self.path("pos"), &text);
+            write_sealed(&self.path("pos"), &text);
         }
     }
 }
@@ -247,23 +255,30 @@ fn dispatch(kind: &str, seq: u64, d: Value) -> Value {
     serde_json::json!({ "op": 0, "t": kind, "s": seq, "d": d, "moho_replay": true })
 }
 
-/// Written to a temporary file and renamed, so a restart in the middle of it never reads half a file; readable by
-/// this user alone, as the session is as good as a token for as long as it lives.
-fn write_private(path: &std::path::Path, text: &str) -> bool {
-    let tmp = path.with_extension("tmp");
-    let ok = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(text.as_bytes())?;
+/// What a file here holds. Sealed since #372; one an older version left is read, and sealed as it is.
+///
+/// `None` for anything that does not open, a file replaced by an unsealed one included: this is a shortcut past a
+/// login, and the login is always there.
+fn read(path: &std::path::Path) -> Option<Vec<u8>> {
+    match crate::vault::read(path, crate::vault::label::DISCORD_SESSION) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::info!("discord: the saved session is not used, logging in afresh: {e:#}");
+            None
         }
-        #[cfg(not(unix))]
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)
-    })();
-    ok.is_ok()
+    }
+}
+
+/// Sealed, written to a temporary file and renamed, so a restart in the middle of it never reads half a file: the
+/// session is as good as a token for as long as it lives, and READY names everybody the account knows.
+fn write_sealed(path: &std::path::Path, text: &str) -> bool {
+    match crate::vault::write(path, crate::vault::label::DISCORD_SESSION, text.as_bytes()) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::debug!("discord: the session was not kept for a restart: {e:#}");
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -294,6 +309,22 @@ mod tests {
     }
 
     #[test]
+    fn a_change_to_the_folders_is_in_the_ready_that_is_replayed() {
+        let dir = Scratch::new("folders");
+        let mut first = in_dir(dir.path());
+        first.ready("s", "wss://x", 3, json!({ "session_id": "s", "user_settings_proto": "" }));
+        first.folders(vec![json!({ "guild_ids": ["1", "2"], "id": 5, "name": "Games" })]);
+        first.acked(4);
+        let (_, replay) = in_dir(dir.path()).load("tok", chrono::Utc::now().timestamp()).expect("fresh enough");
+        assert_eq!(replay[0]["d"][crate::backend::discord::folders::KEPT][0]["name"], "Games");
+
+        // Replayed, it is the change that is read, and not what READY said before it.
+        let state = crate::backend::kick::testkit::simulated_daemon("discord-folders-replay");
+        crate::backend::discord::folders::note_ready(&state, "discord:7", &replay[0]["d"]);
+        assert_eq!(state.runtime.rail_folders("discord:7")[0]["members"], json!(["discord:7|guild:1", "discord:7|guild:2"]));
+    }
+
+    #[test]
     fn a_saved_session_comes_back_as_the_dispatches_it_was_made_of() {
         let dir = Scratch::new("comes_back");
         let mut first = in_dir(dir.path());
@@ -309,6 +340,35 @@ mod tests {
         assert_eq!(replay[0]["d"]["moho_dms"][0]["id"], "9");
         assert_eq!(replay[1]["t"], "GUILD_CREATE");
         assert!(replay.iter().all(|m| m["s"] == 42 && m["moho_replay"] == true));
+    }
+
+    /// D7. The first half is what 1.7.1 wrote.
+    #[test]
+    fn an_old_plain_session_still_resumes_and_is_sealed_from_then_on() {
+        let dir = Scratch::new("sealed");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let file = in_dir(dir.path());
+        let now = chrono::Utc::now().timestamp();
+        let state = json!({ "session_id": "s", "ready": { "session_id": "s", "relationships": ["Friend Name"] }, "guilds": {} });
+        std::fs::write(file.path("pos"), json!({ "user_id": "7", "token": token_hash("tok"), "session_id": "s", "url": "wss://x", "seq": 3, "acked_at": now }).to_string()).unwrap();
+        std::fs::write(file.path("state"), state.to_string()).unwrap();
+
+        let mut resumed = in_dir(dir.path());
+        assert!(resumed.load("tok", now).is_some(), "an update changes nothing for a session that was there");
+        resumed.guild("g", &json!({ "id": "g", "name": "Server Name" }));
+        resumed.acked(9);
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            assert!(crate::vault::is_sealed(&bytes));
+            for private in ["Friend Name", "Server Name", "wss://x"] {
+                assert!(!bytes.windows(private.len()).any(|w| w == private.as_bytes()));
+            }
+        }
+        assert_eq!(in_dir(dir.path()).load("tok", now).unwrap().1.len(), 2);
+
+        // And plaintext put back over it is not taken: the account logs in instead (D8).
+        std::fs::write(in_dir(dir.path()).path("state"), state.to_string()).unwrap();
+        assert!(in_dir(dir.path()).load("tok", now).is_none());
     }
 
     #[test]

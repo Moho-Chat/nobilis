@@ -13,6 +13,7 @@
 //! it is off until the person turns it on (Settings, Twitch), and goes through
 //! the account's route like every other request.
 
+use crate::net::body::Bounded as _;
 use super::chat::{self, Rooms};
 use super::irc;
 use crate::state::AppState;
@@ -43,12 +44,14 @@ pub async fn load(state: &AppState, account_id: &str, channel: &str, root: &str)
         .await
         .context("reaching the recent-messages service")?;
     let status = res.status();
-    let answer: Answer = res.json().await.unwrap_or(Answer { messages: Vec::new(), error: None });
+    let answer: Answer = res.read_json().await.unwrap_or(Answer { messages: Vec::new(), error: None });
     if !status.is_success() {
         bail!("the recent-messages service answered {status}{}", answer.error.map(|e| format!(": {e}")).unwrap_or_default());
     }
     let cfg = state.accounts.get_twitch(account_id);
     let mut rooms = Rooms::new(cfg.as_ref().map(|c| c.login.as_str()).unwrap_or(""), "");
+    let buffer_id = crate::model::buffer_id(account_id, channel);
+    state.runtime.set_replaying(&buffer_id, true);
     let mut read = 0;
     for raw in &answer.messages {
         let Some(line) = irc::parse(raw) else { continue };
@@ -60,6 +63,7 @@ pub async fn load(state: &AppState, account_id: &str, channel: &str, root: &str)
             read += 1;
         }
     }
+    state.runtime.set_replaying(&buffer_id, false);
     Ok(read)
 }
 

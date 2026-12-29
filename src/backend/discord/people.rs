@@ -4,6 +4,7 @@
 //! several endpoints - a direct message, a friend request and a block are
 //! three things you do to the same person from the same menu.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// Shared by both READY's `private_channels` array and the REST /users/@me/
@@ -175,7 +176,7 @@ pub async fn profile(state: &AppState, account_id: &str, buffer_id: &str, user_i
 
     let response = http_client_for(&config.token).get(&url).header("Authorization", &config.token).send_paced().await;
     let Ok(body) = response else { return profile };
-    let Ok(body) = body.json::<Value>().await else { return profile };
+    let Ok(body) = body.read_json::<Value>().await else { return profile };
 
     let user = &body["user"];
     if let Some(display) = user["global_name"].as_str().filter(|s| !s.is_empty()) {
@@ -267,10 +268,10 @@ pub async fn open_dm_with(state: &AppState, account_id: &str, user_ids: &[String
         .context("opening Discord DM")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "opening that conversation"));
     }
-    let ch: Value = resp.json().await.context("invalid JSON response")?;
+    let ch: Value = resp.read_json().await.context("invalid JSON response")?;
     let channel_id = ch["id"].as_str().context("no channel id in response")?;
     let name = dm_channel_name(&ch);
     let buffer = state.runtime.ensure_buffer(state, account_id, &name, "dm");
@@ -307,10 +308,10 @@ pub async fn adopt_dm_channel(state: &AppState, account_id: &str, channel_id: &s
         .context("asking about that conversation")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "opening that conversation"));
     }
-    let ch: Value = resp.json().await.context("invalid JSON response")?;
+    let ch: Value = resp.read_json().await.context("invalid JSON response")?;
 
     let name = dm_channel_name(&ch);
     let buffer = state.runtime.ensure_buffer(state, account_id, &name, "dm");
@@ -346,7 +347,7 @@ pub async fn add_to_group_dm(state: &AppState, account_id: &str, channel_id: &st
         .context("adding somebody to the group")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "adding somebody to the group"));
     }
     Ok(())
@@ -368,7 +369,7 @@ pub async fn remove_from_group_dm(state: &AppState, account_id: &str, channel_id
         .context("removing somebody from the group")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "removing somebody from the group"));
     }
     Ok(())
@@ -389,7 +390,7 @@ pub async fn answer_friend_request(state: &AppState, account_id: &str, user_id: 
     let resp = request.header("Authorization", &cfg.token).send_paced().await.context(doing)?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, doing));
     }
     // The gateway says so too, and that is what updates the list - this only
@@ -421,7 +422,7 @@ pub async fn set_blocked(state: &AppState, account_id: &str, user_id: &str, bloc
     let resp = send_write(request.header("Authorization", &cfg.token)).await.context(doing)?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, doing));
     }
     Ok(())
@@ -620,7 +621,7 @@ pub async fn close_dm(state: &AppState, account_id: &str, channel_id: &str) -> R
         .context("closing the conversation")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("Discord API error {status}: {text}");
     }
     Ok(())

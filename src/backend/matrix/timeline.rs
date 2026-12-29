@@ -222,12 +222,12 @@ pub(super) async fn handle_timeline_event(
     } else if let Some(mxc) = protocol::media_mxc_uri(&content) {
         let ext = extension_for_mimetype(content["info"]["mimetype"].as_str().unwrap_or(""));
         let path = cached_media_path(homeserver_url, access_token, mxc, ext).await;
-        attachments.push(build_attachment(&content, path, thumbnail_for(&content, homeserver_url, access_token).await));
+        attachments.push(build_attachment(&content, path, thumbnail_for(account_id, &content, homeserver_url, access_token).await));
         (protocol::message_body(&content).0, false)
     } else if let Some(file) = protocol::encrypted_media_file(&content) {
         let ext = extension_for_mimetype(content["info"]["mimetype"].as_str().unwrap_or(""));
-        let path = cached_encrypted_media_path(homeserver_url, access_token, file, ext).await;
-        attachments.push(build_attachment(&content, path, thumbnail_for(&content, homeserver_url, access_token).await));
+        let path = cached_encrypted_media_path(account_id, homeserver_url, access_token, file, ext).await;
+        attachments.push(build_attachment(&content, path, thumbnail_for(account_id, &content, homeserver_url, access_token).await));
         (protocol::message_body(&content).0, false)
     } else if let Some(place) = protocol::location_of(&content) {
         // A place, as the one thing a chat client can honestly do with one:

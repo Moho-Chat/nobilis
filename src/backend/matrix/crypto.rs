@@ -30,6 +30,7 @@
 //!   devices - including the user's own other clients - without
 //!   cross-signing set up).
 
+use super::cryptostore::{self, Found, Stores};
 use super::http;
 use anyhow::{Context, Result};
 use js_int::UInt;
@@ -71,6 +72,8 @@ pub fn encryption_settings() -> EncryptionSettings {
 pub struct CryptoSession {
     pub machine: OlmMachine,
     outgoing_lock: AsyncMutex<()>,
+    /// The store's folder is not wiped while this is held.
+    _opened: crate::atrest::Opened,
 }
 
 /// Turns an account id (`matrix:@alice:example.org`) into a filesystem-safe
@@ -93,14 +96,7 @@ pub(super) fn sanitize_account_id(account_id: &str) -> String {
 /// the log, not a refusal to remove the account - the account is going either
 /// way, and refusing would leave the caller with half a removal.
 pub fn forget(data_dir: &Path, account_id: &str) {
-    let dir = data_dir.join("matrix-crypto").join(sanitize_account_id(account_id));
-    if !dir.exists() {
-        return;
-    }
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => tracing::info!("matrix crypto: removed the store at {}", dir.display()),
-        Err(e) => tracing::warn!("matrix crypto: could not remove {}: {e}", dir.display()),
-    }
+    Stores::of(data_dir, account_id).forget();
 }
 
 /// Whether opening the store failed because it holds a different device.
@@ -130,7 +126,7 @@ fn is_wrong_device(e: &impl std::fmt::Display) -> bool {
 ///
 /// Only that. A row this cannot make sense of is the library's to judge.
 fn drop_malformed_identities(store_dir: &Path) -> Result<Vec<String>> {
-    let path = store_dir.join("matrix-sdk-crypto.sqlite3");
+    let path = store_dir.join(cryptostore::DATABASE);
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -166,57 +162,113 @@ fn identity_is_malformed(data: &[u8]) -> bool {
 }
 
 impl CryptoSession {
-    /// Opens (or creates) this account's own crypto store directory under
-    /// `<data_dir>/matrix-crypto/<sanitized account id>/` - mirrors the
-    /// "each feature gets its own subdirectory" convention already
-    /// established by the Tor cache/state dirs and the Sneedchat avatar
-    /// cache. If the store already has Olm identity keys for this user/
-    /// device pair, those are reused (this is what makes device_id reuse
-    /// across restarts actually matter - see auth.rs's module doc).
+    /// Opens this account's crypto store, or makes one: see `cryptostore` for where it is and which is sealed. If the
+    /// store already has Olm identity keys for this user/device pair, those are reused (this is what makes device_id
+    /// reuse across restarts actually matter - see auth.rs's module doc).
     pub async fn open(data_dir: &Path, account_id: &str, user_id: &UserId, device_id: &DeviceId) -> Result<Self> {
-        let dir = data_dir.join("matrix-crypto").join(sanitize_account_id(account_id));
-        tokio::fs::create_dir_all(&dir).await.context("creating matrix crypto store directory")?;
+        let stores = Stores::of(data_dir, account_id);
+        let dir = match stores.find(device_id).await? {
+            Found::Sealed(dir) => dir,
+            Found::Unsealed(dir) => match Self::open_unsealed(&dir, user_id, device_id).await? {
+                Some(session) => return Ok(session),
+                // A store belonging to a different device, which happens whenever
+                // somebody signs in again: the homeserver mints a new device, and
+                // the store on disk still holds the old one's Olm identity. The
+                // SDK refuses to open it, and refuses again every minute for ever
+                // - so the account never syncs, never shows an invitation, never
+                // does anything, and says "connecting" while it fails.
+                //
+                // Its device keys are of no use any more: they belong to a device
+                // the server no longer knows. Its room keys are what old messages
+                // are read with, so those go into the new device's store.
+                None => {
+                    tracing::warn!("matrix crypto: the store belongs to a device that has been replaced; making a new one");
+                    match Self::build(&stores, user_id, device_id, None, None).await? {
+                        Some(dir) => dir,
+                        None => return Self::start_over_unsealed(&stores, user_id, device_id).await,
+                    }
+                }
+            },
+            Found::Nothing => match Self::build(&stores, user_id, device_id, None, None).await? {
+                Some(dir) => dir,
+                None => return Self::start_over_unsealed(&stores, user_id, device_id).await,
+            },
+        };
+
+        let opened = crate::atrest::Opened::new(&dir);
+        let vault = crate::vault::vault()?;
+        let store = SqliteCryptoStore::open_with_key(&dir, Some(&*cryptostore::key(&vault))).await.context("opening matrix crypto store")?;
+        stores.catch_up(&dir, &vault, &store).await;
+        let machine = OlmMachineBuilder::new(user_id, device_id).with_crypto_store(store).build().await.context("initializing OlmMachine")?;
+        stores.note_sealed(device_id);
+        if !stores.retire(&dir) {
+            // The connection before this one still has the old store open. It has been told to stop.
+            tokio::spawn(async move {
+                for _ in 0..60 {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    if stores.retire(&dir) {
+                        return;
+                    }
+                }
+            });
+        }
+        Ok(Self { machine, outgoing_lock: AsyncMutex::new(()), _opened: opened })
+    }
+
+    /// Opens a store from before stores were sealed. `None` when it is another device's.
+    async fn open_unsealed(dir: &Path, user_id: &UserId, device_id: &DeviceId) -> Result<Option<Self>> {
+        let opened = crate::atrest::Opened::new(dir);
         let dropped = {
-            let dir = dir.clone();
+            let dir = dir.to_path_buf();
             tokio::task::spawn_blocking(move || drop_malformed_identities(&dir)).await.context("checking the store's identities")?
         };
         let dropped = dropped.unwrap_or_else(|e| {
             tracing::warn!("matrix crypto: could not check the identities in {}: {e:#}", dir.display());
             Vec::new()
         });
-        let store = SqliteCryptoStore::open(&dir, None).await.context("opening matrix crypto store")?;
+        let store = SqliteCryptoStore::open(dir, None).await.context("opening matrix crypto store")?;
         let machine = match OlmMachineBuilder::new(user_id, device_id).with_crypto_store(store).build().await {
             Ok(machine) => machine,
-            // A store belonging to a different device, which happens whenever
-            // somebody signs in again: the homeserver mints a new device, and
-            // the store on disk still holds the old one's Olm identity. The
-            // SDK refuses to open it, and refuses again every minute for ever
-            // - so the account never syncs, never shows an invitation, never
-            // does anything, and says "connecting" while it fails.
-            //
-            // There is nothing in that store worth keeping. Its keys belong
-            // to a device the server no longer knows, so they cannot decrypt
-            // anything new and cannot be published. What the old device could
-            // read comes back from key backup, which is what backup is for.
-            Err(e) if is_wrong_device(&e) => {
-                tracing::warn!(
-                    "matrix crypto: the store at {} belongs to a device that has been replaced; starting a fresh one",
-                    dir.display()
-                );
-                forget(data_dir, account_id);
-                tokio::fs::create_dir_all(&dir).await.context("recreating matrix crypto store directory")?;
-                let store = SqliteCryptoStore::open(&dir, None).await.context("reopening matrix crypto store")?;
-                OlmMachineBuilder::new(user_id, device_id).with_crypto_store(store).build()
-                    .await
-                    .context("initializing OlmMachine on a fresh store")?
-            }
+            Err(e) if is_wrong_device(&e) => return Ok(None),
             Err(e) => return Err(e).context("initializing OlmMachine"),
         };
         if !dropped.is_empty() {
-            tracing::warn!("matrix crypto: removed the stored signing identity of {} - it held more than one key; asking the server again", dropped.join(", "));
+            tracing::warn!("matrix crypto: removed {} stored signing identity(ies) that held more than one key; asking the server again", dropped.len());
             machine.mark_all_tracked_users_as_dirty().await.context("asking for the removed identities again")?;
         }
-        Ok(Self { machine, outgoing_lock: AsyncMutex::new(()) })
+        Ok(Some(Self { machine, outgoing_lock: AsyncMutex::new(()), _opened: opened }))
+    }
+
+    /// Without a vault, where that is allowed: a new store as it was before #372.
+    async fn start_over_unsealed(stores: &Stores, user_id: &UserId, device_id: &DeviceId) -> Result<Self> {
+        stores.forget();
+        let dir = stores.unsealed();
+        tokio::fs::create_dir_all(&dir).await.context("creating matrix crypto store directory")?;
+        Self::open_unsealed(&dir, user_id, device_id).await?.context("initializing OlmMachine on a fresh store")
+    }
+
+    /// Makes this device's sealed store, around an Olm account made elsewhere if there is one.
+    async fn build(
+        stores: &Stores,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        account: Option<matrix_sdk_crypto::vodozemac::olm::Account>,
+        secrets: Option<&matrix_sdk_crypto::types::SecretsBundle>,
+    ) -> Result<Option<std::path::PathBuf>> {
+        stores
+            .build(device_id, |store| async move {
+                let machine = OlmMachineBuilder::new(user_id, device_id)
+                    .with_crypto_store(store)
+                    .with_custom_account(account)
+                    .build()
+                    .await
+                    .context("starting this device's encryption")?;
+                if let Some(secrets) = secrets {
+                    machine.store().import_secrets_bundle(secrets).await.context("importing the secrets the other device sent")?;
+                }
+                Ok(machine.identity_keys().ed25519.to_base64())
+            })
+            .await
     }
 
     /// Creates this account's crypto store around an Olm account made
@@ -232,7 +284,8 @@ impl CryptoSession {
     /// devices already verified, rather than needing a separate signature.
     ///
     /// Anything already on disk for this account belonged to an earlier
-    /// device and is cleared: a fresh device starts from a fresh store.
+    /// device. It is left as it is, and in use, until the account is saved as
+    /// this device: `open` turns to the store made here then.
     pub async fn create_with_account(
         data_dir: &Path,
         account_id: &str,
@@ -241,15 +294,20 @@ impl CryptoSession {
         account: matrix_sdk_crypto::vodozemac::olm::Account,
         secrets: Option<&matrix_sdk_crypto::types::SecretsBundle>,
     ) -> Result<()> {
-        forget(data_dir, account_id);
-        let dir = data_dir.join("matrix-crypto").join(sanitize_account_id(account_id));
-        tokio::fs::create_dir_all(&dir).await.context("creating matrix crypto store directory")?;
-        let store = SqliteCryptoStore::open(&dir, None).await.context("opening matrix crypto store")?;
-        let machine = OlmMachineBuilder::new(user_id, device_id).with_crypto_store(store).with_custom_account(Some(account)).build()
-            .await
-            .context("initializing OlmMachine with the QR sign-in's account")?;
-        if let Some(secrets) = secrets {
-            machine.store().import_secrets_bundle(secrets).await.context("importing the secrets the other device sent")?;
+        let stores = Stores::of(data_dir, account_id);
+        // Without a vault (never on Windows) it can only be the account's one unsealed store.
+        let pickle = account.pickle();
+        if Self::build(&stores, user_id, device_id, Some(account), secrets).await?.is_none() {
+            stores.forget();
+            let dir = stores.unsealed();
+            tokio::fs::create_dir_all(&dir).await.context("creating matrix crypto store directory")?;
+            let store = SqliteCryptoStore::open(&dir, None).await.context("opening matrix crypto store")?;
+            let machine = OlmMachineBuilder::new(user_id, device_id).with_crypto_store(store).with_custom_account(Some(pickle.into())).build()
+                .await
+                .context("initializing OlmMachine with the QR sign-in's account")?;
+            if let Some(secrets) = secrets {
+                machine.store().import_secrets_bundle(secrets).await.context("importing the secrets the other device sent")?;
+            }
         }
         Ok(())
     }

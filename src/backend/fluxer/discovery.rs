@@ -4,6 +4,7 @@
 //! Fluxer asks a client never to build an address from the instance's own name or to write a host down: every address
 //! comes from this document. An account therefore keeps only its instance's origin, and reads this again on each start.
 
+use crate::net::body::Bounded as _;
 use serde_json::Value;
 
 /// The official instance.
@@ -146,7 +147,7 @@ pub async fn fetch(route_key: &str, origin: &str) -> anyhow::Result<Instance> {
     if !response.status().is_success() {
         anyhow::bail!("{origin} did not answer like a Fluxer instance ({})", response.status());
     }
-    let doc: Value = response.json().await.map_err(|_| anyhow::anyhow!("{origin} did not answer like a Fluxer instance"))?;
+    let doc: Value = response.read_json().await.map_err(|_| anyhow::anyhow!("{origin} did not answer like a Fluxer instance"))?;
     Instance::from_document(origin, &doc).ok_or_else(|| anyhow::anyhow!("{origin} did not say where its API and gateway are"))
 }
 

@@ -7,6 +7,7 @@
 //! minutes: Slack sends nothing when somebody is added to a workspace they are not connected to. Slack takes an email as
 //! confirmed for about an hour; after that a workspace joined elsewhere is found by signing in again.
 
+use crate::net::body::Bounded as _;
 use super::api::{Api, ApiError};
 use crate::accounts::SlackAccountConfig;
 use crate::state::AppState;
@@ -127,7 +128,7 @@ async fn page(account_id: &str, jar: &mut Jar, url: &str) -> Result<String> {
         let next = answer.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).filter(|_| answer.status().is_redirection()).and_then(|l| answer.url().join(l).ok());
         match next {
             Some(n) => url = n.to_string(),
-            None => return answer.text().await.map_err(|e| anyhow!("{}", e.without_url())),
+            None => return answer.read_text().await.map_err(|e| anyhow!("{}", e)),
         }
     }
     Err(anyhow!("too many redirects"))
@@ -139,7 +140,7 @@ async fn find(account_id: &str, jar: &mut Jar) -> Result<Option<HashMap<String, 
     let http = router.client_if("slack-pages", router.routed(account_id), |b| b.user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(60)).redirect(reqwest::redirect::Policy::none()));
     let answer = http.post("https://slack.com/api/signin.findWorkspaces").header(reqwest::header::COOKIE, jar.header()).form(&[("_x_reason", "fetchGetStartedTeams")]).send().await?;
     jar.take_in(&answer);
-    let answer: Value = answer.json().await?;
+    let answer: Value = answer.read_json().await?;
     if answer["ok"].as_bool() == Some(true) {
         return Ok(Some(joined(&answer)));
     }
@@ -207,7 +208,8 @@ async fn sync(state: &AppState, config: &SlackAccountConfig) -> Result<()> {
     let mut changed = false;
     for (team, w) in open["teams"].as_object().into_iter().flatten() {
         let (Some(token), true) = (w["token"].as_str(), (renewed || !has(team)) && !left(team)) else { continue };
-        let saved = super::login::add(state, token, &cookie, "", w["url"].as_str(), config.use_tor).await?;
+        let route = crate::net::route::SignInRoute::capture("slack-workspace", config.use_tor, config.use_tor);
+        let saved = super::login::add(state, token, &cookie, "", w["url"].as_str(), &route).await?;
         let jar = if config.jar.is_empty() { String::new() } else { jar.header() };
         state.accounts.mutate_slack(&saved.account_id(), |a| {
             a.jar = jar;

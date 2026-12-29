@@ -4,6 +4,7 @@
 //! catching up one that was open before the connection dropped, and jumping
 //! to a message somebody went looking for.
 
+use crate::net::body::Bounded as _;
 use super::*;
 
 /// Holds a conversation's place in the queue of history fetches, and gives it
@@ -83,7 +84,7 @@ pub async fn backfill_channel_history(state: &AppState, token: &str, user_id: &s
         // treating as an error, just leaves that buffer without backfill.
         return;
     }
-    let messages: Vec<Value> = match resp.json().await {
+    let messages: Vec<Value> = match resp.read_json().await {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!("discord: parsing history for {buffer_id}: {e}");
@@ -127,7 +128,7 @@ pub async fn refill_history(state: &AppState, buffer_id: &str, limit: u32) -> Re
     if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         // Honour Discord's own pacing rather than guessing at a backoff.
         let wait = resp
-            .json::<Value>()
+            .read_json::<Value>()
             .await
             .ok()
             .and_then(|v| v["retry_after"].as_f64())
@@ -139,7 +140,7 @@ pub async fn refill_history(state: &AppState, buffer_id: &str, limit: u32) -> Re
         // sweep across every buffer, not a failure worth stopping for.
         bail!("Discord refused the request ({})", resp.status());
     }
-    let messages: Vec<Value> = resp.json().await.context("parsing re-read history")?;
+    let messages: Vec<Value> = resp.read_json().await.context("parsing re-read history")?;
 
     let ids: Vec<&str> = messages.iter().filter_map(|m| m["id"].as_str()).collect();
     let known = state.store.existing_msg_ids(buffer_id, &ids)?;
@@ -315,7 +316,7 @@ pub async fn catch_up_channel(
             .await
             .context("fetching missed messages")?;
         if resp.status().is_success() {
-            let messages: Vec<Value> = resp.json().await.context("parsing missed messages")?;
+            let messages: Vec<Value> = resp.read_json().await.context("parsing missed messages")?;
             if !messages.is_empty() {
                 tracing::info!("discord: {} message(s) missed in {buffer_id}", messages.len());
             }
@@ -366,7 +367,7 @@ pub async fn extend_history(state: &AppState, token: &str, user_id: &str, own_di
             .await
             .context("fetching more history")?;
         if resp.status().is_success() {
-            let messages: Vec<Value> = resp.json().await.context("parsing more history")?;
+            let messages: Vec<Value> = resp.read_json().await.context("parsing more history")?;
             asked(|a| a.older_answered(buffer_id, messages.len(), 50));
             store_history_messages(state, buffer_id, &messages, user_id, own_display_name);
         } else {
@@ -404,10 +405,10 @@ pub async fn load_newer(state: &AppState, account_id: &str, buffer_id: &str, mes
         .context("reading the rest of the channel")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "reading the rest of the channel"));
     }
-    let messages: Vec<Value> = resp.json().await.context("reading the rest of the channel")?;
+    let messages: Vec<Value> = resp.read_json().await.context("reading the rest of the channel")?;
     store_history_messages(state, buffer_id, &messages, &cfg.user_id, cfg.display_name.as_deref());
     Ok(messages.len())
 }
@@ -424,10 +425,10 @@ pub async fn load_context(state: &AppState, account_id: &str, buffer_id: &str, m
         .context("reading that part of the channel")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.read_text().await.unwrap_or_default();
         bail!("{}", discord_error_text(status, &text, "reading that part of the channel"));
     }
-    let messages: Vec<Value> = resp.json().await.context("reading that part of the channel")?;
+    let messages: Vec<Value> = resp.read_json().await.context("reading that part of the channel")?;
     store_history_messages(state, buffer_id, &messages, &cfg.user_id, cfg.display_name.as_deref());
 
     messages
