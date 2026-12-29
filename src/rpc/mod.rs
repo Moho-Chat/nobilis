@@ -14,10 +14,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// daemon and lives entirely in `crate::ipc` - a Unix domain socket in a
 /// private directory, or a named pipe, depending. Nothing below this line
 /// knows or cares which.
-pub async fn start(state: AppState, socket_path: PathBuf) -> Result<()> {
+pub async fn start(state: AppState, data_dir: PathBuf, socket_path: PathBuf) -> Result<()> {
     let mut listener = crate::ipc::listen(&socket_path)
         .await
         .with_context(|| format!("listening on {}", socket_path.display()))?;
+    crate::ipc::introduce(&data_dir, &socket_path).context("saying where this daemon listens")?;
     tracing::info!("listening on {}", socket_path.display());
 
     let mut next_client_id = 1u64;

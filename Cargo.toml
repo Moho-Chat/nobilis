@@ -198,7 +198,7 @@ libc = "0.2"
 
 # DPAPI, which wraps the at-rest vault key on Windows (src/vault.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Threading"] }
 
 [patch.crates-io]
 # DAVE (Discord voice): davey, newest 0.2.0 included, still asks for openmls 0.8 / openmls_rust_crypto 0.5, whose hpke-rs 0.6

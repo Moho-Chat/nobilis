@@ -534,6 +534,12 @@ pub async fn dispatch_for_client(
             _ => (None, Some("sneedchatRestore requires a Sneedchat \"bufferId\" and \"messageId\"".to_string())),
         },
 
+        // Whose daemon this is, for a frontend that found it by a name anybody could have taken (Windows; see ipc.rs).
+        "proveOwner" => match crate::ipc::prove(p_str_opt(params, "nonce").unwrap_or_default()) {
+            Ok(proof) => (Some(proof), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        },
+
         // Stop the daemon cleanly. A client that adopted an already-running
         // nobilis has no child process to signal, so this is the only way it
         // can stop one it did not spawn. Returns before the exit actually

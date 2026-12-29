@@ -533,8 +533,8 @@ async fn run() -> Result<()> {
     let rpc_state = state.clone();
 
     let shutdown_rpc = state.shutdown.clone();
-    tokio::select! {
-        result = rpc::start(rpc_state, socket_path) => result,
+    let ended = tokio::select! {
+        result = rpc::start(rpc_state, opts.data_dir, socket_path) => result,
         // Either route - a signal, or a client asking over the socket -
         // takes the same clean exit below.
         _ = shutdown_signal() => {
@@ -558,7 +558,9 @@ async fn run() -> Result<()> {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             Ok(())
         }
-    }
+    };
+    ipc::part();
+    ended
 }
 
 /// Moves on-demand Kick and Twitch channels back to idle once an hour has
