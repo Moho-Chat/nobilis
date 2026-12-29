@@ -28,6 +28,22 @@ fn kick_credential(state: &AppState, account_id: &str) -> std::result::Result<(r
     Ok((http, token))
 }
 
+/// The account and server a server's settings are about: its rail entry, `groupId` ("<account>|guild:<server>", and
+/// "<account>|server:<server>" on Stoat).
+///
+/// Not a conversation in it. Conversations are called after their channel and their server, so renaming either from
+/// that very window takes away the conversation it asked by. An older window still names one, `bufferId`.
+pub(crate) fn server_asked_about(state: &AppState, params: &Value) -> Option<(String, String)> {
+    let of = |group: &str| {
+        let (account, server) = group.split_once(if group.starts_with("stoat:") { "|server:" } else { "|guild:" })?;
+        (!account.is_empty() && !server.is_empty()).then(|| (account.to_string(), server.to_string()))
+    };
+    match p_str_opt(params, "groupId") {
+        Some(group) => of(group),
+        None => of(state.runtime.get_buffer(p_str_opt(params, "bufferId")?)?.group_id.as_deref()?),
+    }
+}
+
 /// Stops somebody's messages arriving, on whichever service they are on.
 ///
 /// One place rather than two, because the menu entry and the typed command
@@ -3098,13 +3114,10 @@ pub async fn dispatch_for_client(
 
         // Looking after a Discord server (backend/discord/manage.rs): one call per user gesture, with the action to run.
         "discordManage" => {
-            let Some(buffer_id) = p_str_opt(params, "bufferId") else {
-                return (None, Some("discordManage requires \"bufferId\"".to_string()));
+            let Some((account_id, server)) = server_asked_about(state, params).filter(|(account, _)| account.starts_with("discord:")) else {
+                return (None, Some("discordManage requires a server's \"groupId\"".to_string()));
             };
-            let Some(buffer) = state.runtime.get_buffer(buffer_id).filter(|b| b.account_id.starts_with("discord:")) else {
-                return (None, Some("discordManage requires a Discord \"bufferId\"".to_string()));
-            };
-            match backend::discord::manage::run(state, &buffer.account_id, buffer_id, p_str(params, "action", ""), params).await {
+            match backend::discord::manage::run(state, &account_id, &server, p_str(params, "action", ""), params).await {
                 Ok(answer) => (Some(answer), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -6406,7 +6419,7 @@ pub async fn dispatch_for_client(
         }
 
         // Fluxer's guild settings and moderation answer to the same calls, in the same shapes (backend/fluxer/manage.rs).
-        "stoatManage" | "getStoatPowers" | "moderateStoatMember" | "setStoatMemberRole" | "createStoatInvite" if p_str_opt(params, "bufferId").is_some_and(|b| b.starts_with("fluxer:")) => {
+        "getStoatPowers" | "moderateStoatMember" | "setStoatMemberRole" | "createStoatInvite" if p_str_opt(params, "bufferId").is_some_and(|b| b.starts_with("fluxer:")) => {
             let Some(buffer) = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)) else {
                 return (None, Some(format!("{method} requires a known \"bufferId\"")));
             };
@@ -6415,12 +6428,6 @@ pub async fn dispatch_for_client(
             };
             let user = p_str_opt(params, "userId").unwrap_or("");
             let done = match method {
-                "stoatManage" => {
-                    return match backend::fluxer::manage::run(&handle, &buffer, p_str(params, "action", ""), params).await {
-                        Ok(answer) => (Some(answer), None),
-                        Err(e) => (None, Some(format!("{e:#}"))),
-                    }
-                }
                 "getStoatPowers" => return (Some(backend::fluxer::moderation::powers(&handle, &buffer)), None),
                 "createStoatInvite" => {
                     return match backend::fluxer::moderation::invite(&handle, &buffer).await {
@@ -6437,15 +6444,24 @@ pub async fn dispatch_for_client(
             }
         }
 
-        // Looking after the Stoat server a conversation is in (backend/stoat/manage.rs): one call, with the action to run.
+        // Looking after a Stoat server or a Fluxer community (each one's `manage.rs`): one call, with the action to run.
         "stoatManage" => {
-            let Some(buffer) = p_str_opt(params, "bufferId").and_then(|b| state.runtime.get_buffer(b)).filter(|b| b.account_id.starts_with("stoat:")) else {
-                return (None, Some("stoatManage requires a Stoat \"bufferId\"".to_string()));
+            let Some((account_id, server)) = server_asked_about(state, params) else {
+                return (None, Some("stoatManage requires a server's \"groupId\"".to_string()));
             };
-            let Some(handle) = state.runtime.stoat_handle(&buffer.account_id) else {
-                return (None, Some("that Stoat account is not connected".to_string()));
+            let action = p_str(params, "action", "");
+            let done = if account_id.starts_with("fluxer:") {
+                let Some(handle) = state.runtime.fluxer_handle(&account_id) else {
+                    return (None, Some("that Fluxer account is not connected".to_string()));
+                };
+                backend::fluxer::manage::run(&handle, &server, action, params).await
+            } else {
+                let Some(handle) = state.runtime.stoat_handle(&account_id) else {
+                    return (None, Some("that Stoat account is not connected".to_string()));
+                };
+                backend::stoat::manage::run(&handle, &server, action, params).await
             };
-            match backend::stoat::manage::run(&handle, &buffer, p_str(params, "action", ""), params).await {
+            match done {
                 Ok(answer) => (Some(answer), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }

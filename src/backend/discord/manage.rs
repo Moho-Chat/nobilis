@@ -1326,15 +1326,18 @@ pub(crate) async fn run_ctx(ctx: &ManageCtx<'_>, action: &str, p: &Value) -> Res
     }
 }
 
-/// Runs one server management action against Discord's REST API for the server `buffer_id` belongs to.
-pub async fn run(state: &AppState, account_id: &str, buffer_id: &str, action: &str, p: &Value) -> Result<Value> {
+/// Runs one server management action against Discord's REST API for the server `guild_id`.
+pub async fn run(state: &AppState, account_id: &str, guild_id: &str, action: &str, p: &Value) -> Result<Value> {
+    // It goes into the address of the request.
+    if !is_snowflake(guild_id) {
+        bail!("that is not a Discord server");
+    }
     let cfg = state.accounts.get_discord(account_id).context("account not connected")?;
-    let guild_id = state.runtime.get_discord_guild(buffer_id).context("that conversation is not in a server")?;
     let ctx = ManageCtx {
         account_id,
         user_id: &cfg.user_id,
         token: &cfg.token,
-        guild_id: &guild_id,
+        guild_id,
         base: API_BASE,
         client: http_client_for(&cfg.token),
         runtime: &state.runtime,
@@ -1347,6 +1350,44 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_server_is_still_found_after_its_channel_and_itself_are_renamed() {
+        use crate::rpc::methods::{dispatch, server_asked_about};
+        let state = crate::backend::kick::testkit::simulated_daemon("server-asked-about");
+        let (account, group) = ("discord:7", "discord:7|guild:42");
+        let named = |name: &str| {
+            let b = state.runtime.ensure_buffer(&state, account, name, "channel");
+            state.runtime.set_buffer_group(&state, &b.id, group);
+            b.id
+        };
+        let found = Some((account.to_string(), "42".to_string()));
+        let old = named("Harbour/#general");
+        // An older window asks by a conversation in the server.
+        assert_eq!(server_asked_about(&state, &json!({ "bufferId": old })), found);
+
+        // As the gateway renames: the old conversation goes, and only then is there one by the new name.
+        state.runtime.remove_buffer(&state, &old);
+        assert_eq!(server_asked_about(&state, &json!({ "bufferId": old })), None);
+        assert_eq!(server_asked_about(&state, &json!({ "groupId": group })), found);
+        named("Harbour FM/#lobby");
+        assert_eq!(server_asked_about(&state, &json!({ "groupId": group })), found);
+
+        // Stoat's rail entries are written another way.
+        let stoat = crate::backend::stoat::events::rail_id("stoat:7", "SRV");
+        assert_eq!(server_asked_about(&state, &json!({ "groupId": stoat })), Some(("stoat:7".to_string(), "SRV".to_string())));
+
+        // It is the account that is missing here, and not the server's name.
+        let ask = |p: Value| {
+            let state = state.clone();
+            async move { dispatch(&state, "discordManage", &p, &Default::default()).await.1.unwrap_or_default() }
+        };
+        assert_eq!(ask(json!({ "groupId": group, "action": "overview" })).await, "account not connected");
+        for wrong in ["discord:7|guild:", "discord:7|guild:../users", "discord:7", "stoat:7|guild:42", ""] {
+            let said = ask(json!({ "groupId": wrong, "action": "overview" })).await;
+            assert!(said.contains("groupId") || said.contains("not a Discord server"), "{wrong}: {said}");
+        }
+    }
 
     #[test]
     fn permissions_table_has_unique_keys_and_bits_and_preserves_unnamed_bits() {

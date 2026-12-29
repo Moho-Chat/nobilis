@@ -11,7 +11,6 @@
 use super::messages;
 use super::world::{self, Server};
 use super::{media, Handle};
-use crate::model::Buffer;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
@@ -85,10 +84,8 @@ fn names_in(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
 }
 
-fn server_of(handle: &Handle, buffer: &Buffer) -> Result<Server> {
-    let channel = buffer.remote_id.as_deref().ok_or_else(|| anyhow!("this is not a Stoat conversation"))?;
-    let world = handle.world.lock().unwrap_or_else(|e| e.into_inner());
-    world.channels.get(channel).and_then(|c| c.server.as_ref()).and_then(|s| world.servers.get(s)).cloned().ok_or_else(|| anyhow!("this conversation is not in a server"))
+fn server_of(handle: &Handle, server_id: &str) -> Result<Server> {
+    handle.world.lock().unwrap_or_else(|e| e.into_inner()).servers.get(server_id).cloned().ok_or_else(|| anyhow!("this account is not in that server"))
 }
 
 fn fail(e: super::api::ApiError) -> anyhow::Error {
@@ -111,8 +108,8 @@ fn powers(handle: &Handle, server: &Server) -> Value {
 }
 
 /// Everything the settings window shows about the server a conversation is in.
-pub async fn overview(handle: &Handle, buffer: &Buffer) -> Result<Value> {
-    let server = server_of(handle, buffer)?;
+pub async fn overview(handle: &Handle, server_id: &str) -> Result<Value> {
+    let server = server_of(handle, server_id)?;
     let fresh = handle.api.get(&format!("/servers/{}", server.id), &[("include_channels", "true".to_string())]).await.map_err(fail)?;
     let categories = if fresh["categories"].is_array() { fresh["categories"].clone() } else { json!([]) };
     let category_of = |channel: &str| categories.as_array().into_iter().flatten().find(|c| c["channels"].as_array().is_some_and(|l| l.iter().any(|x| x.as_str() == Some(channel)))).and_then(|c| c["id"].as_str().map(str::to_string));
@@ -154,8 +151,8 @@ pub async fn overview(handle: &Handle, buffer: &Buffer) -> Result<Value> {
 }
 
 /// Changes the server's name or description, or its picture (`icon` a file; empty takes it off).
-pub async fn edit_server(handle: &Handle, buffer: &Buffer, name: Option<&str>, description: Option<&str>, icon: Option<&str>) -> Result<()> {
-    let server = server_of(handle, buffer)?;
+pub async fn edit_server(handle: &Handle, server_id: &str, name: Option<&str>, description: Option<&str>, icon: Option<&str>) -> Result<()> {
+    let server = server_of(handle, server_id)?;
     let mut body = json!({});
     let mut remove: Vec<&str> = Vec::new();
     if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
@@ -185,8 +182,8 @@ pub async fn edit_server(handle: &Handle, buffer: &Buffer, name: Option<&str>, d
 }
 
 /// Makes a channel, text or voice, at the end of the server's list.
-pub async fn create_channel(handle: &Handle, buffer: &Buffer, name: &str, voice: bool) -> Result<()> {
-    let server = server_of(handle, buffer)?;
+pub async fn create_channel(handle: &Handle, server_id: &str, name: &str, voice: bool) -> Result<()> {
+    let server = server_of(handle, server_id)?;
     if server.channels.len() >= handle.instance.server_channels {
         bail!("A server may have at most {} channels on this instance, and this one has {}", handle.instance.server_channels, server.channels.len());
     }
@@ -228,8 +225,8 @@ pub async fn delete_channel(handle: &Handle, channel: &str) -> Result<()> {
 }
 
 /// Sets the headings and which channels sit under each, whole.
-pub async fn set_categories(handle: &Handle, buffer: &Buffer, categories: &Value) -> Result<()> {
-    let server = server_of(handle, buffer)?;
+pub async fn set_categories(handle: &Handle, server_id: &str, categories: &Value) -> Result<()> {
+    let server = server_of(handle, server_id)?;
     let list: Vec<Value> = categories
         .as_array()
         .ok_or_else(|| anyhow!("the headings must be a list"))?
@@ -242,8 +239,8 @@ pub async fn set_categories(handle: &Handle, buffer: &Buffer, categories: &Value
     handle.api.patch(&format!("/servers/{}", server.id), &json!({ "categories": list })).await.map(|_| ()).map_err(fail)
 }
 
-pub async fn create_role(handle: &Handle, buffer: &Buffer, name: &str) -> Result<()> {
-    let server = server_of(handle, buffer)?;
+pub async fn create_role(handle: &Handle, server_id: &str, name: &str) -> Result<()> {
+    let server = server_of(handle, server_id)?;
     if server.roles.len() >= handle.instance.server_roles {
         bail!("A server may have at most {} roles on this instance, and this one has {}", handle.instance.server_roles, server.roles.len());
     }
@@ -251,8 +248,8 @@ pub async fn create_role(handle: &Handle, buffer: &Buffer, name: &str) -> Result
 }
 
 /// Changes a role's name, colour (empty takes it off) or whether it is listed apart.
-pub async fn edit_role(handle: &Handle, buffer: &Buffer, role: &str, name: Option<&str>, colour: Option<&str>, hoist: Option<bool>) -> Result<()> {
-    let server = server_of(handle, buffer)?;
+pub async fn edit_role(handle: &Handle, server_id: &str, role: &str, name: Option<&str>, colour: Option<&str>, hoist: Option<bool>) -> Result<()> {
+    let server = server_of(handle, server_id)?;
     let mut body = json!({});
     if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
         body["name"] = json!(name);
@@ -268,20 +265,20 @@ pub async fn edit_role(handle: &Handle, buffer: &Buffer, role: &str, name: Optio
     handle.api.patch(&format!("/servers/{}/roles/{role}", server.id), &body).await.map(|_| ()).map_err(fail)
 }
 
-pub async fn delete_role(handle: &Handle, buffer: &Buffer, role: &str) -> Result<()> {
-    let server = server_of(handle, buffer)?;
+pub async fn delete_role(handle: &Handle, server_id: &str, role: &str) -> Result<()> {
+    let server = server_of(handle, server_id)?;
     handle.api.delete(&format!("/servers/{}/roles/{role}", server.id)).await.map(|_| ()).map_err(fail)
 }
 
 /// Puts the roles in this order, the most powerful first.
-pub async fn reorder_roles(handle: &Handle, buffer: &Buffer, order: &[String]) -> Result<()> {
-    let server = server_of(handle, buffer)?;
+pub async fn reorder_roles(handle: &Handle, server_id: &str, order: &[String]) -> Result<()> {
+    let server = server_of(handle, server_id)?;
     handle.api.patch(&format!("/servers/{}/roles/ranks", server.id), &json!({ "ranks": order })).await.map(|_| ()).map_err(fail)
 }
 
 /// What a role allows and denies server-wide; with no role, what everybody is allowed.
-pub async fn set_role_permissions(handle: &Handle, buffer: &Buffer, role: Option<&str>, allow: &[String], deny: &[String]) -> Result<()> {
-    let server = server_of(handle, buffer)?;
+pub async fn set_role_permissions(handle: &Handle, server_id: &str, role: Option<&str>, allow: &[String], deny: &[String]) -> Result<()> {
+    let server = server_of(handle, server_id)?;
     let now = handle.api.get(&format!("/servers/{}", server.id), &[]).await.map_err(fail)?;
     match role {
         Some(role) => handle.api.put(&format!("/servers/{}/permissions/{role}", server.id), Some(&json!({ "permissions": override_over(&now["roles"][role]["permissions"], allow, deny)? }))).await,
@@ -345,8 +342,8 @@ pub fn describe(world: &world::World, entry: &Value) -> String {
 }
 
 /// What the server's moderators did, newest first: each as a line and when.
-pub async fn audit_log(handle: &Handle, buffer: &Buffer, before: Option<&str>) -> Result<Value> {
-    let server = server_of(handle, buffer)?;
+pub async fn audit_log(handle: &Handle, server_id: &str, before: Option<&str>) -> Result<Value> {
+    let server = server_of(handle, server_id)?;
     let mut query = vec![("limit", "50".to_string())];
     if let Some(b) = before.filter(|b| b.len() == 26) {
         query.push(("before", b.to_string()));
@@ -396,23 +393,23 @@ pub async fn delete_webhook(handle: &Handle, id: &str, token: Option<&str>) -> R
 }
 
 /// Runs one action of the settings window; answers what it shows afterwards.
-pub async fn run(handle: &Handle, buffer: &Buffer, action: &str, p: &Value) -> Result<Value> {
+pub async fn run(handle: &Handle, server_id: &str, action: &str, p: &Value) -> Result<Value> {
     let text = |k: &str| p[k].as_str();
     let id = |k: &str| text(k).filter(|v| !v.is_empty()).ok_or_else(|| anyhow!("{action} needs \"{k}\""));
     match action {
-        "overview" => return overview(handle, buffer).await,
-        "auditLog" => return audit_log(handle, buffer, text("before")).await,
+        "overview" => return overview(handle, server_id).await,
+        "auditLog" => return audit_log(handle, server_id, text("before")).await,
         "webhooks" => return webhooks(handle, id("channelId")?).await,
-        "editServer" => edit_server(handle, buffer, text("name"), text("description"), text("icon")).await?,
-        "createChannel" => create_channel(handle, buffer, text("name").unwrap_or(""), p["voice"].as_bool().unwrap_or(false)).await?,
+        "editServer" => edit_server(handle, server_id, text("name"), text("description"), text("icon")).await?,
+        "createChannel" => create_channel(handle, server_id, text("name").unwrap_or(""), p["voice"].as_bool().unwrap_or(false)).await?,
         "editChannel" => edit_channel(handle, id("channelId")?, text("name"), text("description"), p["nsfw"].as_bool(), p["slowmode"].as_u64()).await?,
         "deleteChannel" => delete_channel(handle, id("channelId")?).await?,
-        "setCategories" => set_categories(handle, buffer, &p["categories"]).await?,
-        "createRole" => create_role(handle, buffer, text("name").unwrap_or("")).await?,
-        "editRole" => edit_role(handle, buffer, id("roleId")?, text("name"), text("colour"), p["hoist"].as_bool()).await?,
-        "deleteRole" => delete_role(handle, buffer, id("roleId")?).await?,
-        "reorderRoles" => reorder_roles(handle, buffer, &names_in(&p["order"])).await?,
-        "setRolePermissions" => set_role_permissions(handle, buffer, text("roleId").filter(|r| !r.is_empty()), &names_in(&p["allow"]), &names_in(&p["deny"])).await?,
+        "setCategories" => set_categories(handle, server_id, &p["categories"]).await?,
+        "createRole" => create_role(handle, server_id, text("name").unwrap_or("")).await?,
+        "editRole" => edit_role(handle, server_id, id("roleId")?, text("name"), text("colour"), p["hoist"].as_bool()).await?,
+        "deleteRole" => delete_role(handle, server_id, id("roleId")?).await?,
+        "reorderRoles" => reorder_roles(handle, server_id, &names_in(&p["order"])).await?,
+        "setRolePermissions" => set_role_permissions(handle, server_id, text("roleId").filter(|r| !r.is_empty()), &names_in(&p["allow"]), &names_in(&p["deny"])).await?,
         "setChannelPermissions" => set_channel_permissions(handle, id("channelId")?, text("roleId").filter(|r| !r.is_empty()), &names_in(&p["allow"]), &names_in(&p["deny"])).await?,
         "createWebhook" => create_webhook(handle, id("channelId")?, text("name").unwrap_or("")).await?,
         "deleteWebhook" => delete_webhook(handle, id("webhookId")?, text("token")).await?,
