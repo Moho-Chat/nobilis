@@ -543,11 +543,42 @@ pub(super) async fn http_client_post_bytes(url: &str, access_token: &str, conten
 /// picture or a video: a file cached as plaintext before keys were recorded
 /// looks exactly like this, and its ciphertext written back would turn a
 /// missing picture into a broken one.
+/// Resolves which Matrix account may re-fetch a cached file (D19).
+///
+/// - When `account_hint` is supplied, uses ONLY that account (never falls back
+///   to another Matrix identity) and refuses if it is disconnected.
+/// - When `account_hint` is omitted, uses the sole connected Matrix account if
+///   exactly one exists; refuses when disconnected or ambiguous across multiple
+///   connected Matrix accounts.
+fn resolve_restore_account(state: &AppState, account_hint: Option<&str>) -> Result<crate::accounts::MatrixAccountConfig> {
+    if let Some(id) = account_hint {
+        if state.accounts.is_disconnected(id) {
+            anyhow::bail!("that Matrix account is disconnected");
+        }
+        let account = state
+            .accounts
+            .get_matrix(id)
+            .context("that Matrix account was not found")?;
+        if account.access_token.is_empty() {
+            anyhow::bail!("that Matrix account has no session token");
+        }
+        return Ok(account);
+    }
+    let mut connected: Vec<_> = state
+        .accounts
+        .all_matrix()
+        .into_iter()
+        .filter(|a| !a.access_token.is_empty() && !state.accounts.is_disconnected(&a.account_id()))
+        .collect();
+    match connected.len() {
+        0 => anyhow::bail!("no connected Matrix account to fetch it with"),
+        1 => Ok(connected.remove(0)),
+        _ => anyhow::bail!("cannot restore cached Matrix media without knowing which account owns it"),
+    }
+}
+
 pub(crate) async fn restore_cached(state: &AppState, path: &std::path::Path, account_hint: Option<&str>) -> Result<std::path::PathBuf> {
-    let account = account_hint
-        .and_then(|a| state.accounts.get_matrix(a))
-        .or_else(|| state.accounts.all_matrix().into_iter().find(|a| !a.access_token.is_empty()))
-        .context("no Matrix account to fetch it with")?;
+    let account = resolve_restore_account(state, account_hint)?;
     let (base, token) = (account.homeserver_url.as_str(), account.access_token.as_str());
     let name = path.file_name().and_then(|n| n.to_str()).context("not a cached file")?;
 
@@ -814,5 +845,42 @@ mod voice_tests {
         assert_eq!(media_msgtype_and_mime("ogg"), ("m.audio", "audio/ogg"));
         assert_eq!(media_msgtype_and_mime("mp3"), ("m.audio", "audio/mpeg"));
         assert_eq!(media_msgtype_and_mime("wav"), ("m.audio", "audio/wav"));
+    }
+
+    #[test]
+    fn restore_cached_never_falls_back_to_another_or_disconnected_matrix_account() {
+        use super::resolve_restore_account;
+        let state = crate::backend::kick::testkit::simulated_daemon("matrix-restore-d19");
+        let a1 = crate::accounts::MatrixAccountConfig {
+            user_id: "@one:example.org".into(),
+            homeserver_url: "https://one.example.org".into(),
+            access_token: "tok-one".into(),
+            ..Default::default()
+        };
+        let a2 = crate::accounts::MatrixAccountConfig {
+            user_id: "@two:example.org".into(),
+            homeserver_url: "https://two.example.org".into(),
+            access_token: "tok-two".into(),
+            use_tor: true,
+            ..Default::default()
+        };
+        state.accounts.add_matrix(a1.clone()).unwrap();
+        state.accounts.add_matrix(a2.clone()).unwrap();
+
+        // Explicit account returns only that account.
+        assert_eq!(resolve_restore_account(&state, Some(&a1.account_id())).unwrap().user_id, "@one:example.org");
+        // Missing explicit account refuses rather than falling back to another account.
+        assert!(resolve_restore_account(&state, Some("matrix:@gone:example.org")).is_err());
+        // Ambiguous without hint refuses when two connected Matrix accounts exist.
+        assert!(resolve_restore_account(&state, None).is_err());
+
+        // Disconnecting a2: explicit a2 refuses, and None now unambiguously picks a1.
+        state.accounts.set_disconnected(&a2.account_id(), true).unwrap();
+        assert!(resolve_restore_account(&state, Some(&a2.account_id())).is_err());
+        assert_eq!(resolve_restore_account(&state, None).unwrap().user_id, "@one:example.org");
+
+        // Disconnecting a1 too: None refuses rather than using a disconnected account.
+        state.accounts.set_disconnected(&a1.account_id(), true).unwrap();
+        assert!(resolve_restore_account(&state, None).is_err());
     }
 }

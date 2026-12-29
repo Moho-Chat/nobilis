@@ -2523,11 +2523,15 @@ pub async fn dispatch(
             (Some(serde_json::json!({ "ok": true, "applied": applied })), None)
         }
 
-        // GIFs to browse: what is trending, or what matches a search. Found
-        // through a Discord account, and sent anywhere.
+        // GIFs to browse: what is trending, or what matches a search. Requires an
+        // explicit connected Discord account so searches never borrow another
+        // identity or a disconnected account (D19).
         "listGifs" => {
+            let Some(account_id) = p_str_opt(params, "accountId") else {
+                return (None, Some("listGifs requires \"accountId\"".to_string()));
+            };
             let query = p_str_opt(params, "query").unwrap_or("");
-            match backend::discord::list_gifs(state, query).await {
+            match backend::discord::list_gifs(state, account_id, query).await {
                 Ok(answer) => (Some(answer), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -9308,11 +9312,15 @@ pub async fn dispatch(
         }
 
         // A t.me or tg:// link followed: the conversation it points into (joined if need be) and the message to go to.
+        // Requires an explicit connected Telegram account (D19).
         "openTelegramLink" => {
             let Some(url) = p_str_opt(params, "url") else {
                 return (None, Some("openTelegramLink requires \"url\"".to_string()));
             };
-            match backend::telegram::links::open(state, p_str_opt(params, "accountId"), url).await {
+            let Some(account_id) = p_str_opt(params, "accountId") else {
+                return (None, Some("openTelegramLink requires \"accountId\"".to_string()));
+            };
+            match backend::telegram::links::open(state, account_id, url).await {
                 Ok(opened) => (Some(backend::telegram::links::answer(&opened)), None),
                 Err(e) => (None, Some(e)),
             }

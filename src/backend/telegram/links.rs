@@ -110,20 +110,21 @@ pub struct Opened {
     pub message_id: Option<String>,
 }
 
-/// The first connected Telegram account, when the window did not say which.
-fn account_for(state: &AppState, wanted: Option<&str>) -> Result<(String, Handle), String> {
-    if let Some(id) = wanted {
-        return state.runtime.telegram_handle(id).map(|h| (id.to_string(), h)).ok_or_else(|| "that Telegram account is not connected".to_string());
+/// Resolves the explicit connected Telegram account named by the caller (D19).
+/// Never falls back to another account and never uses a disconnected one.
+fn account_for(state: &AppState, wanted: &str) -> Result<(String, Handle), String> {
+    let id = wanted.trim();
+    if id.is_empty() {
+        return Err("openTelegramLink requires \"accountId\"".to_string());
+    }
+    if state.accounts.is_disconnected(id) {
+        return Err("that Telegram account is not connected".to_string());
     }
     state
-        .accounts
-        .all_telegram()
-        .into_iter()
-        .find_map(|a| {
-            let id = a.account_id();
-            state.runtime.telegram_handle(&id).map(|h| (id, h))
-        })
-        .ok_or_else(|| "Add a Telegram account, and wait for it to connect, to open that link".to_string())
+        .runtime
+        .telegram_handle(id)
+        .map(|h| (id.to_string(), h))
+        .ok_or_else(|| "that Telegram account is not connected".to_string())
 }
 
 /// Whether the chat is one this account has a conversation for.
@@ -181,7 +182,7 @@ fn buffer_in(state: &AppState, account_id: &str, peer: &Peer, topic: Option<i32>
 }
 
 /// Opens a link: finds or makes the conversation it points into, joining the chat if the account is not in it.
-pub async fn open(state: &AppState, account: Option<&str>, input: &str) -> Result<Opened, String> {
+pub async fn open(state: &AppState, account: &str, input: &str) -> Result<Opened, String> {
     let link = parse(input).ok_or_else(|| "That is not a Telegram link moho can open".to_string())?;
     let (account_id, handle) = account_for(state, account)?;
     let (peer, topic, post) = match link {
@@ -269,5 +270,13 @@ mod tests {
         assert_eq!(parse("https://t.me.evil.example/disclosetv/1"), None);
         assert_eq!(parse("irc://irc.libera.chat/moho"), None);
         assert_eq!(parse("not a link"), None);
+    }
+
+    #[test]
+    fn refuses_empty_or_unconnected_account() {
+        let state = crate::backend::kick::testkit::simulated_daemon("tg-links-d19");
+        assert!(account_for(&state, "").is_err());
+        assert!(account_for(&state, "   ").is_err());
+        assert!(account_for(&state, "telegram:1").is_err());
     }
 }
