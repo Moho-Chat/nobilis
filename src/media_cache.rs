@@ -106,10 +106,12 @@ pub fn init(store: Arc<Store>, data_dir: PathBuf) {
     let _ = DATA_DIR.set(data_dir);
 }
 
-/// Notes where a cached file came from, when its name cannot say.
+/// Notes where a cached file came from, when its name cannot say. `source["account"]` is the account it was fetched
+/// with, where it was fetched with one: what is noted goes when that account is removed.
 pub fn record(path: &Path, source: Value) {
     if let Some(store) = STORE.get() {
-        if let Err(e) = store.record_media_source(&path.to_string_lossy(), &source) {
+        let account = source["account"].as_str().unwrap_or_default().to_string();
+        if let Err(e) = store.record_media_source(&path.to_string_lossy(), &source, &account) {
             tracing::debug!("media cache: recording where {} came from: {e}", path.display());
         }
     }
@@ -181,7 +183,8 @@ pub async fn usage() -> Value {
 pub async fn clear(state: &AppState, group: &str) -> Result<()> {
     if group == "history" {
         let store = state.store.clone();
-        let removed = tokio::task::spawn_blocking(move || store.clear_history()).await??;
+        let not_history: Vec<PathBuf> = CACHES.iter().filter(|c| c.group != "media").map(|c| dir(c.dir)).collect();
+        let removed = tokio::task::spawn_blocking(move || store.clear_history(&not_history)).await??;
         tracing::info!("scrollback: cleared {removed} message(s) on request");
         state.events.emit("historyCleared", json!({}));
         return Ok(());

@@ -48,12 +48,12 @@ pub(super) fn build_attachment(content: &Value, path: Option<String>, thumbnail_
 /// has one. Preferring this for previews is what keeps a timeline from
 /// pulling full-size originals off the homeserver just to draw something
 /// small - the same reason Element requests the thumbnail endpoint.
-pub(super) async fn thumbnail_for(content: &Value, homeserver_url: &str, access_token: &str) -> Option<String> {
+pub(super) async fn thumbnail_for(account_id: &str, content: &Value, homeserver_url: &str, access_token: &str) -> Option<String> {
     let info = &content["info"];
     // Encrypted rooms carry the thumbnail as its own EncryptedFile rather
     // than a plain mxc URI, and it needs the same decrypt path as the body.
     if let Some(file) = info.get("thumbnail_file").filter(|v| v.is_object()) {
-        return cached_encrypted_media_path(homeserver_url, access_token, file, "").await;
+        return cached_encrypted_media_path(account_id, homeserver_url, access_token, file, "").await;
     }
     if let Some(mxc) = info["thumbnail_url"].as_str() {
         return cached_media_path(homeserver_url, access_token, mxc, "").await;
@@ -228,7 +228,7 @@ pub(crate) async fn cached_media_path(homeserver_url: &str, access_token: &str, 
 /// it - same reasoning as the unencrypted path needing to route around a
 /// plain Image having no way to send a Bearer header, plus here also no
 /// way to AES-decrypt on the fly.
-pub(crate) async fn cached_encrypted_media_path(homeserver_url: &str, access_token: &str, file: &Value, extension: &str) -> Option<String> {
+pub(crate) async fn cached_encrypted_media_path(account_id: &str, homeserver_url: &str, access_token: &str, file: &Value, extension: &str) -> Option<String> {
     use matrix_sdk_crypto::{AttachmentDecryptor, MediaEncryptionInfo};
     use std::io::{Cursor, Read};
 
@@ -242,7 +242,7 @@ pub(crate) async fn cached_encrypted_media_path(homeserver_url: &str, access_tok
     // without it, a picture that expires out of the cache could only ever be
     // fetched back as ciphertext. Kept for a file already here too, so one
     // cached before this was recorded can still come back.
-    crate::media_cache::record(&path, serde_json::json!({ "file": file, "ext": extension }));
+    crate::media_cache::record(&path, serde_json::json!({ "file": file, "ext": extension, "account": account_id }));
 
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Some(format!("file://{}", path.display()));
@@ -585,7 +585,7 @@ pub(crate) async fn restore_cached(state: &AppState, path: &std::path::Path, acc
     if let Some(source) = crate::media_cache::source(path) {
         if source["file"].is_object() {
             let ext = source["ext"].as_str().unwrap_or("");
-            cached_encrypted_media_path(base, token, &source["file"], ext).await.context("the homeserver did not send it")?;
+            cached_encrypted_media_path(&account.account_id(), base, token, &source["file"], ext).await.context("the homeserver did not send it")?;
             return Ok(path.to_path_buf());
         }
     }

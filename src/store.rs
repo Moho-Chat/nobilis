@@ -8,6 +8,8 @@ use std::sync::Mutex;
 /// Scrollback store - same schema/path convention as daemon/nobilis/store.c's
 /// messages table, so an existing scrollback.db opens with zero migration.
 pub struct Store {
+    /// Something that was plain text in the write-ahead log has been sealed since, so the log is to be emptied.
+    log_holds_plaintext: std::sync::atomic::AtomicBool,
     conn: Mutex<Connection>,
 }
 
@@ -338,6 +340,12 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS media_sources (
                  path TEXT PRIMARY KEY,
                  source TEXT NOT NULL
+             );
+             -- Whose media it is, so it can go with the account. A table of its own, which an older moho passes over.
+             CREATE TABLE IF NOT EXISTS media_source_accounts (
+                 path TEXT NOT NULL,
+                 account TEXT NOT NULL,
+                 PRIMARY KEY (path, account)
              );",
         );
 
@@ -377,7 +385,7 @@ impl Store {
             let _ = conn.execute_batch("PRAGMA user_version = 2;");
         }
 
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), log_holds_plaintext: Default::default() })
     }
 
     /// The reactions on one message, counted from the events on record.
@@ -1426,24 +1434,50 @@ impl Store {
         Ok(())
     }
 
-    /// Records where a cached media file came from - see media_cache.rs.
-    pub fn record_media_source(&self, path: &str, source: &serde_json::Value) -> Result<()> {
+    /// Records where a cached media file came from, and whose account it was fetched with - see media_cache.rs.
+    ///
+    /// Sealed, because for an encrypted file it holds the key (#372, D15). A row an older version wrote is text, still
+    /// opens, and is sealed the next time it is recorded.
+    pub fn record_media_source(&self, path: &str, source: &serde_json::Value, account_id: &str) -> Result<()> {
+        let label = media_source_label(path);
+        let text = source.to_string();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO media_sources (path, source) VALUES (?1, ?2)
-             ON CONFLICT(path) DO UPDATE SET source = excluded.source",
-            params![path, source.to_string()],
-        )?;
-        Ok(())
+        let kept: Option<rusqlite::types::Value> =
+            conn.query_row("SELECT source FROM media_sources WHERE path = ?1", params![path], |r| r.get(0)).optional()?;
+        let put = || -> Result<()> {
+            let tx = conn.unchecked_transaction()?;
+            // This is called for every picture drawn, and nearly always says what is already there.
+            if !matches!(&kept, Some(rusqlite::types::Value::Blob(b)) if crate::vault::open_value(&label, b).is_ok_and(|was| was == text.as_bytes())) {
+                tx.execute(
+                    "INSERT INTO media_sources (path, source) VALUES (?1, ?2)
+                     ON CONFLICT(path) DO UPDATE SET source = excluded.source",
+                    params![path, crate::vault::seal_value(&label, text.as_bytes())?],
+                )?;
+            }
+            tx.execute("INSERT OR IGNORE INTO media_source_accounts (path, account) VALUES (?1, ?2)", params![path, account_id])?;
+            tx.commit()?;
+            Ok(())
+        };
+        if matches!(kept, Some(rusqlite::types::Value::Text(_))) {
+            // The log is emptied by the next housekeeping pass, not here: a room of old pictures is many of these.
+            self.log_holds_plaintext.store(true, std::sync::atomic::Ordering::Relaxed);
+            overwriting(&conn, put)
+        } else {
+            put()
+        }
     }
 
     /// Where a cached media file came from, if that was recorded.
     pub fn media_source(&self, path: &str) -> Result<Option<serde_json::Value>> {
-        let conn = self.conn.lock().unwrap();
-        let text: Option<String> = conn
-            .query_row("SELECT source FROM media_sources WHERE path = ?1", params![path], |r| r.get(0))
-            .optional()?;
-        Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+        let kept: Option<rusqlite::types::Value> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row("SELECT source FROM media_sources WHERE path = ?1", params![path], |r| r.get(0)).optional()?
+        };
+        Ok(match kept {
+            Some(rusqlite::types::Value::Text(text)) => serde_json::from_str(&text).ok(),
+            Some(rusqlite::types::Value::Blob(sealed)) => serde_json::from_slice(&crate::vault::open_value(&media_source_label(path), &sealed)?).ok(),
+            _ => None,
+        })
     }
 
     /// Deletes every stored message, everywhere, and gives the space back.
@@ -1451,10 +1485,22 @@ impl Store {
     /// What "clear chat history" in Settings means. The services that keep
     /// history themselves - Discord, Matrix, IRC with chathistory - load it
     /// again as somebody scrolls back; the rest is gone. Reactions and poll
-    /// cards go with the messages they belonged to. Where media came from is
-    /// kept: it costs little and is what lets a picture be fetched again.
-    pub fn clear_history(&self) -> Result<usize> {
+    /// cards go with the messages they belonged to, and so does where the
+    /// media in them came from, which for encrypted media is its key (#372,
+    /// D15). `kept_folders` are the caches of what is not history, avatars and
+    /// emotes: what is recorded of those stays, so they can be fetched again.
+    pub fn clear_history(&self, kept_folders: &[std::path::PathBuf]) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
+        let of_history = |path: &str| !kept_folders.iter().any(|folder| std::path::Path::new(path).starts_with(folder));
+        let paths: Vec<String> =
+            conn.prepare("SELECT path FROM media_sources")?.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        overwriting(&conn, || {
+            for path in paths.iter().filter(|p| of_history(p)) {
+                conn.execute("DELETE FROM media_sources WHERE path = ?1", params![path])?;
+                conn.execute("DELETE FROM media_source_accounts WHERE path = ?1", params![path])?;
+            }
+            Ok(())
+        })?;
         let removed = conn.execute("DELETE FROM messages", [])?;
         conn.execute("DELETE FROM matrix_reactions", [])?;
         conn.execute("DELETE FROM live_cards", [])?;
@@ -1512,6 +1558,27 @@ impl Store {
 /// deleted. Handing a client a path to a file that is gone makes a perfectly
 /// good attachment look broken, and - worse - look expired, since a missing
 /// preview is indistinguishable from a lapsed link at the far end.
+/// Bound to the file it is about, so one row's key cannot be put in another's place.
+fn media_source_label(path: &str) -> String {
+    format!("media-source:{path}")
+}
+
+/// Runs `change` with what it deletes and replaces overwritten in the database file, not only unlinked from it.
+fn overwriting<T>(conn: &Connection, change: impl FnOnce() -> Result<T>) -> Result<T> {
+    let set = |on: bool| conn.query_row(&format!("PRAGMA secure_delete = {}", if on { "ON" } else { "OFF" }), [], |_| Ok(()));
+    set(true)?;
+    let done = change();
+    let _ = set(false);
+    done
+}
+
+/// Moves the write-ahead log into the database and empties it: it holds pages as they were before.
+fn empty_log(conn: &Connection) {
+    if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+        tracing::debug!("scrollback: the log was not emptied: {e}");
+    }
+}
+
 fn drop_missing_local_copies(attachments: &mut [Attachment]) {
     let gone = |p: &Option<String>| -> bool {
         let Some(p) = p.as_deref() else { return false };
@@ -1639,6 +1706,27 @@ impl Store {
         // Transfers are filed against the account rather than a buffer: a DCC
         // send belongs to a connection, not to a channel.
         gone += conn.execute("DELETE FROM transfers WHERE account_id = ?1", params![account_id])?;
+        // Where its media came from, keys included, unless another account here has had the same file. Rows from before
+        // accounts were noted say whose they are in their text, except Matrix's: those cannot be told apart, so all of
+        // them go with any Matrix account.
+        overwriting(&conn, || {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM media_sources WHERE path IN (SELECT path FROM media_source_accounts WHERE account = ?1)
+                 AND path NOT IN (SELECT path FROM media_source_accounts WHERE account <> ?1)",
+                params![account_id],
+            )?;
+            tx.execute("DELETE FROM media_source_accounts WHERE account = ?1", params![account_id])?;
+            tx.execute(
+                "DELETE FROM media_sources WHERE typeof(source) = 'text' AND path NOT IN (SELECT path FROM media_source_accounts)
+                 AND CASE WHEN json_valid(source) THEN json_extract(source, '$.account') = ?1
+                     OR (?2 AND json_extract(source, '$.file') IS NOT NULL) ELSE 0 END",
+                params![account_id, account_id.starts_with("matrix:")],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        empty_log(&conn);
         Ok(gone)
     }
 
@@ -1670,6 +1758,10 @@ impl Store {
         // ~80MB, so one pass cannot run away on a database that has been
         // growing untended for months.
         const MAX_PAGES_PER_CALL: i64 = 20_000;
+
+        if self.log_holds_plaintext.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            empty_log(&self.conn.lock().unwrap());
+        }
 
         let mut reclaimed: i64 = 0;
         while reclaimed < MAX_PAGES_PER_CALL {
@@ -1824,9 +1916,63 @@ mod tests {
         };
         let before = size();
         assert!(before > 500 * 2000, "the fixture did not fill the database: {before}");
-        assert_eq!(s.clear_history().unwrap(), 500);
+        assert_eq!(s.clear_history(&[]).unwrap(), 500);
         let after = size();
         assert!(after < before / 4, "clearing left {after} bytes of {before}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Every file of the database, looked through for text.
+    fn on_disk(dir: &std::path::Path, text: &str) -> bool {
+        ["scrollback.db", "scrollback.db-wal"].iter().any(|f| std::fs::read(dir.join(f)).unwrap_or_default().windows(text.len()).any(|w| w == text.as_bytes()))
+    }
+
+    /// D15. The plain row is what 1.7.1 wrote.
+    #[test]
+    fn where_media_came_from_is_sealed_as_it_is_written_and_old_rows_still_open() {
+        let (s, dir) = store();
+        let key = |k: &str| serde_json::json!({ "file": { "url": "mxc://example.org/a", "key": { "k": k } }, "ext": "png" });
+        s.conn.lock().unwrap().execute("INSERT INTO media_sources (path, source) VALUES ('/c/matrix-media/old', ?1)", rusqlite::params![key("OLDKEYOLDKEY").to_string()]).unwrap();
+        s.record_media_source("/c/matrix-media/new", &key("NEWKEYNEWKEY"), "matrix:@a:example.org").unwrap();
+        assert_eq!(s.media_source("/c/matrix-media/new").unwrap(), Some(key("NEWKEYNEWKEY")));
+        assert!(!on_disk(&dir, "NEWKEYNEWKEY"));
+        assert_eq!(s.media_source("/c/matrix-media/old").unwrap(), Some(key("OLDKEYOLDKEY")), "an update changes nothing");
+
+        // Drawn again, it is sealed, and housekeeping takes the last of the old text away.
+        s.record_media_source("/c/matrix-media/old", &key("OLDKEYOLDKEY"), "matrix:@a:example.org").unwrap();
+        s.incremental_vacuum().unwrap();
+        assert!(!on_disk(&dir, "OLDKEYOLDKEY"));
+        assert_eq!(s.media_source("/c/matrix-media/old").unwrap(), Some(key("OLDKEYOLDKEY")));
+
+        // One row's key does not open in another's place.
+        s.conn.lock().unwrap().execute("UPDATE media_sources SET source = (SELECT source FROM media_sources WHERE path LIKE '%new') WHERE path LIKE '%old'", []).unwrap();
+        assert!(s.media_source("/c/matrix-media/old").is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn media_keys_go_with_the_history_and_with_the_account() {
+        let (s, dir) = store();
+        let put_old = |path: &str, source: &str| s.conn.lock().unwrap().execute("INSERT INTO media_sources (path, source) VALUES (?1, ?2)", rusqlite::params![path, source]).unwrap();
+        let known = |path: &str| s.media_source(path).unwrap().is_some();
+        let (a, b) = ("matrix:@a:example.org", "matrix:@b:example.org");
+        s.record_media_source("/c/matrix-media/a", &serde_json::json!({ "file": { "k": 1 } }), a).unwrap();
+        s.record_media_source("/c/matrix-media/both", &serde_json::json!({ "file": { "k": 1 } }), a).unwrap();
+        s.record_media_source("/c/matrix-media/both", &serde_json::json!({ "file": { "k": 1 } }), b).unwrap();
+        put_old("/c/matrix-media/old", r#"{"file":{"k":"OLDKEYOLDKEY"}}"#);
+        put_old("/c/slack-media/old", r#"{"url":"https://files.example.org/x","account":"slack:1"}"#);
+        put_old("/c/slack-avatars/odd", "not json");
+
+        s.forget_account("slack:1").unwrap();
+        assert!(!known("/c/slack-media/old") && known("/c/matrix-media/old") && known("/c/matrix-media/a"));
+        s.forget_account(a).unwrap();
+        assert!(!known("/c/matrix-media/a") && !known("/c/matrix-media/old"));
+        assert!(known("/c/matrix-media/both"), "the other account has it too");
+        assert!(!on_disk(&dir, "OLDKEYOLDKEY"));
+
+        s.record_media_source("/c/stoat-avatars/x", &serde_json::json!({ "url": "https://example.org/x" }), "stoat:1").unwrap();
+        s.clear_history(&[std::path::PathBuf::from("/c/stoat-avatars")]).unwrap();
+        assert!(!known("/c/matrix-media/both") && known("/c/stoat-avatars/x"), "an avatar is not history");
         std::fs::remove_dir_all(dir).ok();
     }
 
