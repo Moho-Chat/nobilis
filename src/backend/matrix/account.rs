@@ -129,9 +129,10 @@ pub async fn remove_third_party_id(state: &AppState, account_id: &str, medium: &
 pub async fn deactivation_route(state: &AppState, account_id: &str) -> Result<Value> {
     let account = state.accounts.get_matrix(account_id).context("no such Matrix account")?;
     let base = base(&account);
+    let routed = crate::net::route::router().routed(account_id);
     let mut metadata = None;
     for path in ["/_matrix/client/v1/auth_metadata", "/_matrix/client/unstable/org.matrix.msc2965/auth_metadata"] {
-        if let Ok(v) = http::get_json_anonymous(&format!("{base}{path}")).await {
+        if let Ok(v) = http::get_json_routed(&format!("{base}{path}"), routed).await {
             if v["issuer"].as_str().is_some_and(|i| !i.is_empty()) {
                 metadata = Some(v);
                 break;

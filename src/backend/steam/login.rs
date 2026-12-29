@@ -81,15 +81,14 @@ pub fn guard_for_code(begun: &Begun) -> Option<Guard> {
 }
 
 /// Starts a sign-in. Answers at once; the rest is events.
-pub fn start(state: AppState, login_id: String, username: String, password: String) {
+pub fn start(state: AppState, login_id: String, username: String, password: String, route: crate::net::route::SignInRoute) {
     let (code_tx, code_rx) = mpsc::unbounded_channel();
     waiting().lock().unwrap().insert(login_id.clone(), code_tx);
     tokio::spawn(async move {
         let outcome = async {
-            let key = crate::net::route::pending_key("steam");
-            let servers = cm::discover(&key, 0).await?;
+            let servers = cm::discover(route.key(), 0).await?;
             let urls: Vec<String> = servers.iter().take(4).map(|s| s.url()).collect();
-            flow(&state, &login_id, &username, &password, &urls, code_rx).await
+            flow(&state, &login_id, &username, &password, &urls, route, code_rx).await
         }
         .await;
         waiting().lock().unwrap().remove(&login_id);
@@ -114,15 +113,14 @@ pub fn start(state: AppState, login_id: String, username: String, password: Stri
 /// and no password are typed here at all. Answers at once; the code to draw
 /// and the end are events - `steamLoginQr` carries the picture, and the rest is
 /// as for a typed sign-in.
-pub fn start_qr(state: AppState, login_id: String) {
+pub fn start_qr(state: AppState, login_id: String, route: crate::net::route::SignInRoute) {
     let (code_tx, code_rx) = mpsc::unbounded_channel();
     waiting().lock().unwrap().insert(login_id.clone(), code_tx);
     tokio::spawn(async move {
         let outcome = async {
-            let key = crate::net::route::pending_key("steam");
-            let servers = cm::discover(&key, 0).await?;
+            let servers = cm::discover(route.key(), 0).await?;
             let urls: Vec<String> = servers.iter().take(4).map(|s| s.url()).collect();
-            flow_qr(&state, &login_id, &urls, code_rx).await
+            flow_qr(&state, &login_id, &urls, route, code_rx).await
         }
         .await;
         waiting().lock().unwrap().remove(&login_id);
@@ -158,14 +156,13 @@ pub fn write_qr(address: &str, path: &std::path::Path) -> Result<()> {
 }
 
 /// The scan-to-sign-in itself, on the first of `urls` that answers.
-pub async fn flow_qr(state: &AppState, login_id: &str, urls: &[String], mut cancelled: mpsc::UnboundedReceiver<String>) -> Result<Option<SteamAccountConfig>> {
+pub async fn flow_qr(state: &AppState, login_id: &str, urls: &[String], route: crate::net::route::SignInRoute, mut cancelled: mpsc::UnboundedReceiver<String>) -> Result<Option<SteamAccountConfig>> {
     let status = |detail: &str| state.events.emit("steamLoginStatus", json!({ "loginId": login_id, "detail": detail }));
-    let key = crate::net::route::pending_key("steam");
     status("connecting to Steam");
     let mut opened = None;
     let mut last = anyhow!("no Steam server to connect to");
     for url in urls {
-        match link::open(&key, url).await {
+        match link::open(route.key(), url).await {
             Ok(ok) => {
                 opened = Some(ok);
                 break;
@@ -213,7 +210,7 @@ pub async fn flow_qr(state: &AppState, login_id: &str, urls: &[String], mut canc
         refresh_token: tokens.refresh_token,
         guard_data: tokens.guard_data,
         session: "chat".to_string(),
-        use_tor: crate::net::route::router().wanted(&key),
+        use_tor: route.use_tor(),
         strict_route: false,
     };
     let saved = state.accounts.add_steam(config).context("saving the account")?;
@@ -234,10 +231,10 @@ pub async fn flow(
     username: &str,
     password: &str,
     urls: &[String],
+    route: crate::net::route::SignInRoute,
     mut codes: mpsc::UnboundedReceiver<String>,
 ) -> Result<Option<SteamAccountConfig>> {
     let status = |detail: &str| state.events.emit("steamLoginStatus", json!({ "loginId": login_id, "detail": detail }));
-    let key = crate::net::route::pending_key("steam");
     let username = username.trim().to_lowercase();
     if username.is_empty() || password.is_empty() {
         bail!("type the account name and the password");
@@ -247,7 +244,7 @@ pub async fn flow(
     let mut opened = None;
     let mut last = anyhow!("no Steam server to connect to");
     for url in urls {
-        match link::open(&key, url).await {
+        match link::open(route.key(), url).await {
             Ok(ok) => {
                 opened = Some(ok);
                 break;
@@ -307,7 +304,7 @@ pub async fn flow(
         guard_data: tokens.guard_data,
         // The kind is no longer chosen; kept so older files still read.
         session: "chat".to_string(),
-        use_tor: crate::net::route::router().wanted(&key),
+        use_tor: route.use_tor(),
         strict_route: false,
     };
     if steamid != 0 {
@@ -443,7 +440,8 @@ mod tests {
 
         let task = tokio::spawn({
             let state = state.clone();
-            async move { flow(&state, "login-1", " Someone ", "hunter2", &[url], code_rx).await }
+            let route = crate::net::route::SignInRoute::capture("steam", false, false);
+            async move { flow(&state, "login-1", " Someone ", "hunter2", &[url], route, code_rx).await }
         });
 
         // Steam asks, offering the authenticator and a phone approval.
@@ -501,7 +499,7 @@ mod tests {
         })
         .await;
         let (_tx, rx) = mpsc::unbounded_channel();
-        let saved = flow(&state, "login-r", "someone", "hunter2", &[url], rx).await.unwrap().expect("signed in");
+        let saved = flow(&state, "login-r", "someone", "hunter2", &[url], crate::net::route::SignInRoute::capture("steam", false, false), rx).await.unwrap().expect("signed in");
         assert_eq!(begin_seen.lock().unwrap().as_ref().and_then(|b| b.guard_data.as_deref()), Some("remember-me"), "the note from last time went with the sign-in");
         assert_eq!(saved.guard_data.as_deref(), Some("remember-me-too"), "and the new one is kept");
     }
@@ -520,7 +518,7 @@ mod tests {
         }))
         .await;
         let (_tx, rx) = mpsc::unbounded_channel();
-        let err = flow(&state, "login-2", "someone", "wrong", &[url], rx).await.unwrap_err();
+        let err = flow(&state, "login-2", "someone", "wrong", &[url], crate::net::route::SignInRoute::capture("steam", false, false), rx).await.unwrap_err();
         assert!(err.to_string().contains("password"), "{err:#}");
         assert!(state.accounts.get_steam("steam:someone").is_none(), "nothing is saved for a sign-in that failed");
     }
@@ -529,11 +527,11 @@ mod tests {
     async fn an_empty_form_and_an_unreachable_steam_are_said_plainly() {
         let state = simulated_daemon("steam-login-bad");
         let (_tx, rx) = mpsc::unbounded_channel();
-        assert!(flow(&state, "l", "", "x", &[], rx).await.unwrap_err().to_string().contains("account name"));
+        assert!(flow(&state, "l", "", "x", &[], crate::net::route::SignInRoute::capture("steam", false, false), rx).await.unwrap_err().to_string().contains("account name"));
         let (_tx, rx) = mpsc::unbounded_channel();
-        assert!(flow(&state, "l", "x", "", &[], rx).await.unwrap_err().to_string().contains("password"));
+        assert!(flow(&state, "l", "x", "", &[], crate::net::route::SignInRoute::capture("steam", false, false), rx).await.unwrap_err().to_string().contains("password"));
         let (_tx, rx) = mpsc::unbounded_channel();
-        let err = flow(&state, "l", "someone", "x", &["ws://127.0.0.1:1".to_string()], rx).await.unwrap_err();
+        let err = flow(&state, "l", "someone", "x", &["ws://127.0.0.1:1".to_string()], crate::net::route::SignInRoute::capture("steam", false, false), rx).await.unwrap_err();
         assert!(format!("{err:#}").contains("reaching Steam"), "{err:#}");
     }
 
@@ -545,7 +543,8 @@ mod tests {
         let (code_tx, code_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn({
             let state = state.clone();
-            async move { flow(&state, "login-3", "someone", "x", &[url], code_rx).await }
+            let route = crate::net::route::SignInRoute::capture("steam", false, false);
+            async move { flow(&state, "login-3", "someone", "x", &[url], route, code_rx).await }
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
         drop(code_tx);

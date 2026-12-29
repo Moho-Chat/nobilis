@@ -37,14 +37,15 @@ pub const USER_AGENT: &str =
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The Kick client, routed through Tor or the configured proxy when any Kick
-/// account is - or the add form's switch is on, for the sign-in.
-///
-/// Routed as a service rather than per account: most of what is fetched here -
-/// channel cards, emotes, stream state - belongs to no account in
-/// particular, and a request that cannot say whose it is goes the safer way.
+/// account is (or tunnel-all is on).
 pub fn client() -> Result<reqwest::Client> {
     let router = crate::net::route::router();
-    let routed = router.routed(SHARED_KEY) || router.routed(&crate::net::route::pending_key("kick"));
+    client_routed(router.tunnel_all() || router.wanted(SHARED_KEY))
+}
+
+/// A Kick client routed explicitly by a per-sign-in choice.
+pub fn client_routed(routed: bool) -> Result<reqwest::Client> {
+    let router = crate::net::route::router();
     Ok(router.client_if("kick", routed, |builder| builder.user_agent(USER_AGENT).timeout(TIMEOUT)))
 }
 

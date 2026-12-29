@@ -148,6 +148,14 @@ impl Router {
         self.wants.lock().unwrap().insert(key.to_string(), routed);
     }
 
+    /// Removes a transient routing mark (for example, a finished sign-in).
+    pub fn unmark(&self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        self.wants.lock().unwrap().remove(key);
+    }
+
     /// Whether `key` itself asked to be routed, apart from everything being
     /// routed. What an account being created inherits from its add form.
     pub fn wanted(&self, key: &str) -> bool {
@@ -158,13 +166,24 @@ impl Router {
     /// would have its call go around it - neither carries a call's audio and video, which travel straight between the two ends
     /// and to the call's relay - and show its real address to both. So calls are refused there, saying why.
     pub fn call_refusal(&self, account_id: &str) -> Option<String> {
-        self.routed(account_id).then(|| CALLS_REFUSED.to_string())
+        let routed = if account_id.is_empty() { self.tunnel_all() } else { self.routed(account_id) };
+        routed.then(|| CALLS_REFUSED.to_string())
     }
 
     /// Whether connections under `key` are routed: the key asked to be, or
     /// everything is.
     pub fn routed(&self, key: &str) -> bool {
         self.settings.lock().unwrap().tunnel_all || self.wants.lock().unwrap().get(key).copied().unwrap_or(false)
+    }
+
+    /// Whether requests carrying `token` are routed. Fails closed: an unknown
+    /// or empty token is treated as routed so a freshly obtained or renewed
+    /// token that has not been registered yet cannot silently leave directly.
+    pub fn routed_token(&self, token: &str) -> bool {
+        if self.tunnel_all() || token.is_empty() {
+            return true;
+        }
+        self.wants.lock().unwrap().get(token).copied().unwrap_or(true)
     }
 
     /// Whether requests that belong to no account are routed: uploads to a
@@ -176,7 +195,13 @@ impl Router {
     /// whose. Going the safer way costs speed; going the other way could put
     /// a routed account's upload on its owner's real address.
     pub fn general_routed(&self) -> bool {
-        self.tunnel_all() || self.wants.lock().unwrap().iter().any(|(key, routed)| *routed && !key.ends_with(":pending"))
+        self.tunnel_all()
+            || self
+                .wants
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(key, routed)| *routed && !key.starts_with("signin:") && !key.ends_with(":pending"))
     }
 
     /// Makes the route ready if requests that belong to no account are
@@ -359,11 +384,74 @@ where
     tokio_tungstenite::client_async_tls(request, stream).await.context("opening the websocket")
 }
 
-/// The key for a service's requests made before there is an account - the
-/// sign-in itself, and what its form asks while it is being filled in. The
-/// add form's switch decides it.
-pub fn pending_key(service: &str) -> String {
-    format!("{service}:pending")
+/// A per-sign-in routing choice, captured when a sign-in or form lookup
+/// arrives so a later request for the same service cannot change or lower it.
+///
+/// Registers a unique key in the router for the lifetime of the sign-in (and
+/// removes it when dropped), holds the captured `use_tor` flag for saving the
+/// account, and marks any obtained token with that route before it is used.
+#[derive(Clone)]
+pub struct SignInRoute {
+    inner: Arc<SignInRouteInner>,
+}
+
+struct SignInRouteInner {
+    router: Arc<Router>,
+    key: String,
+    use_tor: bool,
+}
+
+impl Drop for SignInRouteInner {
+    fn drop(&mut self) {
+        self.router.unmark(&self.key);
+    }
+}
+
+impl SignInRoute {
+    /// Captures a routing choice on the daemon's router for one sign-in or
+    /// form request. `existing_use_tor` is true when re-authenticating an
+    /// already-routed account, which is never lowered.
+    pub fn capture(service: &str, requested_use_tor: bool, existing_use_tor: bool) -> Self {
+        Self::on(router().clone(), service, requested_use_tor || existing_use_tor)
+    }
+
+    /// Captures a routing choice on a given router (used directly in tests).
+    pub fn on(router: Arc<Router>, service: &str, use_tor: bool) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = format!("signin:{service}:{id}");
+        router.mark(&key, use_tor);
+        Self { inner: Arc::new(SignInRouteInner { router, key, use_tor }) }
+    }
+
+    /// The unique route key for this sign-in (for HTTP clients and websockets).
+    pub fn key(&self) -> &str {
+        &self.inner.key
+    }
+
+    /// Whether the account created by this sign-in should be stored as routed.
+    pub fn use_tor(&self) -> bool {
+        self.inner.use_tor
+    }
+
+    /// Whether traffic for this sign-in is routed (its own choice or tunnel-all).
+    pub fn routed(&self) -> bool {
+        self.inner.use_tor || self.inner.router.tunnel_all()
+    }
+
+    /// Ensures Tor or the proxy is ready when this sign-in is routed.
+    pub async fn prepare(&self, on_progress: impl FnOnce(&str)) -> Result<()> {
+        if self.routed() {
+            self.inner.router.ready(on_progress).await?;
+        }
+        Ok(())
+    }
+
+    /// Marks an obtained token with this sign-in's route before any request is
+    /// made with it.
+    pub fn mark_token(&self, token: &str) {
+        self.inner.router.mark(token, self.inner.use_tor);
+    }
 }
 
 /// Reads `socks5://host:port` or `socks5h://host:port`.
@@ -556,5 +644,54 @@ mod tests {
         req.extend_from_slice(&443u16.to_be_bytes());
         a.write_all(&req).await.unwrap();
         assert_eq!(server.await.unwrap().unwrap(), ("example.com".to_string(), 443));
+    }
+
+    #[test]
+    fn unknown_tokens_fail_closed_and_marked_direct_tokens_stay_direct() {
+        let r = router_at("tokens");
+        assert!(r.routed_token("unregistered-token"), "D20: unknown token must fail closed");
+        assert!(r.routed_token(""), "empty token must fail closed");
+        assert_eq!(r.proxy_if(r.routed_token("unregistered-token")).as_deref(), Some(NOWHERE));
+
+        r.mark("direct-token", false);
+        assert!(!r.routed_token("direct-token"), "marked direct token stays direct");
+        assert_eq!(r.proxy_if(r.routed_token("direct-token")), None);
+
+        r.mark("tor-token", true);
+        assert!(r.routed_token("tor-token"));
+        assert_eq!(r.proxy_if(r.routed_token("tor-token")).as_deref(), Some(NOWHERE));
+    }
+
+    #[test]
+    fn concurrent_sign_ins_do_not_lower_each_others_route() {
+        let r = Arc::new(router_at("signin"));
+        let first = SignInRoute::on(r.clone(), "matrix", true);
+        let second = SignInRoute::on(r.clone(), "matrix", false);
+        assert_ne!(first.key(), second.key());
+        assert!(first.use_tor(), "D14: second request must not lower first sign-in's route");
+        assert!(first.routed());
+        assert!(r.routed(first.key()));
+        assert!(!second.use_tor());
+        assert!(!r.routed(second.key()));
+        assert!(!r.general_routed(), "transient sign-in key must not force general routing");
+
+        first.mark_token("fresh-token");
+        assert!(r.routed_token("fresh-token"), "D20: token marked via sign-in route inherits Tor");
+
+        let first_key = first.key().to_string();
+        drop(second);
+        assert!(r.routed(&first_key));
+        drop(first);
+        assert!(!r.wanted(&first_key), "dropping a sign-in unmarks its transient key");
+    }
+
+    #[test]
+    fn reauth_sign_in_never_lowers_an_existing_routed_account() {
+        let r = Arc::new(router_at("reauth"));
+        // Simulates requested_use_tor=false, existing_use_tor=true.
+        let route = SignInRoute::on(r.clone(), "slack", false || true);
+        assert!(route.use_tor());
+        assert!(route.routed());
+        assert!(r.routed(route.key()));
     }
 }

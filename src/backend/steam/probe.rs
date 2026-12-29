@@ -1561,15 +1561,15 @@ async fn invite_links_are_listed_made_and_revoked() {
 async fn a_scan_to_sign_in_begins_and_waits_for_a_phone() {
     crate::tls::install_ring_default();
     let state = simulated_daemon("steam-probe-qr");
-    let key = crate::net::route::pending_key("steam");
-    let servers = super::cm::discover(&key, 0)
+    let route = crate::net::route::SignInRoute::capture("steam", false, false);
+    let servers = super::cm::discover(route.key(), 0)
         .await
         .expect("Steam's server list");
     let urls: Vec<String> = servers.iter().take(4).map(|s| s.url()).collect();
     let (cancel, cancelled) = tokio::sync::mpsc::unbounded_channel::<String>();
     let task = tokio::spawn({
         let state = state.clone();
-        async move { super::login::flow_qr(&state, "probe-qr", &urls, cancelled).await }
+        async move { super::login::flow_qr(&state, "probe-qr", &urls, route, cancelled).await }
     });
     tokio::time::sleep(Duration::from_secs(8)).await;
     let path = crate::media_cache::transient_dir().join("moho-steam-qr-probe-qr.png");

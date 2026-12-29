@@ -59,6 +59,11 @@ pub const SHARED_KEY: &str = "twitch:any-routed";
 /// An HTTP client for Twitch's servers, through the route.
 pub fn client() -> anyhow::Result<reqwest::Client> {
     let router = crate::net::route::router();
-    let routed = router.routed(SHARED_KEY) || router.routed(&crate::net::route::pending_key("twitch"));
+    client_routed(router.tunnel_all() || router.wanted(SHARED_KEY))
+}
+
+/// An HTTP client for Twitch's servers with an explicit routing decision.
+pub fn client_routed(routed: bool) -> anyhow::Result<reqwest::Client> {
+    let router = crate::net::route::router();
     Ok(router.client_if("twitch", routed, |builder| builder.user_agent(concat!("moho/", env!("CARGO_PKG_VERSION"))).timeout(std::time::Duration::from_secs(20))))
 }

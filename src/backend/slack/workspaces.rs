@@ -207,7 +207,8 @@ async fn sync(state: &AppState, config: &SlackAccountConfig) -> Result<()> {
     let mut changed = false;
     for (team, w) in open["teams"].as_object().into_iter().flatten() {
         let (Some(token), true) = (w["token"].as_str(), (renewed || !has(team)) && !left(team)) else { continue };
-        let saved = super::login::add(state, token, &cookie, "", w["url"].as_str(), config.use_tor).await?;
+        let route = crate::net::route::SignInRoute::capture("slack-workspace", config.use_tor, config.use_tor);
+        let saved = super::login::add(state, token, &cookie, "", w["url"].as_str(), &route).await?;
         let jar = if config.jar.is_empty() { String::new() } else { jar.header() };
         state.accounts.mutate_slack(&saved.account_id(), |a| {
             a.jar = jar;

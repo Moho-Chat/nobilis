@@ -49,10 +49,10 @@ const METADATA_PATHS: [&str; 2] =
 ///
 /// `Ok(None)` for a homeserver that does not - which is not an error and must
 /// not read as one, since it is the ordinary case for most of Matrix.
-pub async fn auth_metadata(homeserver_url: &str) -> Result<Option<AuthMetadata>> {
+pub async fn auth_metadata(homeserver_url: &str, routed: bool) -> Result<Option<AuthMetadata>> {
     let base = homeserver_url.trim_end_matches('/');
     for path in METADATA_PATHS {
-        let Ok(v) = http::get_json_anonymous(&format!("{base}{path}")).await else { continue };
+        let Ok(v) = http::get_json_routed(&format!("{base}{path}"), routed).await else { continue };
         let field = |k: &str| v[k].as_str().unwrap_or_default().to_string();
         let issuer = field("issuer");
         let device = field("device_authorization_endpoint");
@@ -81,7 +81,7 @@ pub async fn auth_metadata(homeserver_url: &str) -> Result<Option<AuthMetadata>>
 /// constant to ship: every provider issues its own, and a client id is not a
 /// secret - it names the application, and this application is one anybody can
 /// build. `token_endpoint_auth_method: none` says so outright.
-pub async fn register_client(metadata: &AuthMetadata) -> Result<String> {
+pub async fn register_client(metadata: &AuthMetadata, routed: bool) -> Result<String> {
     let body = serde_json::json!({
         "client_name": "moho",
         "client_uri": "https://github.com/Moho-Chat/moho",
@@ -93,7 +93,7 @@ pub async fn register_client(metadata: &AuthMetadata) -> Result<String> {
         "response_types": [],
         "redirect_uris": [],
     });
-    let resp = http::post_json_anonymous(&metadata.registration_endpoint, body)
+    let resp = http::post_json_anonymous_routed(&metadata.registration_endpoint, body, routed)
         .await
         .context("registering with the account provider")?;
     resp["client_id"].as_str().map(str::to_string).context("the provider issued no client id")
@@ -122,10 +122,11 @@ fn scope(device_id: &str) -> String {
     format!("urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:{device_id}")
 }
 
-pub async fn request_device_code(metadata: &AuthMetadata, client_id: &str, device_id: &str) -> Result<DeviceGrant> {
-    let resp = http::post_form_anonymous(
+pub async fn request_device_code(metadata: &AuthMetadata, client_id: &str, device_id: &str, routed: bool) -> Result<DeviceGrant> {
+    let resp = http::post_form_routed(
         &metadata.device_authorization_endpoint,
         &[("client_id", client_id), ("scope", &scope(device_id))],
+        routed,
     )
     .await
     .context("asking for a sign-in code")?;
@@ -186,14 +187,15 @@ pub fn classify(status: u16, body: &Value) -> Poll {
     }
 }
 
-pub async fn poll_once(metadata: &AuthMetadata, client_id: &str, device_code: &str) -> Poll {
-    let (status, body) = match http::post_form_anonymous_raw(
+pub async fn poll_once(metadata: &AuthMetadata, client_id: &str, device_code: &str, routed: bool) -> Poll {
+    let (status, body) = match http::post_form_raw_routed(
         &metadata.token_endpoint,
         &[
             ("client_id", client_id),
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ("device_code", device_code),
         ],
+        routed,
     )
     .await
     {
@@ -219,10 +221,11 @@ pub async fn poll_once(metadata: &AuthMetadata, client_id: &str, device_code: &s
 /// Returns the new pair. Providers may or may not rotate the refresh token;
 /// where the answer carries a new one it replaces the old, and where it does
 /// not the old one stays valid.
-pub async fn refresh(metadata: &AuthMetadata, client_id: &str, refresh_token: &str) -> Result<(String, String)> {
-    let (status, body) = http::post_form_anonymous_raw(
+pub async fn refresh(metadata: &AuthMetadata, client_id: &str, refresh_token: &str, routed: bool) -> Result<(String, String)> {
+    let (status, body) = http::post_form_raw_routed(
         &metadata.token_endpoint,
         &[("client_id", client_id), ("grant_type", "refresh_token"), ("refresh_token", refresh_token)],
+        routed,
     )
     .await
     .context("asking for a fresh access token")?;

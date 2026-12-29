@@ -68,12 +68,12 @@ struct Linked {
 }
 
 /// Starts a link. Answers at once; the rest is events.
-pub fn start(state: AppState, login_id: String) {
+pub fn start(state: AppState, login_id: String, route: crate::net::route::SignInRoute) {
     let (stop_tx, stop_rx) = oneshot::channel();
     waiting().lock().unwrap().insert(login_id.clone(), stop_tx);
     let events = state.clone();
     let id = login_id.clone();
-    let done = local::run("signal-link", move || flow(events, id, stop_rx));
+    let done = local::run("signal-link", move || flow(events, id, route, stop_rx));
     tokio::spawn(async move {
         let outcome = done.await.unwrap_or_else(|_| Err(anyhow!("the link stopped unexpectedly")));
         waiting().lock().unwrap().remove(&login_id);
@@ -105,11 +105,9 @@ fn qr_path(login_id: &str) -> std::path::PathBuf {
 }
 
 /// The whole link, on its thread. `None` when the person stopped it.
-async fn flow(state: AppState, login_id: String, mut stop: oneshot::Receiver<()>) -> Result<Option<SignalAccountConfig>> {
-    // Through the route the form asked for, if any; the account made from this link keeps it.
-    let route = crate::net::route::pending_key("signal");
-    let routed = crate::net::route::router().routed(&route);
-    super::network::prepare(routed).await.map_err(|e| anyhow!("the route is not ready: {e}"))?;
+async fn flow(state: AppState, login_id: String, route: crate::net::route::SignInRoute, mut stop: oneshot::Receiver<()>) -> Result<Option<SignalAccountConfig>> {
+    // Through the route captured when the link began; the account made from this link keeps it.
+    super::network::prepare(route.routed()).await.map_err(|e| anyhow!("the route is not ready: {e}"))?;
     let path = store::path_for_link(&login_id);
     let outcome = linking(&state, &login_id, &path, &mut stop).await;
     match outcome {
@@ -120,7 +118,7 @@ async fn flow(state: AppState, login_id: String, mut stop: oneshot::Receiver<()>
                 number: linked.number,
                 device_id: linked.device_id,
                 device_name: linked.device_name,
-                use_tor: crate::net::route::router().wanted(&route),
+                use_tor: route.use_tor(),
                 ..Default::default()
             };
             tracing::info!("signal: linked as device {} (history offered: {})", config.device_id, linked.history_offered);

@@ -177,25 +177,23 @@ fn reconnect_routed(state: &AppState) {
     }
 }
 
-/// The service an account-creating request belongs to.
-fn adding_service(method: &str) -> Option<&'static str> {
-    match method {
-        "addDiscordAccount" | "addDiscordAccountToken" => Some("discord"),
-        "addMatrixAccount" | "addMatrixAccountDeviceCode" | "matrixAuthMetadata" | "registerMatrixAccount"
-        | "matrixRegistrationFlows" | "matrixLoginFlows" | "addMatrixAccountSso" | "addMatrixAccountQr" => Some("matrix"),
-        "addKickAccount" => Some("kick"),
-        "addSteamAccount" | "addSteamAccountQr" => Some("steam"),
-        "addTwitchAccount" | "startTwitchLogin" => Some("twitch"),
-        "addTelegramAccount" => Some("telegram"),
-        "addStoatAccount" | "addStoatAccountToken" => Some("stoat"),
-        "addFluxerAccount" | "addFluxerAccountToken" => Some("fluxer"),
-        "addMattermostAccount" | "addMattermostAccountToken" => Some("mattermost"),
-        "addGoogleChatAccount" => Some("googlechat"),
-        "addSlackAccount" => Some("slack"),
-        "addSignalAccount" => Some("signal"),
-        "addXmppAccount" => Some("xmpp"),
-        _ => None,
+/// Captures a per-sign-in routing choice from the request's `useTor` flag and
+/// any existing account's stored route (which is never lowered), then ensures
+/// Tor or the proxy is ready before any network work begins.
+async fn capture_sign_in_route(
+    state: &AppState,
+    service: &str,
+    params: &Value,
+    existing_account_id: Option<&str>,
+) -> Result<crate::net::route::SignInRoute, String> {
+    let requested = p_bool(params, "useTor", false);
+    let existing = existing_account_id.is_some_and(|id| state.accounts.is_routed(id))
+        || p_str_opt(params, "accountId").is_some_and(|id| state.accounts.is_routed(id));
+    let route = crate::net::route::SignInRoute::capture(service, requested, existing);
+    if let Err(e) = route.prepare(|_| {}).await {
+        return Err(format!("couldn't start Tor or reach the proxy: {e:#}"));
     }
+    Ok(route)
 }
 
 pub async fn dispatch(
@@ -204,21 +202,6 @@ pub async fn dispatch(
     params: &Value,
     subscriptions: &super::Subscriptions,
 ) -> (Option<Value>, Option<String>) {
-    // An add form's Tor switch, carried by every request the form makes
-    // before the account exists: the sign-in, and what it asks along the way.
-    // Recorded for the service so those requests are routed, and so the
-    // account they create starts with the same choice. Only when the request
-    // says - a continuation such as a second factor leaves it as it was.
-    if let (Some(service), Some(use_tor)) = (adding_service(method), params.get("useTor").and_then(|v| v.as_bool())) {
-        let router = crate::net::route::router();
-        let key = crate::net::route::pending_key(service);
-        router.mark(&key, use_tor);
-        if router.routed(&key) {
-            if let Err(e) = router.ready(|_| {}).await {
-                return (None, Some(format!("couldn't start Tor or reach the proxy: {e:#}")));
-            }
-        }
-    }
     match method {
         "listAccounts" => (Some(serde_json::to_value(state.runtime.list_accounts(state)).unwrap()), None),
 
@@ -1074,7 +1057,7 @@ pub async fn dispatch(
                 // account here does not leave a token good for four more
                 // hours and a refresh token good for thirty days. Best effort:
                 // the account is removed either way.
-                let twitch_tokens = state.accounts.get_twitch(id).filter(|a| a.is_signed_in()).map(|a| (a.access_token, a.refresh_token));
+                let twitch_tokens = state.accounts.get_twitch(id).filter(|a| a.is_signed_in()).map(|a| (a.access_token, a.refresh_token, a.use_tor));
                 // A Telegram session is ended at Telegram too, and its file taken away.
                 let telegram_account = state.accounts.get_telegram(id);
                 // A Stoat session this client made is ended at Stoat; a token that was pasted belongs to another app
@@ -1091,35 +1074,50 @@ pub async fn dispatch(
                     Ok(true) => {
                         if let Some(config) = stoat_session {
                             tokio::spawn(async move {
-                                let api = backend::stoat::api::Api::new(&config.account_id(), &config.instance, Some(config.token.clone()));
-                                let _ = api.post("/auth/session/logout", &serde_json::json!({})).await;
+                                let route = crate::net::route::SignInRoute::capture("stoat-logout", false, config.use_tor);
+                                if route.prepare(|_| {}).await.is_ok() {
+                                    let api = backend::stoat::api::Api::new(route.key(), &config.instance, Some(config.token.clone()));
+                                    let _ = api.post("/auth/session/logout", &serde_json::json!({})).await;
+                                }
                             });
                         }
                         state.runtime.clear_stoat_handle(id);
                         if let Some(config) = fluxer_session {
                             tokio::spawn(async move {
-                                let origin = if config.instance.is_empty() { backend::fluxer::discovery::DEFAULT_ORIGIN.to_string() } else { config.instance.clone() };
-                                if let Ok(instance) = backend::fluxer::discovery::fetch(&config.account_id(), &origin).await {
-                                    let api = backend::fluxer::api::Api::new(&config.account_id(), &instance.api, Some(config.token.clone()));
-                                    let _ = api.post("/auth/logout", &serde_json::Value::Null).await;
+                                let route = crate::net::route::SignInRoute::capture("fluxer-logout", false, config.use_tor);
+                                if route.prepare(|_| {}).await.is_ok() {
+                                    let origin = if config.instance.is_empty() { backend::fluxer::discovery::DEFAULT_ORIGIN.to_string() } else { config.instance.clone() };
+                                    if let Ok(instance) = backend::fluxer::discovery::fetch(route.key(), &origin).await {
+                                        let api = backend::fluxer::api::Api::new(route.key(), &instance.api, Some(config.token.clone()));
+                                        let _ = api.post("/auth/logout", &serde_json::Value::Null).await;
+                                    }
                                 }
                             });
                         }
                         state.runtime.clear_fluxer_handle(id);
                         if let Some(config) = mattermost_account {
-                            tokio::spawn(async move { backend::mattermost::login::end_session(&config).await });
+                            tokio::spawn(async move {
+                                let router = crate::net::route::router();
+                                router.mark(&config.account_id(), config.use_tor);
+                                if !router.routed(&config.account_id()) || router.ready(|_| {}).await.is_ok() {
+                                    backend::mattermost::login::end_session(&config).await;
+                                }
+                            });
                         }
                         state.runtime.clear_mattermost_handle(id);
                         state.runtime.clear_slack_handle(id);
                         if let Some(config) = rocketchat_session {
                             tokio::spawn(async move {
-                                let api = backend::rocketchat::api::Api::new(
-                                    &config.account_id(),
-                                    &config.server_url,
-                                    Some(config.user_id.clone()),
-                                    Some(config.auth_token.clone()),
-                                );
-                                let _ = backend::rocketchat::login::logout(&api).await;
+                                let route = crate::net::route::SignInRoute::capture("rocketchat-logout", false, config.use_tor);
+                                if route.prepare(|_| {}).await.is_ok() {
+                                    let api = backend::rocketchat::api::Api::new(
+                                        route.key(),
+                                        &config.server_url,
+                                        Some(config.user_id.clone()),
+                                        Some(config.auth_token.clone()),
+                                    );
+                                    let _ = backend::rocketchat::login::logout(&api).await;
+                                }
                             });
                         }
                         state.runtime.clear_rocketchat_handle(id);
@@ -1132,16 +1130,26 @@ pub async fn dispatch(
                         if let Some(config) = telegram_account {
                             backend::telegram::folders::forget(&config.account_id());
                             let state = state.clone();
-                            tokio::spawn(async move { backend::telegram::connect::sign_out(&state, &config).await });
-                        }
-                        if let Some((access, refresh)) = twitch_tokens {
                             tokio::spawn(async move {
-                                if let Ok(http) = backend::twitch::client() {
-                                    let _ = backend::twitch::auth::revoke(&http, backend::twitch::auth::ID_ROOT, &access).await;
-                                    let _ = backend::twitch::auth::revoke(&http, backend::twitch::auth::ID_ROOT, &refresh).await;
+                                let router = crate::net::route::router();
+                                router.mark(&config.account_id(), config.use_tor);
+                                if !router.routed(&config.account_id()) || router.ready(|_| {}).await.is_ok() {
+                                    backend::telegram::connect::sign_out(&state, &config).await;
                                 }
                             });
                         }
+                        if let Some((access, refresh, use_tor)) = twitch_tokens {
+                            tokio::spawn(async move {
+                                let route = crate::net::route::SignInRoute::capture("twitch-revoke", false, use_tor);
+                                if route.prepare(|_| {}).await.is_ok() {
+                                    if let Ok(http) = backend::twitch::client_routed(route.routed()) {
+                                        let _ = backend::twitch::auth::revoke(&http, backend::twitch::auth::ID_ROOT, &access).await;
+                                        let _ = backend::twitch::auth::revoke(&http, backend::twitch::auth::ID_ROOT, &refresh).await;
+                                    }
+                                }
+                            });
+                        }
+                        state.accounts.mark_all_in_router(crate::net::route::router());
                         (Some(ok_node()), None)
                     }
                     Ok(false) => (None, Some("no such account".to_string())),
@@ -5366,7 +5374,11 @@ pub async fn dispatch(
         "addDiscordAccount" => {
             let login_id = format!("discord-login-{}", crate::model::next_message_id());
             let reauth = p_str_opt(params, "accountId").map(String::from);
-            backend::discord::start_qr_login(state.clone(), login_id.clone(), reauth);
+            let route = match capture_sign_in_route(state, "discord", params, reauth.as_deref()).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            backend::discord::start_qr_login(state.clone(), login_id.clone(), reauth, route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5384,7 +5396,11 @@ pub async fn dispatch(
             };
             let login_id = format!("discord-login-{}", crate::model::next_message_id());
             let reauth = p_str_opt(params, "accountId").map(String::from);
-            match backend::discord::finish_token_login(state, &login_id, token.to_string(), reauth).await {
+            let route = match capture_sign_in_route(state, "discord", params, reauth.as_deref()).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            match backend::discord::finish_token_login(state, &login_id, token.to_string(), reauth, route).await {
                 Ok(()) => (Some(ok_node()), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -5403,14 +5419,16 @@ pub async fn dispatch(
                 _ => return (None, Some("addSneedChatAccount requires \"username\" and \"password\"".to_string())),
             };
             let username_for_cookies = username.clone();
+            let existing_id = format!("sneedchat:{username_for_cookies}");
+            let existing_routed = state.accounts.is_routed(&existing_id) || p_str_opt(params, "accountId").is_some_and(|id| state.accounts.is_routed(id));
             let config = crate::accounts::SneedChatAccountConfig {
                 username,
                 password,
                 totp_secret: p_str_opt(params, "totpSecret").map(str::trim).filter(|s| !s.is_empty()).map(String::from),
                 host: p_str_opt(params, "host").map(String::from).unwrap_or_else(|| backend::sneedchat::DEFAULT_ONION.to_string()),
                 tor_mode: p_str_opt(params, "torMode").map(String::from).unwrap_or_else(|| "embedded".to_string()),
-                // The open internet unless asked otherwise.
-                use_tor: p_bool(params, "useTor", false),
+                // The open internet unless asked otherwise or an existing account is already routed.
+                use_tor: p_bool(params, "useTor", false) || existing_routed,
                 // Never strict at sign-in; the account store keeps an existing
                 // account's strict routing across a re-login.
                 strict_route: false,
@@ -5687,6 +5705,7 @@ pub async fn dispatch(
             let was = state.accounts.route_level_of(id);
             match state.accounts.set_route_level(id, level) {
                 Ok(true) => {
+                    state.accounts.mark_all_in_router(crate::net::route::router());
                     let tunnelled = |l: &Option<String>| l.as_deref().is_some_and(|l| l != "clearnet");
                     if tunnelled(&was) != (level != "clearnet") {
                         respawn_account(state, id);
@@ -5706,6 +5725,7 @@ pub async fn dispatch(
             };
             match state.accounts.set_routed(id, p_bool(params, "enabled", false)) {
                 Ok(true) => {
+                    state.accounts.mark_all_in_router(crate::net::route::router());
                     respawn_account(state, id);
                     (Some(ok_node()), None)
                 }
@@ -5752,8 +5772,13 @@ pub async fn dispatch(
                 (Some(h), Some(u), Some(p)) => (h.to_string(), u.to_string(), p.to_string()),
                 _ => return (None, Some("addMatrixAccount requires \"homeserverUrl\", \"userId\" and \"password\"".to_string())),
             };
+            let existing_id = format!("matrix:{username}");
+            let route = match capture_sign_in_route(state, "matrix", params, Some(&existing_id)).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("matrix-login-{}", crate::model::next_message_id());
-            backend::matrix::start_login(state.clone(), login_id.clone(), homeserver_url, username, password);
+            backend::matrix::start_login(state.clone(), login_id.clone(), homeserver_url, username, password, route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5767,8 +5792,12 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("addMatrixAccountQr requires \"homeserverUrl\"".to_string()));
             };
+            let route = match capture_sign_in_route(state, "matrix", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("matrix-qr-{}", crate::model::next_message_id());
-            backend::matrix::start_qr_login(state.clone(), login_id.clone(), homeserver_url.to_string());
+            backend::matrix::start_qr_login(state.clone(), login_id.clone(), homeserver_url.to_string(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5787,8 +5816,12 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("addMatrixAccountDeviceCode requires \"homeserverUrl\"".to_string()));
             };
+            let route = match capture_sign_in_route(state, "matrix", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("matrix-device-{}", crate::model::next_message_id());
-            backend::matrix::start_device_login(state.clone(), login_id.clone(), homeserver_url.to_string());
+            backend::matrix::start_device_login(state.clone(), login_id.clone(), homeserver_url.to_string(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5798,11 +5831,16 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("matrixAuthMetadata requires \"homeserverUrl\"".to_string()));
             };
-            let resolved = match backend::matrix::http::resolve_homeserver(homeserver_url).await {
+            let route = match capture_sign_in_route(state, "matrix-lookup", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            let routed = route.routed();
+            let resolved = match backend::matrix::http::resolve_homeserver_routed(homeserver_url, routed).await {
                 Ok(v) => v,
                 Err(e) => return (None, Some(format!("{e:#}"))),
             };
-            match backend::matrix::oidc::auth_metadata(&resolved).await {
+            match backend::matrix::oidc::auth_metadata(&resolved, routed).await {
                 Ok(Some(m)) => (
                     Some(serde_json::json!({
                         "delegated": true,
@@ -5810,7 +5848,7 @@ pub async fn dispatch(
                         "accountManagementUri": m.account_management_uri,
                         // Whether a QR sign-in can work here: the server says it
                         // keeps sign-in mailboxes (MSC4108).
-                        "qr": backend::matrix::qrlogin::advertises_qr(&resolved).await,
+                        "qr": backend::matrix::qrlogin::advertises_qr(&resolved, routed).await,
                     })),
                     None,
                 ),
@@ -5827,13 +5865,17 @@ pub async fn dispatch(
                 (Some(h), Some(u), Some(p)) => (h.to_string(), u.to_string(), p.to_string()),
                 _ => return (None, Some("registerMatrixAccount requires \"homeserverUrl\", \"username\" and \"password\"".to_string())),
             };
+            let route = match capture_sign_in_route(state, "matrix", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             // Optional, and optional is the whole point: a homeserver open to
             // the world asks for nothing, and one that is not hands out an
             // invitation token instead. Sent only where the server's own
             // flows ask for it.
             let token = p_str_opt(params, "registrationToken").map(str::trim).filter(|t| !t.is_empty()).map(|t| t.to_string());
             let login_id = format!("matrix-register-{}", crate::model::next_message_id());
-            backend::matrix::start_registration(state.clone(), login_id.clone(), homeserver_url, username, password, token);
+            backend::matrix::start_registration(state.clone(), login_id.clone(), homeserver_url, username, password, token, route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5846,7 +5888,11 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("matrixRegistrationFlows requires \"homeserverUrl\"".to_string()));
             };
-            match backend::matrix::registration_flows(homeserver_url).await {
+            let route = match capture_sign_in_route(state, "matrix-lookup", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            match backend::matrix::registration_flows(homeserver_url, route.routed()).await {
                 Ok((open, needs_token, wants)) => (
                     Some(serde_json::json!({ "open": open, "needsToken": needs_token, "wants": wants })),
                     None,
@@ -5862,7 +5908,11 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("matrixLoginFlows requires \"homeserverUrl\"".to_string()));
             };
-            match backend::matrix::login_flows(homeserver_url).await {
+            let route = match capture_sign_in_route(state, "matrix-lookup", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            match backend::matrix::login_flows(homeserver_url, route.routed()).await {
                 Ok(flows) => (Some(serde_json::json!({ "flows": flows })), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
@@ -5875,12 +5925,17 @@ pub async fn dispatch(
             let Some(homeserver_url) = p_str_opt(params, "homeserverUrl") else {
                 return (None, Some("addMatrixAccountSso requires \"homeserverUrl\"".to_string()));
             };
+            let route = match capture_sign_in_route(state, "matrix", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("matrix-login-{}", crate::model::next_message_id());
             backend::matrix::start_sso_login(
                 state.clone(),
                 login_id.clone(),
                 homeserver_url.to_string(),
                 p_str_opt(params, "provider").map(|s| s.to_string()),
+                route,
             );
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
@@ -5903,15 +5958,24 @@ pub async fn dispatch(
             let (Some(username), Some(password)) = (p_str_opt(params, "username"), p_str_opt(params, "password")) else {
                 return (None, Some("addSteamAccount requires \"username\" and \"password\"".to_string()));
             };
+            let existing_id = format!("steam:{}", username.trim().to_lowercase());
+            let route = match capture_sign_in_route(state, "steam", params, Some(&existing_id)).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("steam-{}", crate::model::next_message_id());
-            backend::steam::login::start(state.clone(), login_id.clone(), username.to_string(), password.to_string());
+            backend::steam::login::start(state.clone(), login_id.clone(), username.to_string(), password.to_string(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
         // The same by scanning a code with the Steam app on a phone: nothing is typed.
         "addSteamAccountQr" => {
+            let route = match capture_sign_in_route(state, "steam", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("steam-{}", crate::model::next_message_id());
-            backend::steam::login::start_qr(state.clone(), login_id.clone());
+            backend::steam::login::start_qr(state.clone(), login_id.clone(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -5919,9 +5983,13 @@ pub async fn dispatch(
         // wait for. Twitch's chat is public, so an anonymous reader sees every
         // channel it is pointed at, and one that signs in later gets to send.
         "addTwitchAccount" => {
+            let route = match capture_sign_in_route(state, "twitch", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let config = crate::accounts::TwitchAccountConfig {
                 anonymous: true,
-                use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("twitch")),
+                use_tor: route.use_tor(),
                 ..Default::default()
             };
             match state.accounts.add_twitch(config) {
@@ -5937,8 +6005,12 @@ pub async fn dispatch(
         // code on twitch.tv - so this answers with an id and the rest is
         // events: see backend/twitch/login.rs.
         "startTwitchLogin" => {
+            let route = match capture_sign_in_route(state, "twitch", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("twitch-{}", crate::model::next_message_id());
-            backend::twitch::login::start(state.clone(), login_id.clone());
+            backend::twitch::login::start(state.clone(), login_id.clone(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -6100,8 +6172,12 @@ pub async fn dispatch(
             let Ok(api_id) = i32::try_from(api_id) else {
                 return (None, Some("that api_id is not a number Telegram would have given".to_string()));
             };
+            let route = match capture_sign_in_route(state, "telegram", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("telegram-{}", crate::model::next_message_id());
-            backend::telegram::login::start(state.clone(), login_id.clone(), api_id, api_hash.trim().to_string(), phone.to_string());
+            backend::telegram::login::start(state.clone(), login_id.clone(), api_id, api_hash.trim().to_string(), phone.to_string(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -6334,8 +6410,12 @@ pub async fn dispatch(
             let Ok(api_id) = i32::try_from(api_id) else {
                 return (None, Some("that api_id is not a number Telegram would have given".to_string()));
             };
+            let route = match capture_sign_in_route(state, "telegram", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("telegram-{}", crate::model::next_message_id());
-            backend::telegram::login::start_qr(state.clone(), login_id.clone(), api_id, api_hash.trim().to_string());
+            backend::telegram::login::start_qr(state.clone(), login_id.clone(), api_id, api_hash.trim().to_string(), route);
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
 
@@ -6343,17 +6423,21 @@ pub async fn dispatch(
         // is the official one when it is left out.
         "addStoatAccount" | "addStoatAccountToken" => {
             let instance = p_str(params, "instance", "").to_string();
+            let route = match capture_sign_in_route(state, "stoat", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("stoat-{}", crate::model::next_message_id());
             if method == "addStoatAccount" {
                 let (Some(email), Some(password)) = (p_str_opt(params, "email"), p_str_opt(params, "password")) else {
                     return (None, Some("addStoatAccount requires \"email\" and \"password\"".to_string()));
                 };
-                backend::stoat::login::start(state.clone(), login_id.clone(), instance, email.to_string(), password.to_string());
+                backend::stoat::login::start(state.clone(), login_id.clone(), instance, email.to_string(), password.to_string(), route);
             } else {
                 let Some(token) = p_str_opt(params, "token") else {
                     return (None, Some("addStoatAccountToken requires \"token\"".to_string()));
                 };
-                backend::stoat::login::start_token(state.clone(), login_id.clone(), instance, token.to_string());
+                backend::stoat::login::start_token(state.clone(), login_id.clone(), instance, token.to_string(), route);
             }
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
@@ -6362,19 +6446,23 @@ pub async fn dispatch(
         // is the official one when it is left out.
         "addFluxerAccount" | "addFluxerAccountToken" => {
             let instance = p_str(params, "instance", "").to_string();
+            let route = match capture_sign_in_route(state, "fluxer", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("fluxer-{}", crate::model::next_message_id());
             match method {
                 "addFluxerAccount" => {
                     let (Some(login), Some(password)) = (p_str_opt(params, "login"), p_str_opt(params, "password")) else {
                         return (None, Some("addFluxerAccount requires \"login\" and \"password\"".to_string()));
                     };
-                    backend::fluxer::login::start(state.clone(), login_id.clone(), instance, login.to_string(), password.to_string());
+                    backend::fluxer::login::start(state.clone(), login_id.clone(), instance, login.to_string(), password.to_string(), route);
                 }
                 _ => {
                     let Some(token) = p_str_opt(params, "token") else {
                         return (None, Some("addFluxerAccountToken requires \"token\"".to_string()));
                     };
-                    backend::fluxer::login::start_token(state.clone(), login_id.clone(), instance, token.to_string());
+                    backend::fluxer::login::start_token(state.clone(), login_id.clone(), instance, token.to_string(), route);
                 }
             }
             (Some(serde_json::json!({ "loginId": login_id })), None)
@@ -6385,17 +6473,21 @@ pub async fn dispatch(
         // sign-in page left (`madeHere`, from the window's sign-in window, for single sign-on).
         "addMattermostAccount" | "addMattermostAccountToken" => {
             let server = p_str(params, "server", "").to_string();
+            let route = match capture_sign_in_route(state, "mattermost", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let login_id = format!("mattermost-{}", crate::model::next_message_id());
             if method == "addMattermostAccount" {
                 let (Some(login), Some(password)) = (p_str_opt(params, "login"), p_str_opt(params, "password")) else {
                     return (None, Some("addMattermostAccount requires \"login\" and \"password\"".to_string()));
                 };
-                backend::mattermost::login::start(state.clone(), login_id.clone(), server, login.to_string(), password.to_string());
+                backend::mattermost::login::start(state.clone(), login_id.clone(), server, login.to_string(), password.to_string(), route);
             } else {
                 let Some(token) = p_str_opt(params, "token") else {
                     return (None, Some("addMattermostAccountToken requires \"token\"".to_string()));
                 };
-                backend::mattermost::login::start_token(state.clone(), login_id.clone(), server, token.to_string(), p_bool(params, "madeHere", false));
+                backend::mattermost::login::start_token(state.clone(), login_id.clone(), server, token.to_string(), p_bool(params, "madeHere", false), route);
             }
             (Some(serde_json::json!({ "loginId": login_id })), None)
         }
@@ -6406,8 +6498,11 @@ pub async fn dispatch(
             let Some(token) = p_str_opt(params, "token") else {
                 return (None, Some("addSlackAccount requires \"token\"".to_string()));
             };
-            let use_tor = p_bool(params, "useTor", false);
-            match backend::slack::login::add(state, token, p_str(params, "cookie", ""), p_str(params, "appToken", ""), p_str_opt(params, "url"), use_tor).await {
+            let route = match capture_sign_in_route(state, "slack", params, p_str_opt(params, "accountId")).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
+            match backend::slack::login::add(state, token, p_str(params, "cookie", ""), p_str(params, "appToken", ""), p_str_opt(params, "url"), &route).await {
                 Ok(saved) => {
                     if let Err(e) = backend::slack::workspaces::signed_in(state, &saved, p_str(params, "jar", "")) {
                         return (None, Some(format!("{e:#}")));
@@ -6790,6 +6885,8 @@ pub async fn dispatch(
             if !pin.trim().is_empty() && backend::xmpp::transport::normalise_pin(pin).is_none() {
                 return (None, Some("the pinned certificate must be a SHA-256 fingerprint (64 hex digits)".to_string()));
             }
+            let existing_xmpp_id = format!("xmpp:{jid}");
+            let existing_routed = state.accounts.is_routed(&existing_xmpp_id) || p_str_opt(params, "accountId").is_some_and(|id| state.accounts.is_routed(id));
             let config = crate::accounts::XmppAccountConfig {
                 jid,
                 password: password.to_string(),
@@ -6799,8 +6896,8 @@ pub async fn dispatch(
                 ca_pem: p_str(params, "caPem", "").to_string(),
                 pin_sha256: backend::xmpp::transport::normalise_pin(pin).unwrap_or_default(),
                 resource: p_str(params, "resource", "").trim().to_string(),
-                // The form's Tor switch: without it the account was made unrouted and connected directly.
-                use_tor: p_bool(params, "useTor", false),
+                // The form's Tor switch (or existing account's route, never lowered).
+                use_tor: p_bool(params, "useTor", false) || existing_routed,
                 client_cert_pem: client_cert_pem.clone(),
                 anonymous,
                 ..Default::default()
@@ -7278,10 +7375,12 @@ pub async fn dispatch(
             if domain.is_empty() {
                 return (None, Some("the server's address is needed".to_string()));
             }
-            let routed_key = format!("xmpp-registration:{domain}");
-            crate::net::route::router().mark(&routed_key, params.get("useTor").and_then(|v| v.as_bool()).unwrap_or(false));
+            let route = match capture_sign_in_route(state, "xmpp-registration", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let settings = backend::xmpp::transport::Settings {
-                account_id: routed_key,
+                account_id: route.key().to_string(),
                 host: p_str(params, "host", "").trim().to_string(),
                 port: params.get("port").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()).unwrap_or(0),
                 direct: p_str(params, "security", "starttls") == "direct",
@@ -7315,7 +7414,7 @@ pub async fn dispatch(
                 security: if settings.websocket { "websocket".into() } else if settings.direct { "direct".into() } else { "starttls".into() },
                 ca_pem: settings.ca_pem,
                 pin_sha256: settings.pin_sha256,
-                use_tor: params.get("useTor").and_then(|v| v.as_bool()).unwrap_or(false),
+                use_tor: route.use_tor(),
                 ..Default::default()
             };
             match state.accounts.add_xmpp(config) {
@@ -7597,8 +7696,12 @@ pub async fn dispatch(
         // Linking Signal: a QR code to scan with Signal on the phone that has the account (backend/signal/link.rs). An id
         // now and the rest as events.
         "addSignalAccount" => {
+            let route = match capture_sign_in_route(state, "signal", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let link_id = format!("signal-{}", crate::model::next_message_id());
-            backend::signal::link::start(state.clone(), link_id.clone());
+            backend::signal::link::start(state.clone(), link_id.clone(), route);
             (Some(serde_json::json!({ "loginId": link_id })), None)
         }
 
@@ -8333,10 +8436,14 @@ pub async fn dispatch(
         },
 
         "addKickAccount" => {
+            let route = match capture_sign_in_route(state, "kick", params, None).await {
+                Ok(r) => r,
+                Err(e) => return (None, Some(e)),
+            };
             let token = p_str_opt(params, "token")
                 .map(backend::kick::api::bare_token)
                 .filter(|t| !t.is_empty());
-            let http = match backend::kick::api::client() {
+            let http = match backend::kick::api::client_routed(route.routed()) {
                 Ok(c) => c,
                 Err(e) => return (None, Some(format!("{e:#}"))),
             };
@@ -8362,7 +8469,7 @@ pub async fn dispatch(
                 // token - the second one would put back every channel the
                 // person had closed.
                 followed_synced: existing.as_ref().is_some_and(|e| e.followed_synced),
-                use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("kick")),
+                use_tor: route.use_tor(),
                 // Never strict at sign-in; the account store keeps an existing
                 // account's strict routing across a re-login.
                 strict_route: false,

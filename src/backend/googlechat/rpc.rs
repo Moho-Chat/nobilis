@@ -261,15 +261,11 @@ async fn add_account(state: &AppState, params: &Value) -> Result<String, String>
         return Err(format!("The Google sign-in did not finish: the session is missing {}. Try signing in again", missing.join(", ")));
     }
     let user_agent = p_str(params, "userAgent").unwrap_or(session::DEFAULT_USER_AGENT).to_string();
-    let use_tor = params.get("useTor").and_then(Value::as_bool).unwrap_or(false);
-
-    let key = crate::net::route::pending_key("googlechat");
-    let router = crate::net::route::router();
-    router.mark(&key, use_tor);
-    if use_tor || router.tunnel_all() {
-        router.ready(|_| {}).await.map_err(|e| format!("Tor or the proxy is not ready: {e:#}"))?;
-    }
-    let api = Api::new(Session::new(&key, cookies, &user_agent));
+    let requested_use_tor = params.get("useTor").and_then(Value::as_bool).unwrap_or(false);
+    let existing_use_tor = p_str(params, "accountId").is_some_and(|id| state.accounts.is_routed(id));
+    let route = crate::net::route::SignInRoute::capture("googlechat", requested_use_tor, existing_use_tor);
+    route.prepare(|_| {}).await.map_err(|e| format!("Tor or the proxy is not ready: {e:#}"))?;
+    let api = Api::new(Session::new(route.key(), cookies, &user_agent));
     let status = api.self_user_status().await.map_err(|e| e.to_string())?;
     let gaia = status.user_status.and_then(|s| s.user_id).map(|u| u.id().to_string()).filter(|s| !s.is_empty()).ok_or("Google Chat did not say whose session this is")?;
     // Re-signing an account from its menu must be the same Google account, or it would quietly become another one.
@@ -293,7 +289,7 @@ async fn add_account(state: &AppState, params: &Value) -> Result<String, String>
         name,
         cookies: api.session.cookies(),
         user_agent,
-        use_tor,
+        use_tor: route.use_tor(),
         ..Default::default()
     };
     let saved = state.accounts.add_googlechat(config).map_err(|e| format!("{e:#}"))?;

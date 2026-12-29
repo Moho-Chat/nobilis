@@ -440,26 +440,32 @@ fn pause_for(seconds: Option<&str>) -> Duration {
 
 /// The client for requests made under `key` - the account's token, or its
 /// id - routed through Tor or the configured proxy when that account is.
+/// Unknown tokens fail closed (treated as routed).
 pub(super) fn http_client_for(key: &str) -> reqwest::Client {
-    discord_client(crate::net::route::router().routed(key), true)
+    discord_client(crate::net::route::router().routed_token(key), true)
 }
 
 /// The client for a request that is not for Discord's API but is made on an account's behalf - an upload to the storage
 /// address Discord hands out - routed as the account is, and carrying none of the headers that belong to the API.
 pub(super) fn bare_client_for(key: &str) -> reqwest::Client {
-    discord_client(crate::net::route::router().routed(key), false)
+    discord_client(crate::net::route::router().routed_token(key), false)
 }
 
 /// The client for requests that belong to no account yet - the sign-in - or
 /// that cannot say whose they are, such as a thumbnail off the CDN. Routed
-/// when the add form's switch says so, or when any Discord account is.
+/// when tunnel-all is on or when any Discord account is routed.
 pub(super) fn anonymous_client() -> reqwest::Client {
     let router = crate::net::route::router();
-    discord_client(router.routed(&crate::net::route::pending_key("discord")) || router.wanted(SHARED_KEY), false)
+    discord_client(router.tunnel_all() || router.wanted(SHARED_KEY), false)
+}
+
+/// A Discord client routed explicitly by a per-sign-in choice.
+pub(super) fn client_routed(routed: bool, api: bool) -> reqwest::Client {
+    discord_client(routed, api)
 }
 
 /// Marked while any Discord account is routed.
-pub(super) const SHARED_KEY: &str = "discord:any-routed";
+pub(crate) const SHARED_KEY: &str = "discord:any-routed";
 
 /// `api` clients say which install, language and timezone they are (see `install_headers`); the others - the CDN,
 /// the sign-in before there is an account - do not, since nothing there asks.

@@ -99,20 +99,20 @@ enum Method {
 }
 
 /// Starts a sign-in by phone number. Answers at once; the rest is events.
-pub fn start(state: AppState, login_id: String, api_id: i32, api_hash: String, phone: String) {
-    begin(state, login_id, api_id, api_hash, Method::Phone(phone));
+pub fn start(state: AppState, login_id: String, api_id: i32, api_hash: String, phone: String, route: crate::net::route::SignInRoute) {
+    begin(state, login_id, api_id, api_hash, Method::Phone(phone), route);
 }
 
 /// Starts a sign-in by QR code. Answers at once; the rest is events.
-pub fn start_qr(state: AppState, login_id: String, api_id: i32, api_hash: String) {
-    begin(state, login_id, api_id, api_hash, Method::Qr);
+pub fn start_qr(state: AppState, login_id: String, api_id: i32, api_hash: String, route: crate::net::route::SignInRoute) {
+    begin(state, login_id, api_id, api_hash, Method::Qr, route);
 }
 
-fn begin(state: AppState, login_id: String, api_id: i32, api_hash: String, method: Method) {
+fn begin(state: AppState, login_id: String, api_id: i32, api_hash: String, method: Method, route: crate::net::route::SignInRoute) {
     let (tx, rx) = mpsc::unbounded_channel();
     waiting().lock().unwrap().insert(login_id.clone(), tx);
     tokio::spawn(async move {
-        let outcome = flow(&state, &login_id, api_id, &api_hash, method, rx).await;
+        let outcome = flow(&state, &login_id, api_id, &api_hash, method, route, rx).await;
         waiting().lock().unwrap().remove(&login_id);
         match outcome {
             Ok(Some(saved)) => {
@@ -144,7 +144,7 @@ async fn answer(rx: &mut mpsc::UnboundedReceiver<Answer>) -> Option<Answer> {
     tokio::time::timeout(PATIENCE, rx.recv()).await.ok().flatten()
 }
 
-async fn flow(state: &AppState, login_id: &str, api_id: i32, api_hash: &str, method: Method, mut rx: mpsc::UnboundedReceiver<Answer>) -> Result<Option<TelegramAccountConfig>> {
+async fn flow(state: &AppState, login_id: &str, api_id: i32, api_hash: &str, method: Method, route: crate::net::route::SignInRoute, mut rx: mpsc::UnboundedReceiver<Answer>) -> Result<Option<TelegramAccountConfig>> {
     if api_id <= 0 || api_hash.trim().is_empty() {
         bail!("an api_id and an api_hash are needed: get them at my.telegram.org/apps");
     }
@@ -154,7 +154,7 @@ async fn flow(state: &AppState, login_id: &str, api_id: i32, api_hash: &str, met
     };
     status(state, login_id, "Connecting to Telegram");
     let session = Arc::new(FileSession::fresh(session::path_for_login(login_id)));
-    let mut link = link::open(state, &crate::net::route::pending_key("telegram"), api_id, session.clone()).await?;
+    let mut link = link::open(state, route.key(), api_id, session.clone()).await?;
     let outcome = match &typed_phone {
         Some(phone) => signed_in(state, login_id, &link, api_hash, phone, &mut rx).await,
         None => scanned(state, login_id, &mut link, api_id, api_hash, &mut rx).await,
@@ -182,7 +182,7 @@ async fn flow(state: &AppState, login_id: &str, api_id: i32, api_hash: &str, met
         user_id: user.id().bare_id_unchecked(),
         username: user.username().map(str::to_string),
         name: user.full_name(),
-        use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("telegram")),
+        use_tor: route.use_tor(),
         ..Default::default()
     };
     // The session is this account's now: under its own name, and written before the connection that made it closes.

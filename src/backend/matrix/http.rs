@@ -9,9 +9,14 @@ use serde_json::Value;
 
 /// The client for requests made with `key` - an account's access token -
 /// routed through Tor or the configured proxy when that account is.
+/// Unknown tokens fail closed (treated as routed).
 pub fn http_client_for(key: &str) -> reqwest::Client {
     let router = crate::net::route::router();
-    matrix_client(router.routed(key))
+    matrix_client(router.routed_token(key))
+}
+
+pub fn client_routed(routed: bool) -> reqwest::Client {
+    matrix_client(routed)
 }
 
 fn matrix_client(routed: bool) -> reqwest::Client {
@@ -46,16 +51,12 @@ fn matrix_client(routed: bool) -> reqwest::Client {
     })
 }
 
-/// The client for requests that carry no account's token: discovery, the
-/// login and registration flows, the sign-in itself, and the public reads -
-/// room directories, peeks - a signed-in account makes too.
-///
-/// Routed when the add form's switch says so, and whenever any Matrix account
-/// is routed: a request with no token cannot say whose it is, and guessing
-/// "nobody's" would send a routed account's room search out directly.
+/// The client for requests that carry no account's token and no per-sign-in
+/// route: public reads a signed-in account makes. Routed when tunnel-all is on
+/// or whenever any Matrix account is routed.
 pub fn anonymous_client() -> reqwest::Client {
     let router = crate::net::route::router();
-    matrix_client(router.routed(&crate::net::route::pending_key("matrix")) || router.wanted(SHARED_KEY))
+    matrix_client(router.tunnel_all() || router.wanted(SHARED_KEY))
 }
 
 /// Marked while any Matrix account is routed.
@@ -85,12 +86,12 @@ pub const SHARED_KEY: &str = "matrix:any-routed";
 ///
 /// A server that publishes nothing keeps the address as given, which is the
 /// right answer for a homeserver on its own domain.
-pub async fn resolve_homeserver(typed: &str) -> Result<String> {
+pub async fn resolve_homeserver_routed(typed: &str, routed: bool) -> Result<String> {
     let with_scheme = normalise_homeserver(typed)?;
     // Best-effort by design: a server with no well-known is the ordinary case,
     // and so is one that answers with something that is not JSON. Either way
     // the address as given is the answer.
-    match discover(&with_scheme).await {
+    match discover(&with_scheme, routed).await {
         Some(delegated) => Ok(delegated),
         None => Ok(with_scheme),
     }
@@ -113,9 +114,9 @@ fn normalise_homeserver(typed: &str) -> Result<String> {
     Ok(with_scheme)
 }
 
-async fn discover(base: &str) -> Option<String> {
+async fn discover(base: &str, routed: bool) -> Option<String> {
     let url = format!("{}/.well-known/matrix/client", base.trim_end_matches('/'));
-    let resp = anonymous_client().get(&url).send().await.ok()?;
+    let resp = matrix_client(routed).get(&url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -156,13 +157,18 @@ pub enum Attempt {
 }
 
 /// A POST whose 401 is an answer rather than a failure.
-pub async fn post_json_uia(url: &str, body: Value) -> Result<Attempt> {
-    let resp = anonymous_client().post(url).json(&body).send().await.context("request failed")?;
+pub async fn post_json_uia(url: &str, body: Value, routed: bool) -> Result<Attempt> {
+    let resp = matrix_client(routed).post(url).json(&body).send().await.context("request failed")?;
     if resp.status().as_u16() == 401 {
         let challenge: Value = resp.json().await.context("invalid JSON in the authentication challenge")?;
         return Ok(Attempt::NeedsAuth(challenge));
     }
     handle_response(resp).await.map(Attempt::Done)
+}
+
+pub async fn post_json_routed(url: &str, body: Value, routed: bool) -> Result<Value> {
+    let resp = matrix_client(routed).post(url).json(&body).send().await.context("request failed")?;
+    handle_response(resp).await
 }
 
 pub async fn post_json(url: &str, token: Option<&str>, body: Value) -> Result<Value> {
@@ -178,25 +184,21 @@ pub async fn post_json(url: &str, token: Option<&str>, body: Value) -> Result<Va
     handle_response(resp).await
 }
 
-/// A GET with no credential, for the handful of endpoints that take none -
-/// asking a homeserver how it lets people sign in is the first thing that
-/// happens, before there is anybody to be.
-pub async fn get_json_anonymous(url: &str) -> Result<Value> {
-    let resp = anonymous_client().get(url).send().await.context("request failed")?;
+/// A GET with no credential, routed explicitly by a per-sign-in or per-account choice.
+pub async fn get_json_routed(url: &str, routed: bool) -> Result<Value> {
+    let resp = matrix_client(routed).get(url).send().await.context("request failed")?;
     handle_response(resp).await
 }
 
-/// A POST with no credential, for the same reason as the GET above: an
-/// account provider is asked to register this client before there is any
-/// account to act as.
-pub async fn post_json_anonymous(url: &str, body: Value) -> Result<Value> {
-    let resp = anonymous_client().post(url).json(&body).send().await.context("request failed")?;
+/// A POST with no credential, routed explicitly by a per-sign-in choice.
+pub async fn post_json_anonymous_routed(url: &str, body: Value, routed: bool) -> Result<Value> {
+    let resp = matrix_client(routed).post(url).json(&body).send().await.context("request failed")?;
     handle_response(resp).await
 }
 
 /// A form POST, which is what OAuth 2.0 endpoints take rather than JSON.
-pub async fn post_form_anonymous(url: &str, fields: &[(&str, &str)]) -> Result<Value> {
-    let resp = anonymous_client().post(url).form(fields).send().await.context("request failed")?;
+pub async fn post_form_routed(url: &str, fields: &[(&str, &str)], routed: bool) -> Result<Value> {
+    let resp = matrix_client(routed).post(url).form(fields).send().await.context("request failed")?;
     handle_response(resp).await
 }
 
@@ -206,8 +208,8 @@ pub async fn post_form_anonymous(url: &str, fields: &[(&str, &str)]) -> Result<V
 /// a perfectly ordinary step in a sign-in that has not finished - and
 /// `handle_response` correctly turns a 403 into an error. Polling needs to
 /// read the body either way, so it asks for both and decides for itself.
-pub async fn post_form_anonymous_raw(url: &str, fields: &[(&str, &str)]) -> Result<(u16, Value)> {
-    let resp = anonymous_client().post(url).form(fields).send().await.context("request failed")?;
+pub async fn post_form_raw_routed(url: &str, fields: &[(&str, &str)], routed: bool) -> Result<(u16, Value)> {
+    let resp = matrix_client(routed).post(url).form(fields).send().await.context("request failed")?;
     let status = resp.status().as_u16();
     let text = resp.text().await.context("reading the reply")?;
     let body = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
@@ -402,6 +404,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_put_the_server_limits_is_asked_again_after_the_wait() {
+        crate::net::route::router().mark("token", false);
         let url = server_saying(vec![LIMITED, OK]).await;
         let started = std::time::Instant::now();
         let answer = put_json(&url, "token", serde_json::json!({ "presence": "online" })).await;
@@ -411,6 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wait_too_long_to_sit_through_is_handed_back_as_the_wait() {
+        crate::net::route::router().mark("token", false);
         const LONG: &str = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 66\r\n\r\n{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"x\",\"retry_after_ms\":60000}  ";
         let url = server_saying(vec![LONG]).await;
         let err = put_json(&url, "token", serde_json::json!({})).await.unwrap_err();
@@ -453,5 +457,35 @@ mod tests {
     fn says_so_when_there_is_nothing_to_resolve() {
         assert!(normalise_homeserver("").is_err());
         assert!(normalise_homeserver("   ").is_err());
+    }
+
+    #[tokio::test]
+    async fn unmarked_token_fails_closed_instead_of_connecting_directly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reached_bg = reached.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                reached_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+            }
+        });
+        let url = format!("http://{addr}/_matrix/client/v3/account/whoami");
+
+        // An unregistered token must fail closed and never hit the local server directly (D20).
+        let err = get_json(&url, "unmarked-d20-matrix-token").await;
+        assert!(err.is_err(), "unknown token unexpectedly succeeded directly");
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst), "unknown token contacted server directly");
+
+        // A genuinely direct token marked `false` succeeds normally.
+        crate::net::route::router().mark("marked-direct-d20-matrix-token", false);
+        let ok = get_json(&url, "marked-direct-d20-matrix-token").await;
+        assert!(ok.is_ok(), "marked direct token should reach server: {ok:?}");
+        assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
+        server.abort();
     }
 }

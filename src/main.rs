@@ -390,6 +390,10 @@ async fn run() -> Result<()> {
         tunnel_all: false,
     });
     net::route::install(Arc::new(net::route::Router::open(opts.data_dir.join("net.toml"), tor.clone(), carried)));
+    // Mark every stored account (including disconnected ones) and their tokens
+    // before any connection or RPC runs, so unknown-token fail-closed routing
+    // knows genuinely direct accounts and never leaks disconnected routed ones.
+    accounts.mark_all_in_router(net::route::router());
     let state = AppState {
         store: Arc::new(store),
         accounts: Arc::new(accounts),

@@ -45,7 +45,7 @@ pub fn normalize_cookie(raw: &str) -> String {
 }
 
 /// Checks a session and keeps it as an account. `url` is the workspace's address where the window knew it.
-pub async fn add(state: &AppState, token: &str, cookie: &str, app_token: &str, url: Option<&str>, use_tor: bool) -> Result<SlackAccountConfig> {
+pub async fn add(state: &AppState, token: &str, cookie: &str, app_token: &str, url: Option<&str>, route: &crate::net::route::SignInRoute) -> Result<SlackAccountConfig> {
     let token = token.trim().to_string();
     let kind = token_kind(&token).ok_or_else(|| anyhow!("that does not look like a Slack token (they begin xoxc- or xoxp-)"))?;
     match kind {
@@ -62,13 +62,9 @@ pub async fn add(state: &AppState, token: &str, cookie: &str, app_token: &str, u
     if !app_token.is_empty() && token_kind(app_token) != Some("app") {
         bail!("that does not look like an app-level token (they begin xapp-)");
     }
-    let key = crate::net::route::pending_key("slack");
-    let router = crate::net::route::router();
-    router.mark(&key, use_tor);
-    if router.routed(&key) {
-        router.ready(|_| {}).await.map_err(|e| anyhow!("starting Tor or reaching the proxy: {e:#}"))?;
-    }
-    let api = Api::new(&key, url.unwrap_or("https://slack.com"), Session { token: token.clone(), cookie: cookie.clone() });
+    route.prepare(|_| {}).await.map_err(|e| anyhow!("starting Tor or reaching the proxy: {e:#}"))?;
+    let key = route.key();
+    let api = Api::new(key, url.unwrap_or("https://slack.com"), Session { token: token.clone(), cookie: cookie.clone() });
     let who = api.call("auth.test", &[]).await.map_err(|e| match e {
         ApiError::Unauthorized(_) => anyhow!("Slack did not accept that session"),
         other => anyhow!("{other}"),
@@ -81,7 +77,7 @@ pub async fn add(state: &AppState, token: &str, cookie: &str, app_token: &str, u
     api.set_base(&base);
     // An account that could never hear anything is not kept: the live connection is asked for now.
     if kind == "token" {
-        super::connect::address(&api, &key, app_token).await.map_err(|e| match e {
+        super::connect::address(&api, key, app_token).await.map_err(|e| match e {
             ApiError::Refused { error, .. } if app_token.is_empty() && matches!(error.as_str(), "missing_scope" | "not_allowed_token_type") => {
                 anyhow!("Slack lets this token read and write but not hear new messages. Give its app's own token (xapp-) beside it, with Socket Mode on")
             }
@@ -105,7 +101,7 @@ pub async fn add(state: &AppState, token: &str, cookie: &str, app_token: &str, u
         cookie,
         app_token: app_token.to_string(),
         method: kind.to_string(),
-        use_tor,
+        use_tor: route.use_tor(),
         unfurl: true,
         ..Default::default()
     };

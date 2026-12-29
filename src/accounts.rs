@@ -1303,10 +1303,12 @@ impl AccountStore {
     pub fn add_sneedchat(&self, mut config: SneedChatAccountConfig) -> Result<SneedChatAccountConfig> {
         let id = config.account_id();
         let mut sneedchat = self.sneedchat.lock().unwrap();
-        // Strict routing survives signing in again, as long as the form still
-        // asks for Tor - see add_discord.
-        if config.use_tor && sneedchat.get(&id).is_some_and(|old| old.strict_route) {
+        // Signing in again keeps a route that was on - see add_discord.
+        if sneedchat.get(&id).is_some_and(|old| old.strict_route) {
             config.strict_route = true;
+        }
+        if sneedchat.get(&id).is_some_and(|old| old.use_tor) {
+            config.use_tor = true;
         }
         sneedchat.insert(id, config.clone());
         self.persist(&self.irc.lock().unwrap(), &self.discord.lock().unwrap(), &sneedchat, &self.matrix.lock().unwrap(), &self.kick.lock().unwrap())?;
@@ -2076,6 +2078,88 @@ impl AccountStore {
             return pick(a.use_tor, a.strict_route);
         }
         self.get_kick(account_id).and_then(|a| pick(a.use_tor, a.strict_route))
+    }
+
+    /// Whether an existing account is routed (either service-level or strict).
+    pub fn is_routed(&self, account_id: &str) -> bool {
+        self.route_level_of(account_id).is_some_and(|l| l != "clearnet")
+    }
+
+    /// Marks every stored account (connected or disconnected) and its tokens
+    /// in the router, along with each service's shared-route flag.
+    pub fn mark_all_in_router(&self, router: &crate::net::route::Router) {
+        for a in self.all_irc() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+        let discord = self.all_discord();
+        let mut any_discord = false;
+        for a in &discord {
+            router.mark(&a.account_id(), a.use_tor);
+            router.mark(&a.token, a.use_tor);
+            any_discord |= a.use_tor;
+        }
+        router.mark(crate::backend::discord::http::SHARED_KEY, any_discord);
+
+        for a in self.all_sneedchat() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+
+        let matrix = self.all_matrix();
+        let mut any_matrix = false;
+        for a in &matrix {
+            router.mark(&a.account_id(), a.use_tor);
+            router.mark(&a.access_token, a.use_tor);
+            any_matrix |= a.use_tor;
+        }
+        router.mark(crate::backend::matrix::http::SHARED_KEY, any_matrix);
+
+        let kick = self.all_kick();
+        let mut any_kick = false;
+        for a in &kick {
+            router.mark(&a.account_id(), a.use_tor);
+            any_kick |= a.use_tor;
+        }
+        router.mark(crate::backend::kick::api::SHARED_KEY, any_kick);
+
+        for a in self.all_steam() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+
+        let twitch = self.all_twitch();
+        let mut any_twitch = false;
+        for a in &twitch {
+            router.mark(&a.account_id(), a.use_tor);
+            any_twitch |= a.use_tor;
+        }
+        router.mark(crate::backend::twitch::SHARED_KEY, any_twitch);
+
+        for a in self.all_telegram() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+        for a in self.all_stoat() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+        for a in self.all_fluxer() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+        for a in self.all_mattermost() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+        for a in self.all_rocketchat() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+        for a in self.all_slack() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+        for a in self.all_googlechat() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+        for a in self.all_signal() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
+        for a in self.all_xmpp() {
+            router.mark(&a.account_id(), a.use_tor);
+        }
     }
 
     /// The old two-way switch: the service tunnel, or none.
@@ -3871,6 +3955,51 @@ mod sealed_at_rest_tests {
         std::fs::write(&path, &tampered).unwrap();
         assert!(AccountStore::open(path.clone()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), tampered, "left as it was");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn mark_all_in_router_covers_disconnected_routed_accounts_and_tokens() {
+        let dir = std::env::temp_dir().join(format!("nobilis-accounts-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = AccountStore::open(dir.join("accounts.toml")).unwrap();
+        let routed_discord = store
+            .add_discord(DiscordAccountConfig {
+                user_id: "111".into(),
+                username: "tor-user".into(),
+                display_name: None,
+                token: "tor-disc-tok".into(),
+                avatar_url: None,
+                use_tor: true,
+                strict_route: false,
+            })
+            .unwrap();
+        let direct_discord = store
+            .add_discord(DiscordAccountConfig {
+                user_id: "222".into(),
+                username: "direct-user".into(),
+                display_name: None,
+                token: "direct-disc-tok".into(),
+                avatar_url: None,
+                use_tor: false,
+                strict_route: false,
+            })
+            .unwrap();
+        store.set_disconnected(&routed_discord.account_id(), true).unwrap();
+
+        let router = crate::net::route::Router::open(
+            dir.join("net.toml"),
+            std::sync::Arc::new(crate::net::tor::TorManager::new(&dir)),
+            None,
+        );
+        store.mark_all_in_router(&router);
+        assert!(router.routed(&routed_discord.account_id()));
+        assert!(router.routed_token("tor-disc-tok"));
+        assert!(!router.routed(&direct_discord.account_id()));
+        assert!(!router.routed_token("direct-disc-tok"));
+        assert!(store.is_routed(&routed_discord.account_id()));
+        assert!(!store.is_routed(&direct_discord.account_id()));
         std::fs::remove_dir_all(dir).ok();
     }
 }

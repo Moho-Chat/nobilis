@@ -186,7 +186,10 @@ impl Session {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::backend::kick::testkit::simulated_daemon(&format!("matrix-trust-{}", uuid::Uuid::new_v4()));
         let events = Mutex::new(state.events.subscribe());
-        let account_id = state.accounts.add_matrix(config(server, user, device)).unwrap().account_id();
+        let cfg = config(server, user, device);
+        crate::net::route::router().mark(&cfg.access_token, cfg.use_tor);
+        let account_id = state.accounts.add_matrix(cfg).unwrap().account_id();
+        crate::net::route::router().mark(&account_id, false);
         let user = UserId::parse(user).unwrap();
         let crypto = Arc::new(CryptoSession::open(dir.path(), &account_id, &user, <&DeviceId>::from(device)).await.unwrap());
         state.runtime.set_matrix_machine(&account_id, crypto.clone());
@@ -721,6 +724,7 @@ async fn a_qr_sign_in_does_not_trust_another_identity_the_homeserver_publishes_a
         let session = CryptoSession::open(dir.path(), &account_id, &phone.user, device.as_str().into()).await.unwrap();
         session.machine.update_tracked_users([&*phone.user]).await.unwrap();
         let token = format!("{ALICE}|{device}");
+        crate::net::route::router().mark(&token, false);
         for _ in 0..2 {
             session.process_outgoing_requests(&server.url, &token).await;
         }

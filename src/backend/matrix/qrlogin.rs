@@ -56,9 +56,9 @@ fn check_codes() -> &'static Mutex<HashMap<String, tokio::sync::oneshot::Sender<
 
 /// Starts a QR sign-in in the background. Progress and the outcome arrive as
 /// events tagged with `login_id`, like the other ways in.
-pub fn start_qr_login(state: AppState, login_id: String, homeserver_url: String) {
+pub fn start_qr_login(state: AppState, login_id: String, homeserver_url: String, route: crate::net::route::SignInRoute) {
     tokio::spawn(async move {
-        let result = std::panic::AssertUnwindSafe(try_qr_login(&state, &login_id, &homeserver_url)).catch_unwind().await;
+        let result = std::panic::AssertUnwindSafe(try_qr_login(&state, &login_id, &homeserver_url, route)).catch_unwind().await;
         check_codes().lock().unwrap().remove(&login_id);
         let error = match result {
             Ok(Ok(())) => return,
@@ -79,12 +79,13 @@ pub fn confirm_check_code(login_id: &str, code: u8) -> Result<()> {
     }
 }
 
-async fn try_qr_login(state: &AppState, login_id: &str, homeserver_url: &str) -> Result<()> {
+async fn try_qr_login(state: &AppState, login_id: &str, homeserver_url: &str, route: crate::net::route::SignInRoute) -> Result<()> {
     let status = |detail: &str| state.events.emit("matrixLoginStatus", json!({ "loginId": login_id, "detail": detail }));
+    let routed = route.routed();
 
     status("finding the server...");
-    let homeserver_url = http::resolve_homeserver(homeserver_url).await?;
-    oidc::auth_metadata(&homeserver_url)
+    let homeserver_url = http::resolve_homeserver_routed(homeserver_url, routed).await?;
+    oidc::auth_metadata(&homeserver_url, routed)
         .await?
         .context("this homeserver holds its own accounts, so it cannot sign in by QR code - use a password")?;
 
@@ -101,7 +102,7 @@ async fn try_qr_login(state: &AppState, login_id: &str, homeserver_url: &str) ->
             let _ = std::fs::remove_file(&path);
             bail!("the code was not scanned in time");
         }
-        let mut mailbox = Mailbox::open(&homeserver_url).await?;
+        let mut mailbox = Mailbox::open(&homeserver_url, route.routed()).await?;
         let qr = QrCodeData::new_msc4108(ecies.public_key(), url::Url::parse(&mailbox.url)?, Msc4108IntentData::Login);
         // A new file each time, so the window draws the new code rather than
         // a cached copy of the old one.
@@ -160,16 +161,16 @@ async fn try_qr_login(state: &AppState, login_id: &str, homeserver_url: &str) ->
         bail!("your phone offers no sign-in method moho supports");
     }
     let homeserver_url = match protocols["homeserver"].as_str() {
-        Some(named) if !named.is_empty() => http::resolve_homeserver(named).await?,
+        Some(named) if !named.is_empty() => http::resolve_homeserver_routed(named, route.routed()).await?,
         _ => homeserver_url,
     };
-    let metadata = oidc::auth_metadata(&homeserver_url).await?.context("your account's server does not use OIDC accounts")?;
-    let client_id = oidc::register_client(&metadata).await?;
+    let metadata = oidc::auth_metadata(&homeserver_url, route.routed()).await?.context("your account's server does not use OIDC accounts")?;
+    let client_id = oidc::register_client(&metadata, route.routed()).await?;
     // The device id is the new account's identity key, as the protocol
     // requires; the same account becomes this device's crypto identity.
     let account = matrix_sdk_crypto::vodozemac::olm::Account::new();
     let device_id = account.curve25519_key().to_base64();
-    let grant = oidc::request_device_code(&metadata, &client_id, &device_id).await?;
+    let grant = oidc::request_device_code(&metadata, &client_id, &device_id, route.routed()).await?;
     channel
         .send_json(json!({
             "type": "m.login.protocol",
@@ -200,7 +201,7 @@ async fn try_qr_login(state: &AppState, login_id: &str, homeserver_url: &str) ->
             bail!("the sign-in was not approved in time");
         }
         tokio::time::sleep(interval).await;
-        match oidc::poll_once(&metadata, &client_id, &grant.device_code).await {
+        match oidc::poll_once(&metadata, &client_id, &grant.device_code, route.routed()).await {
             oidc::Poll::Pending => {}
             oidc::Poll::SlowDown => interval += Duration::from_secs(5),
             oidc::Poll::Stopped(why) => {
@@ -213,6 +214,11 @@ async fn try_qr_login(state: &AppState, login_id: &str, homeserver_url: &str) ->
             oidc::Poll::Approved { access_token, refresh_token, .. } => break (access_token, refresh_token),
         }
     };
+
+    // Mark the freshly obtained token with this sign-in's route before the
+    // very first request that carries it (D20).
+    route.mark_token(&access_token);
+    route.prepare(|_| {}).await.context("starting Tor or reaching the proxy")?;
 
     status("signing in...");
     let whoami = http::get_json(&format!("{}/_matrix/client/v3/account/whoami", homeserver_url.trim_end_matches('/')), &access_token)
@@ -259,7 +265,7 @@ async fn try_qr_login(state: &AppState, login_id: &str, homeserver_url: &str) ->
     };
 
     let config = MatrixAccountConfig {
-        use_tor: crate::net::route::router().wanted(&crate::net::route::pending_key("matrix")),
+        use_tor: route.use_tor(),
         // Never strict at sign-in; the account store keeps an existing
         // account's strict routing across a re-login.
         strict_route: false,
@@ -290,6 +296,7 @@ async fn try_qr_login(state: &AppState, login_id: &str, homeserver_url: &str) ->
     .await?;
 
     let saved = state.accounts.add_matrix(config)?;
+    crate::net::route::router().mark(&saved.access_token, saved.use_tor);
     let account_json = crate::accounts::matrix_account_to_json(&saved, "connecting", false);
     spawn(state.clone(), saved);
     state.events.emit("matrixLoginResult", json!({ "loginId": login_id, "success": true, "account": account_json }));
@@ -323,9 +330,9 @@ async fn try_qr_login(state: &AppState, login_id: &str, homeserver_url: &str) ->
 /// Whether a homeserver says it keeps MSC4108 sign-in mailboxes. A claim,
 /// not a guarantee - the mailbox itself is what proves it - but a server
 /// that does not make the claim certainly cannot.
-pub async fn advertises_qr(homeserver_url: &str) -> bool {
+pub async fn advertises_qr(homeserver_url: &str, routed: bool) -> bool {
     let url = format!("{}/_matrix/client/versions", homeserver_url.trim_end_matches('/'));
-    match http::get_json_anonymous(&url).await {
+    match http::get_json_routed(&url, routed).await {
         Ok(versions) => versions["unstable_features"]["org.matrix.msc4108"].as_bool().unwrap_or(false),
         Err(_) => false,
     }
@@ -359,8 +366,8 @@ struct Mailbox {
 }
 
 impl Mailbox {
-    async fn open(homeserver_url: &str) -> Result<Self> {
-        let client = http::anonymous_client();
+    async fn open(homeserver_url: &str, routed: bool) -> Result<Self> {
+        let client = http::client_routed(routed);
         let endpoint = format!("{}/_matrix/client/unstable/org.matrix.msc4108/rendezvous", homeserver_url.trim_end_matches('/'));
         let resp = client
             .post(&endpoint)

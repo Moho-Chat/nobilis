@@ -83,20 +83,20 @@ enum Method {
 }
 
 /// Starts a sign-in by password. Answers at once; the rest is events.
-pub fn start(state: AppState, login_id: String, server: String, login: String, password: String) {
-    begin(state, login_id, server, Method::Password { login, password });
+pub fn start(state: AppState, login_id: String, server: String, login: String, password: String, route: crate::net::route::SignInRoute) {
+    begin(state, login_id, server, Method::Password { login, password }, route);
 }
 
 /// Starts a sign-in with a token: a personal access token pasted, or a session the sign-in page left.
-pub fn start_token(state: AppState, login_id: String, server: String, token: String, made_here: bool) {
-    begin(state, login_id, server, Method::Token { token, made_here });
+pub fn start_token(state: AppState, login_id: String, server: String, token: String, made_here: bool, route: crate::net::route::SignInRoute) {
+    begin(state, login_id, server, Method::Token { token, made_here }, route);
 }
 
-fn begin(state: AppState, login_id: String, server: String, method: Method) {
+fn begin(state: AppState, login_id: String, server: String, method: Method, route: crate::net::route::SignInRoute) {
     let (tx, rx) = mpsc::unbounded_channel();
     waiting().lock().unwrap().insert(login_id.clone(), tx);
     tokio::spawn(async move {
-        let outcome = flow(&state, &login_id, &server, method, rx).await;
+        let outcome = flow(&state, &login_id, &server, method, route, rx).await;
         waiting().lock().unwrap().remove(&login_id);
         match outcome {
             Ok(Some(saved)) => {
@@ -139,15 +139,12 @@ pub async fn ping(api: &Api) -> Result<Value> {
     Ok(ping)
 }
 
-async fn flow(state: &AppState, login_id: &str, server: &str, method: Method, mut rx: mpsc::UnboundedReceiver<String>) -> Result<Option<MattermostAccountConfig>> {
+async fn flow(state: &AppState, login_id: &str, server: &str, method: Method, route: crate::net::route::SignInRoute, mut rx: mpsc::UnboundedReceiver<String>) -> Result<Option<MattermostAccountConfig>> {
     let server = normalize_server(server).ok_or_else(|| anyhow!("that does not look like the address of a Mattermost server"))?;
     status(state, login_id, "Reaching the server");
-    let key = crate::net::route::pending_key("mattermost");
-    let router = crate::net::route::router();
-    if router.routed(&key) {
-        router.ready(|msg| status(state, login_id, msg)).await.map_err(|e| anyhow!("starting Tor or reaching the proxy: {e:#}"))?;
-    }
-    let anonymous = Api::new(&key, &server, None);
+    route.prepare(|msg| status(state, login_id, msg)).await.map_err(|e| anyhow!("starting Tor or reaching the proxy: {e:#}"))?;
+    let key = route.key();
+    let anonymous = Api::new(key, &server, None);
     ping(&anonymous).await?;
 
     let (token, made_here, method_name) = match method {
@@ -178,7 +175,7 @@ async fn flow(state: &AppState, login_id: &str, server: &str, method: Method, mu
         bail!("a token is needed");
     }
     // Who it is, which is also the proof the token is good.
-    let session = Api::new(&key, &server, Some(token.clone()));
+    let session = Api::new(key, &server, Some(token.clone()));
     let me = session.get("/api/v4/users/me", &[]).await.map_err(|e| match e {
         ApiError::Unauthorized => anyhow!("The server did not accept that token"),
         other => anyhow!("{other}"),
@@ -199,7 +196,7 @@ async fn flow(state: &AppState, login_id: &str, server: &str, method: Method, mu
         made_here,
         method: method_name.to_string(),
         session_id,
-        use_tor: crate::net::route::router().wanted(&key),
+        use_tor: route.use_tor(),
         ..Default::default()
     };
     Ok(Some(state.accounts.add_mattermost(config)?))
