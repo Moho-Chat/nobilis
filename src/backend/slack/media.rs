@@ -23,24 +23,8 @@ fn hash(text: &str) -> String {
     format!("{h:016x}")
 }
 
-fn extension_of(name: Option<&str>, content_type: Option<&str>) -> String {
-    if let Some(ext) = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())) {
-        return ext;
-    }
-    match content_type.unwrap_or("") {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        "audio/mpeg" => "mp3",
-        "audio/ogg" => "ogg",
-        "audio/mp4" => "m4a",
-        "application/pdf" => "pdf",
-        _ => "bin",
-    }
-    .to_string()
+fn extension_of(name: Option<&str>, content_type: Option<&str>) -> &'static str {
+    crate::files::cache_extension(name, content_type, "bin")
 }
 
 /// A public picture on Slack's image hosts (a person's, the workspace's icon, an emoji), as the `file://` address the
@@ -55,8 +39,7 @@ pub fn public(account_id: &str, dir: &str, url: &str) -> Option<String> {
     if path.to_ascii_lowercase().ends_with(".svg") {
         return None;
     }
-    let ext = extension_of(Some(path), Some("image/png"));
-    let ext = if ext == "bin" { "png".to_string() } else { ext };
+    let ext = crate::files::picture_extension(url);
     let file = crate::media_cache::dir(dir).join(format!("{}.{ext}", hash(url)));
     crate::media_cache::record(&file, json!({ "url": url, "account": account_id }));
     Some(format!("file://{}", file.display()))

@@ -107,29 +107,20 @@ pub fn local(dir: &str, name: &str) -> String {
     format!("file://{}", crate::media_cache::dir(dir).join(name).display())
 }
 
-/// The file's extension, from its name or else its type.
-pub fn extension_of(name: Option<&str>, mime: Option<&str>) -> String {
-    if let Some(ext) = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric())) {
-        return ext;
-    }
-    match mime.unwrap_or("") {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        "video/quicktime" => "mov",
-        "audio/ogg" | "audio/opus" => "ogg",
-        "audio/mpeg" => "mp3",
-        "audio/mp4" | "audio/m4a" => "m4a",
+/// What a cached file ends in, from its name or else its type.
+pub fn extension_of(name: Option<&str>, content_type: Option<&str>) -> &'static str {
+    crate::files::cache_extension(name, content_type, "bin")
+}
+
+/// A name for a document that came without one: by its type, for the few a reader can do something with.
+pub fn made_up_name(mime: &str) -> String {
+    let end = match mime {
         "application/pdf" => "pdf",
         "application/zip" => "zip",
-        "application/x-tgsticker" => "tgs",
         "text/plain" => "txt",
-        _ => "bin",
-    }
-    .to_string()
+        _ => extension_of(None, Some(mime)),
+    };
+    format!("file.{end}")
 }
 
 /// The broad shape of a document, which decides how the window draws it.
@@ -237,7 +228,7 @@ pub fn attachments_of(account: i64, remote: &str, message: &Message) -> Vec<Atta
                 width: Some(w as u32),
                 height: Some(h as u32),
                 // An animated or video sticker is drawn as the still picture Telegram sends with it.
-                path: if still { full(&extension_of(document.name(), Some(&mime))) } else { thumb("jpg") },
+                path: if still { full(extension_of(document.name(), Some(&mime))) } else { thumb("jpg") },
                 thumbnail_path: thumb("jpg"),
                 ..Default::default()
             }]
@@ -254,18 +245,18 @@ pub fn attachments_of(account: i64, remote: &str, message: &Message) -> Vec<Atta
             let (w, h) = document.resolution().map(|(w, h)| (Some(w as u32), Some(h as u32))).unwrap_or((None, None));
             vec![Attachment {
                 kind: kind.into(),
-                mimetype: Some(mime),
+                mimetype: Some(mime.clone()),
                 filename: Some(match (&name, document.is_spoiler()) {
                     (Some(n), true) => format!("SPOILER_{n}"),
                     (Some(n), false) => n.clone(),
-                    (None, _) => format!("file.{ext}"),
+                    (None, _) => made_up_name(&mime),
                 }),
                 size: document.size().map(|s| s as u64),
                 width: w,
                 height: h,
                 duration_secs: document.duration(),
                 voice,
-                path: full(&ext),
+                path: full(ext),
                 thumbnail_path: (!document.thumbs().is_empty() && matches!(kind, "video" | "file" | "image")).then(|| local(MEDIA, &media_name(account, remote, id, Variant::Thumb, "jpg"))),
                 ..Default::default()
             }]
@@ -292,10 +283,17 @@ pub(super) async fn download_to<D: Downloadable>(client: &grammers_client::Clien
     // recorded, and the window asking for it) must not write into the same one.
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let part = path.with_extension(format!("{}.part", SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    if let Err(e) = client.download_media(what, &part).await {
+    let limit = crate::net::body::FILE.within;
+    let done = tokio::time::timeout(limit, client.download_media(what, &part)).await;
+    if let Some(why) = match &done {
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(super::send::explain(e)),
+        Err(_) => Some("Telegram took too long to send that".to_string()),
+    } {
         let _ = tokio::fs::remove_file(&part).await;
-        return Err(anyhow!("{}", super::send::explain(&e)));
+        bail!("{why}");
     }
+    crate::files::mark_from_network(&part);
     tokio::fs::rename(&part, path).await.with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
@@ -342,7 +340,7 @@ pub(super) async fn download_thumb(client: &grammers_client::Client, document: &
     let size = pick(&sizes, 320).or(sizes.first()).ok_or_else(|| anyhow!("Telegram sent no preview of that"))?;
     // A tiny inline preview carries its own bytes; the rest are downloaded.
     if let Some(bytes) = Downloadable::to_data(size) {
-        tokio::fs::write(path, bytes).await?;
+        crate::files::keep(path, &bytes).await?;
         return Ok(());
     }
     download_to(client, size, path, false).await
@@ -473,7 +471,9 @@ mod tests {
 
     #[test]
     fn a_files_extension_comes_from_its_name_else_its_type() {
-        assert_eq!(extension_of(Some("Report.PDF"), None), "pdf");
+        assert_eq!(extension_of(Some("Report.PDF"), None), "bin", "only media keeps its ending in a cache (D4)");
+        assert_eq!(made_up_name("application/pdf"), "file.pdf");
+        assert_eq!(made_up_name("application/x-msdownload"), "file.bin");
         assert_eq!(extension_of(None, Some("video/mp4")), "mp4");
         assert_eq!(extension_of(Some("noextension"), Some("audio/ogg")), "ogg");
         assert_eq!(extension_of(Some("weird.name with spaces"), None), "bin");

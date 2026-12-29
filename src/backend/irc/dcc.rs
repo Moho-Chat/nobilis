@@ -200,13 +200,6 @@ fn parse_address(field: &str) -> Option<IpAddr> {
 /// `.part` suffix and a " (2)" from deduplication.
 const MAX_NAME_CHARS: usize = 120;
 
-/// Windows keeps these reserved whatever extension follows, and opening one
-/// talks to a device instead of a file.
-const RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
-    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
 /// A name safe to join onto the download directory, from one that is not.
 ///
 /// Written to be dull rather than clever, because it is the single thing
@@ -229,7 +222,7 @@ pub fn safe_file_name(raw: &str) -> String {
     let cleaned: String = base
         .chars()
         .map(|c| {
-            if "<>:\"/\\|?*".contains(c) || (c as u32) < 0x20 || c == '\u{7f}' {
+            if "<>:\"/\\|?*".contains(c) || c.is_control() || crate::files::reorders_text(c) {
                 '_'
             } else {
                 c
@@ -243,8 +236,9 @@ pub fn safe_file_name(raw: &str) -> String {
     let trimmed = cleaned.trim_start_matches('.').trim_end_matches(['.', ' ']);
     let capped = cap_length(trimmed);
 
-    let stem = capped.split('.').next().unwrap_or("");
-    if RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)) {
+    // Windows keeps these reserved whatever extension follows, and opening one
+    // talks to a device instead of a file.
+    if crate::files::is_device(&capped) {
         return format!("_{capped}");
     }
     if capped.is_empty() {
@@ -781,6 +775,8 @@ async fn finish(
 ) -> Result<PathBuf> {
     match result {
         Ok(()) => {
+            // Marked before it has its name, so that it is never there without.
+            crate::files::mark_from_network(part);
             tokio::fs::rename(part, target)
                 .await
                 .with_context(|| format!("moving {} into place", part.display()))?;
@@ -1916,7 +1912,7 @@ mod name_tests {
             let safe = safe_file_name(raw);
             let stem = safe.split('.').next().unwrap();
             assert!(
-                !RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)),
+                !crate::files::is_device(stem),
                 "{raw:?} -> {safe:?} still names a device"
             );
         }

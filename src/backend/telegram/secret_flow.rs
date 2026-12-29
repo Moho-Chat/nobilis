@@ -786,9 +786,7 @@ async fn send_file(cx: &Ctx, id: i32, buffer: &Buffer, path: &str, (caption, ent
     let date = post(cx, &mut account, id, message, Some(file)).await?;
     // What was sent is kept as it is here, without fetching it back.
     let cached = format!("{}full.{}", file_prefix(cx.own().user_id, id, Some(random_id)), super::media::extension_of(Some(&name), Some(mime)));
-    let dir = crate::media_cache::dir(super::media::MEDIA);
-    let _ = std::fs::create_dir_all(&dir);
-    if let Err(e) = std::fs::write(dir.join(&cached), &bytes) {
+    if let Err(e) = crate::files::keep_now(&crate::media_cache::dir(super::media::MEDIA).join(&cached), &bytes) {
         tracing::warn!("telegram: keeping what was sent in a secret chat: {e}");
     }
     attachment.path = Some(super::media::local(super::media::MEDIA, &cached));
@@ -1043,9 +1041,7 @@ fn attachments_of(saved: &mut Saved, own: i64, chat: i32, random_id: i64, media:
             return None;
         }
         let name = format!("{base}thumb.jpg");
-        let dir = crate::media_cache::dir(super::media::MEDIA);
-        let _ = std::fs::create_dir_all(&dir);
-        std::fs::write(dir.join(&name), thumb).ok()?;
+        crate::files::keep_now(&crate::media_cache::dir(super::media::MEDIA).join(&name), thumb).ok()?;
         Some(super::media::local(super::media::MEDIA, &name))
     };
     let mut remember = |name: &str, key: &[u8], iv: &[u8], size: i64| -> Result<(), &'static str> {
@@ -1114,7 +1110,7 @@ fn attachments_of(saved: &mut Saved, own: i64, chat: i32, random_id: i64, media:
                 vec![Attachment {
                     kind: if audio.is_some() { "audio".into() } else { super::media::kind_of_mime(mime).into() },
                     mimetype: Some(mime.clone()),
-                    filename: Some(file_name.unwrap_or_else(|| format!("file.{ext}"))),
+                    filename: Some(file_name.unwrap_or_else(|| super::media::made_up_name(mime))),
                     size: u64::try_from(*size).ok(),
                     width: w,
                     height: h,
@@ -1150,24 +1146,32 @@ pub async fn restore(state: &AppState, name: &str, path: &std::path::Path) -> an
     let account_id = format!("telegram:{}", base.split('_').next().unwrap_or(""));
     let handle = handle_of(state, &account_id).map_err(anyhow::Error::msg)?;
     let shared = shared_of(&account_id, handle.own.user_id);
-    let file = shared.lock().await.saved.files.get(name).cloned().ok_or_else(|| anyhow::anyhow!("moho does not know that file"))?;
+    let (known_as, file) = held(&shared.lock().await.saved.files, name).ok_or_else(|| anyhow::anyhow!("moho does not know that file"))?;
     let size = usize::try_from(file.size)?;
     let location = Location(tl::types::InputEncryptedFileLocation { id: file.id, access_hash: file.access_hash }.into(), file.dc_id);
     let mut download = handle.client.iter_download(&location);
     let mut bytes = Vec::new();
     while let Some(chunk) = download.next().await.map_err(|e| anyhow::anyhow!(explain(&e)))? {
         bytes.extend(chunk);
+        anyhow::ensure!(bytes.len() <= size.saturating_add(PADDING), "Telegram sent more than the file is");
     }
     anyhow::ensure!(bytes.len() >= size, "Telegram sent only part of the file");
     let plain = secret::decrypt_file(bytes, &hex::decode(&file.key)?, &hex::decode(&file.iv)?, size)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     // Deleted (its timer ran out, say) while it was on its way: it is not written after all.
     let account = shared.lock().await;
-    anyhow::ensure!(account.saved.files.contains_key(name), "that message is gone");
-    std::fs::write(path, plain)?;
+    anyhow::ensure!(account.saved.files.contains_key(&known_as), "that message is gone");
+    crate::files::keep_now(path, &plain)?;
     Ok(path.to_path_buf())
+}
+
+/// More than an encrypted file is ever padded by.
+const PADDING: usize = 4096;
+
+/// What is known of a file by the name it has in the cache, and the name it is known by. One that came before the caches
+/// stopped keeping every ending is known by the name it had then.
+fn held(files: &std::collections::BTreeMap<String, secret::SavedFile>, name: &str) -> Option<(String, secret::SavedFile)> {
+    let found = files.get_key_value(name).or_else(|| files.iter().find(|(kept, _)| crate::files::current_name(kept) == name))?;
+    Some((found.0.clone(), found.1.clone()))
 }
 
 /// An encrypted file, as something the library can download. It is told no size: what the message gives is the file's
@@ -2123,6 +2127,12 @@ mod tests {
         let (one, words) = attachments_of(&mut saved, 1, 2, 3, &media, Some(&good));
         assert_eq!((one.len(), words.as_str()), (1, "hi"));
         assert_eq!(saved.files["tsec_1_2_3_full.jpg"].size, 64, "no larger than Telegram has it");
+        // One known since before the caches stopped keeping every ending is found under the ending it has now.
+        let old = saved.files["tsec_1_2_3_full.jpg"].clone();
+        saved.files.insert("tsec_1_2_4_full.docx".into(), old);
+        assert_eq!(held(&saved.files, "tsec_1_2_4_full.bin").unwrap().0, "tsec_1_2_4_full.docx");
+        assert_eq!(held(&saved.files, "tsec_1_2_3_full.jpg").unwrap().0, "tsec_1_2_3_full.jpg");
+        assert!(held(&saved.files, "tsec_1_2_9_full.bin").is_none());
     }
 
     #[test]

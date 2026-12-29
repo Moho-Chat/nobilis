@@ -1323,14 +1323,13 @@ pub async fn stickers(state: &AppState, buffer: &Buffer) -> Result<serde_json::V
     let handle = state.runtime.signal_handle(&buffer.account_id).ok_or("that Signal account is not connected")?;
     let packs = handle.store.sticker_packs().await.map_err(|e| e.to_string())?;
     let dir = crate::media_cache::dir(super::media::MEDIA).join("stickers");
-    let _ = std::fs::create_dir_all(&dir);
     let mut out = Vec::new();
     for pack in packs.filter_map(Result::ok) {
         for sticker in &pack.manifest.stickers {
             let Some(bytes) = &sticker.bytes else { continue };
             let path = dir.join(format!("{}-{}.webp", ids::hex(&pack.id), sticker.id));
             if !path.exists() {
-                let _ = std::fs::write(&path, bytes);
+                let _ = crate::files::keep(&path, bytes).await;
             }
             let emoji = sticker.emoji.clone().unwrap_or_default();
             out.push(serde_json::json!({

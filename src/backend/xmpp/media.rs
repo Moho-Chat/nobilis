@@ -29,27 +29,8 @@ pub fn hash(text: &str) -> String {
 }
 
 /// What a file's extension is, from its name or its kind.
-pub fn extension_of(name: Option<&str>, content_type: Option<&str>) -> String {
-    if let Some(ext) = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())) {
-        return ext;
-    }
-    match content_type.unwrap_or("") {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "image/svg+xml" => "svg",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        "audio/mpeg" => "mp3",
-        "audio/ogg" | "audio/opus" => "ogg",
-        "audio/mp4" => "m4a",
-        "audio/aac" => "aac",
-        "audio/webm" => "webm",
-        "application/pdf" => "pdf",
-        _ => "bin",
-    }
-    .to_string()
+pub fn extension_of(name: Option<&str>, content_type: Option<&str>) -> &'static str {
+    crate::files::cache_extension(name, content_type, "bin")
 }
 
 /// The broad kind of a file, from its media type or else its name.

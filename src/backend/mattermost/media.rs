@@ -27,22 +27,8 @@ fn hash(text: &str) -> String {
     format!("{h:016x}")
 }
 
-fn extension_of(name: Option<&str>, content_type: Option<&str>) -> String {
-    if let Some(ext) = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())) {
-        return ext;
-    }
-    match content_type.unwrap_or("") {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        "audio/mpeg" => "mp3",
-        "audio/ogg" => "ogg",
-        _ => "png",
-    }
-    .to_string()
+fn extension_of(name: Option<&str>, content_type: Option<&str>) -> &'static str {
+    crate::files::cache_extension(name, content_type, "png")
 }
 
 /// Where a file on the server is (or will be) in the cache, as the `file://` address the window loads. `path` is the
@@ -100,7 +86,7 @@ pub fn external(account_id: &str, url: &str) -> Option<String> {
     if proxied().lock().unwrap_or_else(|e| e.into_inner()).contains(account_id) {
         return Some(cached(account_id, MEDIA, &path, None, None));
     }
-    let file = crate::media_cache::dir(MEDIA).join(format!("{}.{}", hash(&format!("{account_id}{url}")), extension_of(Some(url.split(['?', '#']).next().unwrap_or(url)), None)));
+    let file = crate::media_cache::dir(MEDIA).join(format!("{}.{}", hash(&format!("{account_id}{url}")), crate::files::picture_extension(url)));
     crate::media_cache::record(&file, json!({ "url": url, "account": account_id }));
     Some(format!("file://{}", file.display()))
 }

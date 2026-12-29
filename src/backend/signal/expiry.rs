@@ -73,6 +73,10 @@ fn forget_file(address: &str) {
     let path = std::path::Path::new(address.strip_prefix("file://").unwrap_or(address));
     if path.parent() == Some(crate::media_cache::dir(super::media::MEDIA).as_path()) {
         let _ = std::fs::remove_file(path);
+        // One fetched again since the caches stopped keeping every ending is beside where the message says it is.
+        if let Some(now) = crate::media_cache::kept_as(path) {
+            let _ = std::fs::remove_file(now);
+        }
     }
 }
 

@@ -26,7 +26,7 @@ pub fn is_id(id: &str) -> bool {
 const DEVICES: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
 
 /// Whether a file name is one of Windows' devices: `NUL`, `con.txt`, `COM1`, and the forms with a superscript digit.
-fn is_device(name: &str) -> bool {
+pub fn is_device(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end().to_lowercase();
     if DEVICES.contains(&stem.as_str()) {
         return true;

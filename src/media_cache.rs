@@ -213,6 +213,20 @@ pub async fn clear(state: &AppState, group: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where a file scrollback names by an ending the caches no longer keep goes now, if it is one of those.
+///
+/// A cache is not somewhere a file should be runnable from, so only pictures, sound and video keep their endings; the
+/// rest are `.bin`, and what they are called is on the attachment. One still here under its old name is used from there.
+pub fn kept_as(path: &Path) -> Option<PathBuf> {
+    // Matrix's files are named by server and id and end in nothing.
+    if path.parent()?.file_name()? == "matrix-media" {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let now = crate::files::current_name(name);
+    (now != name).then(|| path.with_file_name(now))
+}
+
 /// Fetches a cached file again, after it expired or was cleared.
 ///
 /// `buffer_id` and `message_id` are the message that names it, where the
@@ -221,7 +235,16 @@ pub async fn clear(state: &AppState, group: &str) -> Result<()> {
 /// which is usually the same path and is not always - an avatar comes back
 /// named after what its bytes turned out to be.
 pub async fn restore(state: &AppState, path: &str, buffer_id: Option<&str>, message_id: Option<&str>) -> Result<String> {
-    let (cache, path) = cache_for(&root(), path)?;
+    let (cache, mut path) = cache_for(&root(), path)?;
+    if let Some(now) = kept_as(&path) {
+        if now.exists() {
+            return Ok(format!("file://{}", now.display()));
+        }
+        if let (None, Some(from)) = (source(&now), source(&path)) {
+            record(&now, from);
+        }
+        path = now;
+    }
     let account_hint = buffer_id.and_then(|b| state.runtime.get_buffer(b)).map(|b| b.account_id);
 
     let restored = match cache.dir {
@@ -298,6 +321,19 @@ mod tests {
         ] {
             assert!(cache_for(root, refused).is_err(), "{refused} should be refused");
         }
+    }
+
+    /// Finding D4: what scrollback named before is still found, under a name nothing runs.
+    #[test]
+    fn an_old_name_is_fetched_again_under_one_nothing_runs() {
+        let slack = dir("slack-media");
+        assert_eq!(kept_as(&slack.join("0123456789abcdef.exe")), Some(slack.join("0123456789abcdef.bin")));
+        assert_eq!(kept_as(&slack.join("0123456789abcdef.pdf")), Some(slack.join("0123456789abcdef.bin")));
+        for same in ["0123456789abcdef.png", "0123456789abcdef.bin", "0123456789abcdef.mp4"] {
+            assert_eq!(kept_as(&slack.join(same)), None, "{same}");
+        }
+        assert_eq!(kept_as(&dir("matrix-media").join("example.org")), None);
+        assert_eq!(kept_as(&dir("telegram-media").join("tg_1_n5_2_full.docx")), Some(dir("telegram-media").join("tg_1_n5_2_full.bin")));
     }
 
     #[test]

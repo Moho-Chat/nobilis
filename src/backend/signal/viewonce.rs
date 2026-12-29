@@ -107,9 +107,8 @@ pub async fn open(state: &AppState, handle: &Handle, msg_id: &str) -> Result<ser
         _ => "jpg",
     };
     let dir = folder();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("making a place for the picture: {e}"))?;
     let path = dir.join(format!("{}.{extension}", Uuid::new_v4().simple()));
-    std::fs::write(&path, &picture).map_err(|e| format!("keeping the picture to show: {e}"))?;
+    crate::files::keep_now(&path, &picture).map_err(|e| format!("keeping the picture to show: {e}"))?;
     // Opened is opened, whether it is looked at for long or not: from here it is gone, as on the phone.
     forget(state, &handle.store, msg_id);
     let _ = handle.commands.send(Command::ViewOnceOpened { sender, sent_ms, receipt: handle.memory.synced().read_receipts == Some(true) });

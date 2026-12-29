@@ -691,7 +691,7 @@ mod tests {
         assert_eq!((pic.kind.as_str(), pic.width, pic.filename.as_deref()), ("image", Some(10), Some("cat.png")));
         assert!(pic.path.as_deref().is_some_and(|p| p.ends_with(".png") && p.contains("slack-media")));
         let doc = attachment_of("slack:T:U", &json!({ "name": "a.pdf", "mimetype": "application/pdf", "url_private": "https://files.slack.com/files-pri/T-F/a.pdf" })).unwrap();
-        assert!(doc.kind == "file" && doc.path.as_deref().is_some_and(|p| p.ends_with(".pdf")));
+        assert!(doc.kind == "file" && doc.path.as_deref().is_some_and(|p| p.ends_with(".bin")) && doc.filename.as_deref() == Some("a.pdf"));
         assert!(attachment_of("slack:T:U", &json!({ "mode": "tombstone" })).is_none());
         assert!(attachment_of("slack:T:U", &json!({ "name": "x", "url_private": "https://evil.example/x" })).is_none());
     }

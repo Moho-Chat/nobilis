@@ -599,8 +599,7 @@ fn store_data_image(uri: &str) -> Option<String> {
     let ext = kind.rsplit('/').next().unwrap_or("png").replace("jpeg", "jpg");
     let path = crate::media_cache::dir(super::media::MEDIA).join(format!("card-{}.{ext}", crate::backend::xmpp::transport::sha256_hex(&bytes)));
     if !path.exists() {
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        std::fs::write(&path, &bytes).ok()?;
+        crate::files::keep_now(&path, &bytes).ok()?;
     }
     Some(format!("file://{}", path.display()))
 }

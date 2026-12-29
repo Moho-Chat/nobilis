@@ -75,15 +75,19 @@ pub fn read_file(file: &Element) -> FileDesc {
     }
 }
 
-/// A name a file can be kept under: no path in it, nothing hidden, not empty.
+/// A name a file can be called: no path in it, no drive or second stream, nothing hidden, not a device, not empty.
 pub fn sanitise(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim().trim_start_matches('.');
-    let clean: String = base.chars().filter(|c| !c.is_control()).take(120).collect();
-    if clean.is_empty() {
-        "file".to_string()
-    } else {
-        clean
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base.is_empty() {
+        return "file".to_string();
     }
+    crate::backend::irc::dcc::safe_file_name(base)
+}
+
+/// Where a file that arrived is kept: by what is in it and the kind it is, and never under a name its sender gave it.
+fn place_for(file: &FileDesc, data: &[u8]) -> std::path::PathBuf {
+    let ext = super::media::extension_of(Some(&file.name), Some(&file.media_type));
+    crate::media_cache::dir("xmpp-files").join(format!("{}.{ext}", &super::transport::sha256_hex(data)[..32]))
 }
 
 fn file_element(f: &FileDesc) -> Element {
@@ -312,10 +316,8 @@ async fn finish(state: &AppState, handle: &Handle, sid: &str, from: Jid, t: Tran
         let _ = handle.request(Some(from), true, terminate(sid, "media-error")).await;
         return;
     }
-    let dir = crate::media_cache::dir("xmpp-files");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("{}-{}", &super::transport::sha256_hex(&t.data)[..12], t.file.name));
-    if let Err(e) = std::fs::write(&path, &t.data) {
+    let path = place_for(&t.file, &t.data);
+    if let Err(e) = crate::files::keep(&path, &t.data).await {
         card(state, handle, &t.buffer_id, &format!("{} could not be kept: {e}", t.file.name));
         return;
     }
@@ -447,6 +449,16 @@ mod tests {
         assert_eq!((d.name.as_str(), d.size, d.media_type.as_str()), ("bashrc", 6144, "text/plain"));
         assert_eq!(d.hash, Some(("sha-256".into(), "abc=".into())));
         assert_eq!(sanitise(""), "file");
+        // Finding D4: a second stream, a device, or an ending turned round to look like another.
+        assert_eq!(sanitise("report.txt:run.exe"), "run.exe");
+        assert_eq!(sanitise("NUL.txt"), "_NUL.txt");
+        assert!(!sanitise("photo\u{202e}gpj.exe").contains('\u{202e}'));
+        let kept = |name: &str, media_type: &str| place_for(&FileDesc { name: name.into(), media_type: media_type.into(), ..Default::default() }, b"x").file_name().unwrap().to_string_lossy().into_owned();
+        assert!(kept("cat.jpg", "image/jpeg").ends_with(".jpg"));
+        for runs in ["setup.exe", "invoice.hta", "a.lnk", "cat.jpg:run.exe"] {
+            let name = kept(runs, "application/octet-stream");
+            assert!(name.ends_with(".bin") && !name.contains(':') && !name.contains("setup"), "{runs} was kept as {name}");
+        }
         assert_eq!(sanitise("C:\\\\Users\\\\x\\\\photo.jpg"), "photo.jpg");
     }
 

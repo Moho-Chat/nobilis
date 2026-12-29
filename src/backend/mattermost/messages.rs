@@ -608,7 +608,8 @@ mod tests {
         assert_eq!((pic.kind.as_str(), pic.width, pic.filename.as_deref()), ("image", Some(10), Some("cat.png")));
         assert!(pic.path.as_deref().is_some_and(|p| p.ends_with(".jpg")));
         let doc = attachment_of("mattermost:h:u", &json!({ "id": "f2", "name": "a.pdf", "mime_type": "application/pdf" })).unwrap();
-        assert!(doc.kind == "file" && doc.path.as_deref().is_some_and(|p| p.ends_with(".pdf")));
+        assert!(doc.kind == "file" && doc.path.as_deref().is_some_and(|p| p.ends_with(".bin")));
+        assert!(doc.filename.as_deref().is_some_and(|n| n.ends_with(".pdf")), "its own name goes with it");
     }
 
     #[test]
