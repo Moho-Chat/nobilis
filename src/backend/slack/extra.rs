@@ -243,7 +243,8 @@ pub async fn permalink(handle: &Handle, buffer: &Buffer, ts: &str) -> Result<Str
 /// conversation and the message's `ts`.
 pub fn parse_permalink(url: &str) -> Option<(String, String)> {
     let u = url::Url::parse(url).ok()?;
-    if !u.host_str()?.ends_with("slack.com") {
+    let host = u.host_str()?;
+    if u.scheme() != "https" || !(host == "slack.com" || host.ends_with(".slack.com")) {
         return None;
     }
     let parts: Vec<&str> = u.path_segments()?.collect();
@@ -300,6 +301,8 @@ mod tests {
         assert_eq!(parse_permalink("https://acme.slack.com/archives/C024BE91L/p1700000000123456"), Some(("C024BE91L".to_string(), "1700000000.123456".to_string())));
         assert_eq!(parse_permalink("https://acme.slack.com/archives/C024BE91L/p1700000000123456?thread_ts=1699999999.000100&cid=C024BE91L").map(|p| p.1), Some("1700000000.123456".to_string()));
         assert_eq!(parse_permalink("https://evil.example/archives/C1/p1700000000123456"), None);
+        assert_eq!(parse_permalink("https://notslack.com/archives/C1/p1700000000123456"), None);
+        assert_eq!(parse_permalink("http://acme.slack.com/archives/C1/p1700000000123456"), None);
         assert_eq!(parse_permalink("https://acme.slack.com/archives/C024BE91L"), None);
     }
 

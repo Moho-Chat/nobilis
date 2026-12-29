@@ -22,13 +22,18 @@ pub fn invite_code(typed: &str) -> Option<String> {
             let parts: Vec<&str> = url.path_segments()?.filter(|p| !p.is_empty()).collect();
             match parts.as_slice() {
                 [.., "invite", code] => (*code).to_string(),
-                [code] if url.host_str().is_some_and(|h| h.ends_with("rvlt.gg") || h.ends_with("stoat.gg") || h.ends_with("stt.gg")) => (*code).to_string(),
+                [code] if url.host_str().is_some_and(is_invite_host) => (*code).to_string(),
                 _ => return None,
             }
         }
         _ => text.to_string(),
     };
     (!code.is_empty() && code.len() <= 32 && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then_some(code)
+}
+
+/// The short domains whose whole path is an invite's code.
+fn is_invite_host(host: &str) -> bool {
+    ["rvlt.gg", "stoat.gg", "stt.gg"].iter().any(|d| host.strip_suffix(d).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')))
 }
 
 /// Opens the conversation with somebody (or the account's own notes, for itself), and answers its buffer id.
@@ -184,6 +189,7 @@ mod tests {
         assert_eq!(invite_code("http://localhost:8880/invite/abc-123_x").as_deref(), Some("abc-123_x"));
         assert_eq!(invite_code("https://stoat.gg/Abc123").as_deref(), Some("Abc123"));
         assert_eq!(invite_code("https://example.com/somewhere"), None);
+        assert_eq!(invite_code("https://notstoat.gg/Abc123"), None);
         assert_eq!(invite_code(""), None);
         assert_eq!(invite_code("not a code!"), None);
         assert_eq!(invite_code("../../etc/passwd"), None);
