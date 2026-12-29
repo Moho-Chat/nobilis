@@ -854,3 +854,34 @@ async fn an_account_file_comes_from_either_kind_of_store_and_goes_into_a_sealed_
     assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 3);
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM contacts WHERE name LIKE '%Fixture'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
 }
+
+/// Killed at any moment of taking a link's store over: the account has a store with its keys in it, the old or the new,
+/// and linking once more works.
+#[tokio::test]
+async fn killed_at_any_moment_the_account_has_a_store_with_keys() {
+    const THIS: &str = "backend::signal::store::tests::killed_at_any_moment_the_account_has_a_store_with_keys";
+    const ACCOUNT: &str = "77777777-8888";
+    let Some((step, dir)) = crate::atrest::killed::step() else {
+        let prepare = |data: &std::path::Path| store_from_1_7_1(&AccountFiles::within(data.to_path_buf(), ACCOUNT).current());
+        tokio::task::spawn_blocking(move || crate::atrest::killed::at_every_moment(THIS, prepare, "link", "look")).await.unwrap();
+        return;
+    };
+    let files = AccountFiles::within(dir.clone(), ACCOUNT);
+    let in_use = || SignalStore::open(&files.current(), OnNewIdentity::Trust).unwrap();
+    if step == "look" {
+        let store = in_use();
+        store.look_over().unwrap();
+        assert!(store.own_identity().unwrap().is_some());
+        let name = store.contact_by_id(&aci(2)).await.unwrap().unwrap().name;
+        assert_eq!(name, if store.is_sealed() { "Amy Private" } else { "Amy Fixture" });
+        assert!(files.retire(&store));
+        assert!(!store.is_sealed() || !on_disk(&dir, b"Amy Fixture"));
+        drop(store);
+    }
+    let link = dir.join("link-1.db");
+    delete_link(&link);
+    fill(&mut SignalStore::open(&link, OnNewIdentity::Trust).unwrap()).await;
+    files.publish(&link).unwrap();
+    let store = in_use();
+    assert!(files.retire(&store) && store.is_sealed() && !on_disk(&dir, b"Amy Fixture"));
+}

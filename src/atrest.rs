@@ -109,6 +109,9 @@ impl Ledger {
 fn state_dir() -> PathBuf {
     #[cfg(test)]
     {
+        if let Some(dir) = std::env::var_os(killed::DIR) {
+            return PathBuf::from(dir).join("state");
+        }
         std::env::temp_dir().join(format!("nobilis-state-test-{}", std::process::id()))
     }
     #[cfg(not(test))]
@@ -390,5 +393,65 @@ mod tests {
         wipe(&link).unwrap();
         assert!(!link.exists() && std::fs::read(&kept).unwrap() == b"mine");
         wipe(&link).unwrap();
+    }
+}
+
+/// Tests that kill a process in the middle of making a store, and look at what is left from another one.
+///
+/// The process is this test binary again, running only the test that asked, with the step to take in its environment.
+#[cfg(test)]
+pub mod killed {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    pub const DIR: &str = "NOBILIS_TEST_KILLED_DIR";
+    const STEP: &str = "NOBILIS_TEST_KILLED_STEP";
+    const MOMENTS: u32 = 16;
+
+    /// In the other process: which step to take, and in which folder. Its key and its ledger are in there too.
+    pub fn step() -> Option<(String, PathBuf)> {
+        let (step, dir) = (std::env::var(STEP).ok()?, PathBuf::from(std::env::var_os(DIR)?));
+        crate::vault::set_key_dir(dir.join("key"));
+        Some((step, dir.join("data")))
+    }
+
+    fn other(test: &str, step: &str, dir: &Path) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", test, "--nocapture"]).env(STEP, step).env(DIR, dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+    }
+
+    fn whole(test: &str, step: &str, dir: &Path, when: &str) {
+        let done = other(test, step, dir).output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+        assert!(done.status.success() && said.contains("1 passed"), "{step}, {when}: {said}");
+    }
+
+    /// Has `step` killed at moments spread over all the time it takes, each time in a folder `prepare` made, and `check`
+    /// look at what is left.
+    pub fn at_every_moment(test: &str, prepare: impl Fn(&Path), step: &str, check: &str) {
+        let fresh = || {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["key", "data"] {
+                std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            }
+            prepare(&dir.path().join("data"));
+            dir
+        };
+        let dir = fresh();
+        let started = Instant::now();
+        whole(test, step, dir.path(), "left alone");
+        let takes = started.elapsed();
+        whole(test, check, dir.path(), "after it was left alone");
+        for moment in 0..MOMENTS {
+            let dir = fresh();
+            let mut child = other(test, step, dir.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            let after = takes * moment / MOMENTS;
+            std::thread::sleep(after);
+            let _ = child.kill();
+            child.wait().unwrap();
+            whole(test, check, dir.path(), &format!("killed after {after:?} of {takes:?}"));
+        }
     }
 }

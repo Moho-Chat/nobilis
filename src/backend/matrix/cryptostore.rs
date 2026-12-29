@@ -535,4 +535,40 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(home.0.path().join("matrix-crypto")).unwrap().map(|e| e.unwrap().path()).collect();
         assert_eq!(left, [other.unsealed()]);
     }
+
+    /// Killed at any moment: signing in again is finished by the next start, with the old messages; and by QR, where the
+    /// account is saved last, the account as it was goes on with the store and the keys it had.
+    #[tokio::test]
+    async fn killed_at_any_moment_the_account_has_a_store_that_works() {
+        const THIS: &str = "backend::matrix::cryptostore::tests::killed_at_any_moment_the_account_has_a_store_that_works";
+        let Some((step, dir)) = atrest::killed::step() else {
+            let prepare = |data: &Path| {
+                let home = Home(tempfile::tempdir().unwrap());
+                home.put_old_store(&Stores::of(data, ACCOUNT).unsealed());
+            };
+            let both = [("again", "is again"), ("qr", "is as it was")];
+            std::thread::scope(|s| both.map(|(step, check)| s.spawn(move || atrest::killed::at_every_moment(THIS, prepare, step, check))).map(|t| t.join().unwrap()));
+            return;
+        };
+        let user = <&UserId>::try_from("@alice:example.org").unwrap();
+        let open = |device: &'static str| CryptoSession::open(&dir, ACCOUNT, user, device.into());
+        match step.as_str() {
+            "again" => drop(open("AGAIN").await.unwrap()),
+            "qr" => {
+                let account = matrix_sdk_crypto::vodozemac::olm::Account::new();
+                CryptoSession::create_with_account(&dir, ACCOUNT, user, "AGAIN".into(), account, None).await.unwrap();
+            }
+            "is again" => {
+                let session = open("AGAIN").await.unwrap();
+                assert!(reads_the_old_message(&session).await);
+                assert_eq!(room_keys(&session).await, 2);
+                assert!(!has_store(&Stores::of(&dir, ACCOUNT).unsealed()), "the old store is wiped in the end");
+            }
+            _ => {
+                let session = open("MOHO").await.unwrap();
+                assert_eq!(key_of(&session), was()["ed"]);
+                assert!(reads_the_old_message(&session).await);
+            }
+        }
+    }
 }
