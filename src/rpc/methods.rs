@@ -5603,6 +5603,10 @@ pub async fn dispatch(
             },
         },
 
+        // Where the servers of the person's own accounts are, for a frontend that otherwise refuses to fetch from this
+        // machine and its network (see account_servers.rs).
+        "accountServers" => (Some(serde_json::to_value(crate::account_servers::list(&state.accounts)).unwrap()), None),
+
         // The daemon-wide network settings: what routed means (moho's own Tor
         // or a SOCKS5 proxy of one's own), and whether everything is routed.
         "getNetSettings" => {

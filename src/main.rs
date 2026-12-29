@@ -3,6 +3,7 @@
 // Nothing in nobilis is unsafe but the two allocator calls below, each allowed
 // on its own function. A new `unsafe` anywhere else fails the build (#256).
 #![deny(unsafe_code)]
+mod account_servers;
 mod accounts;
 mod apm;
 mod audio;
