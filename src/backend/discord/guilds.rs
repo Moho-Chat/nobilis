@@ -62,9 +62,17 @@ pub(super) const NO_SEND_PERMISSION: &str = "You do not have permission to send 
 
 pub(super) const PERM_ADMINISTRATOR: u64 = 1 << 3;
 
+pub(super) const PERM_MANAGE_CHANNELS: u64 = 1 << 4;
+
+pub(super) const PERM_MANAGE_GUILD: u64 = 1 << 5;
+
+pub(super) const PERM_VIEW_AUDIT_LOG: u64 = 1 << 7;
+
 pub(super) const PERM_VIEW_CHANNEL: u64 = 1 << 10;
 
 pub(super) const PERM_SEND_MESSAGES: u64 = 1 << 11;
+
+pub(super) const PERM_MANAGE_MESSAGES: u64 = 1 << 13;
 
 pub(super) const PERM_KICK_MEMBERS: u64 = 1 << 1;
 
@@ -1148,6 +1156,34 @@ pub async fn list_threads(state: &AppState, account_id: &str, buffer_id: &str) -
     Ok(json!({ "threads": out }))
 }
 
+/// Sorting priority of a guild role: higher `position` wins; on equal `position`, the older role (smaller snowflake id)
+/// wins. From `discord-userdoccers/pages/topics/permissions.mdx` ("Permission Hierarchy").
+pub(super) fn role_rank_key(role: &Value) -> (i64, std::cmp::Reverse<u64>) {
+    let pos = role["position"].as_i64().unwrap_or(0);
+    let id = role["id"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(u64::MAX);
+    (pos, std::cmp::Reverse(id))
+}
+
+/// Highest role rank held by `member_roles` among `roles` (excluding `@everyone`), or `None` if the member holds none.
+pub(super) fn highest_role_rank(guild_id: &str, roles: &[Value], member_roles: &[String]) -> Option<(i64, std::cmp::Reverse<u64>)> {
+    roles
+        .iter()
+        .filter(|r| {
+            let id = r["id"].as_str().unwrap_or("");
+            id != guild_id && member_roles.iter().any(|m| m == id)
+        })
+        .map(role_rank_key)
+        .max()
+}
+
+/// Whether `role` sits strictly below the account's own highest role (or the account owns the server).
+pub(super) fn outranks_role(is_owner: bool, own_top: Option<(i64, std::cmp::Reverse<u64>)>, role: &Value) -> bool {
+    if is_owner {
+        return true;
+    }
+    own_top.is_some_and(|top| top > role_rank_key(role))
+}
+
 /// What this account may do to other people in a guild.
 ///
 /// Worked out here rather than asked of Discord, because Discord has no
@@ -1164,6 +1200,12 @@ pub fn guild_powers(state: &AppState, account_id: &str, buffer_id: &str) -> Valu
         "canVoiceMute": false,
         "canVoiceDeafen": false,
         "canVoiceMove": false,
+        "canManageServer": false,
+        "canManageChannels": false,
+        "canManageRoles": false,
+        "canViewAuditLog": false,
+        "canRedactOthers": false,
+        "canOpenSettings": false,
     });
     let Some(guild_id) = state.runtime.get_discord_guild(buffer_id) else { return nothing };
     let Some(cfg) = state.accounts.get_discord(account_id) else { return nothing };
@@ -1177,6 +1219,12 @@ pub fn guild_powers(state: &AppState, account_id: &str, buffer_id: &str) -> Valu
             "canVoiceMute": true,
             "canVoiceDeafen": true,
             "canVoiceMove": true,
+            "canManageServer": true,
+            "canManageChannels": true,
+            "canManageRoles": true,
+            "canViewAuditLog": true,
+            "canRedactOthers": true,
+            "canOpenSettings": true,
         });
     }
     let roles = state.runtime.discord_guild_roles(&guild_id);
@@ -1196,34 +1244,52 @@ pub fn guild_powers(state: &AppState, account_id: &str, buffer_id: &str) -> Valu
     }
     let admin = perms & PERM_ADMINISTRATOR != 0;
     let may = |bit: u64| admin || perms & bit != 0;
+    let can_server = may(PERM_MANAGE_GUILD);
+    let can_channels = may(PERM_MANAGE_CHANNELS);
+    let can_roles = may(PERM_MANAGE_ROLES);
+    let can_ban = may(PERM_BAN_MEMBERS);
+    let can_audit = may(PERM_VIEW_AUDIT_LOG);
     json!({
         "canKick": may(PERM_KICK_MEMBERS),
-        "canBan": may(PERM_BAN_MEMBERS),
+        "canBan": can_ban,
         // Timeout, which is what "mute" means on Discord.
         "canMute": may(PERM_MODERATE_MEMBERS),
-        "canAssignRoles": may(PERM_MANAGE_ROLES),
+        "canAssignRoles": can_roles,
         "canVoiceMute": may(PERM_MUTE_MEMBERS),
         "canVoiceDeafen": may(PERM_DEAFEN_MEMBERS),
         "canVoiceMove": may(PERM_MOVE_MEMBERS),
+        "canManageServer": can_server,
+        "canManageChannels": can_channels,
+        "canManageRoles": can_roles,
+        "canViewAuditLog": can_audit,
+        "canRedactOthers": may(PERM_MANAGE_MESSAGES),
+        "canOpenSettings": can_server || can_channels || can_roles || can_ban || can_audit,
     })
 }
 
-/// The roles a guild has, for a menu that offers to give somebody one.
+/// The roles a guild has that this account may hand out.
 ///
-/// @everyone is left out - it is not a role anybody is given - and so is
-/// anything managed by a bot or an integration, which Discord refuses to hand
-/// out by hand and which would only be an entry that always fails.
-pub fn assignable_roles(state: &AppState, buffer_id: &str) -> Value {
+/// `@everyone` is left out - it is not a role anybody is given - and so is anything managed by a bot or integration,
+/// and any role at or above this account's own highest role (unless the account owns the server).
+pub fn assignable_roles(state: &AppState, account_id: &str, buffer_id: &str) -> Value {
     let Some(guild_id) = state.runtime.get_discord_guild(buffer_id) else { return json!([]) };
-    let mut roles: Vec<(i64, Value)> = state
+    let Some(cfg) = state.accounts.get_discord(account_id) else { return json!([]) };
+    let all_roles = state.runtime.discord_guild_roles(&guild_id);
+    let is_owner = state.runtime.discord_guild_owner(&guild_id).as_deref() == Some(cfg.user_id.as_str());
+    let mine = state
         .runtime
-        .discord_guild_roles(&guild_id)
+        .discord_member(&guild_id, &cfg.user_id)
+        .map(|m| member_role_ids(Some(&m)))
+        .unwrap_or_default();
+    let own_top = highest_role_rank(&guild_id, &all_roles, &mine);
+    let mut roles: Vec<((i64, std::cmp::Reverse<u64>), Value)> = all_roles
         .into_iter()
         .filter(|r| r["id"].as_str() != Some(guild_id.as_str()))
         .filter(|r| !r["managed"].as_bool().unwrap_or(false))
+        .filter(|r| outranks_role(is_owner, own_top, r))
         .map(|r| {
             (
-                r["position"].as_i64().unwrap_or(0),
+                role_rank_key(&r),
                 json!({
                     "id": r["id"].as_str().unwrap_or(""),
                     "name": r["name"].as_str().unwrap_or("role"),
