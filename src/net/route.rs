@@ -34,6 +34,9 @@ use super::tor::{BoxStream, TorManager};
 /// window fails at once instead of leaving directly.
 const NOWHERE: &str = "socks5h://127.0.0.1:9";
 
+/// What the temporary key of one sign-in begins with.
+const SIGN_IN_PREFIX: &str = "signin:";
+
 /// What is said when a call is refused on an account that goes through Tor or the proxy.
 pub const CALLS_REFUSED: &str = "Calls are off for this account because it goes through Tor (or the proxy): a call's audio and video cannot travel through it, so they would go around it and show your real IP address to the other side and to the call's relay. To call from this account, turn off routing through Tor for it.";
 
@@ -172,8 +175,13 @@ impl Router {
 
     /// Whether connections under `key` are routed: the key asked to be, or
     /// everything is.
+    ///
+    /// A sign-in's own key (`signin:...`, see `SignInRoute`) is taken off when
+    /// the sign-in ends. Anything still holding it cannot say which way that
+    /// sign-in went, so it counts as routed rather than leaving directly.
     pub fn routed(&self, key: &str) -> bool {
-        self.settings.lock().unwrap().tunnel_all || self.wants.lock().unwrap().get(key).copied().unwrap_or(false)
+        self.settings.lock().unwrap().tunnel_all
+            || self.wants.lock().unwrap().get(key).copied().unwrap_or_else(|| key.starts_with(SIGN_IN_PREFIX))
     }
 
     /// Whether requests carrying `token` are routed. Fails closed: an unknown
@@ -201,7 +209,7 @@ impl Router {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(key, routed)| *routed && !key.starts_with("signin:") && !key.ends_with(":pending"))
+                .any(|(key, routed)| *routed && !key.starts_with(SIGN_IN_PREFIX) && !key.ends_with(":pending"))
     }
 
     /// Makes the route ready if requests that belong to no account are
@@ -419,7 +427,7 @@ impl SignInRoute {
     pub fn on(router: Arc<Router>, service: &str, use_tor: bool) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = format!("signin:{service}:{id}");
+        let key = format!("{SIGN_IN_PREFIX}{service}:{id}");
         router.mark(&key, use_tor);
         Self { inner: Arc::new(SignInRouteInner { router, key, use_tor }) }
     }
@@ -683,6 +691,21 @@ mod tests {
         assert!(r.routed(&first_key));
         drop(first);
         assert!(!r.wanted(&first_key), "dropping a sign-in unmarks its transient key");
+    }
+
+    #[test]
+    fn a_sign_in_key_that_is_gone_counts_as_routed() {
+        let r = Arc::new(router_at("signin-gone"));
+        let route = SignInRoute::on(r.clone(), "matrix", false);
+        let key = route.key().to_string();
+        assert!(!r.routed(&key), "a direct sign-in goes directly while it runs");
+        assert!(r.proxy_for(&key).is_none());
+        drop(route);
+        assert!(r.routed(&key), "whatever still holds the key must not leave directly");
+        assert_eq!(r.proxy_for(&key).as_deref(), Some(NOWHERE));
+        assert!(!r.general_routed());
+        // Accounts and services nothing has marked are direct, as before.
+        assert!(!r.routed("irc:somebody@irc.example.org"));
     }
 
     #[test]
