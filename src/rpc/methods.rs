@@ -3051,7 +3051,7 @@ pub async fn dispatch_for_client(
                 return (None, Some("no such conversation".to_string()));
             };
             let mut answer = backend::discord::guild_powers(state, &buffer.account_id, buffer_id);
-            answer["roles"] = backend::discord::assignable_roles(state, buffer_id);
+            answer["roles"] = backend::discord::assignable_roles(state, &buffer.account_id, buffer_id);
 
             (Some(answer), None)
         }
@@ -3092,6 +3092,20 @@ pub async fn dispatch_for_client(
             let give = params.get("give").and_then(|v| v.as_bool()).unwrap_or(true);
             match backend::discord::set_member_role(state, &buffer.account_id, buffer_id, user_id, role_id, give).await {
                 Ok(()) => (Some(ok_node()), None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            }
+        }
+
+        // Looking after a Discord server (backend/discord/manage.rs): one call per user gesture, with the action to run.
+        "discordManage" => {
+            let Some(buffer_id) = p_str_opt(params, "bufferId") else {
+                return (None, Some("discordManage requires \"bufferId\"".to_string()));
+            };
+            let Some(buffer) = state.runtime.get_buffer(buffer_id).filter(|b| b.account_id.starts_with("discord:")) else {
+                return (None, Some("discordManage requires a Discord \"bufferId\"".to_string()));
+            };
+            match backend::discord::manage::run(state, &buffer.account_id, buffer_id, p_str(params, "action", ""), params).await {
+                Ok(answer) => (Some(answer), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             }
         }

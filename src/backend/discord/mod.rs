@@ -54,6 +54,7 @@ pub mod identify_budget;
 pub mod dave;
 pub mod golive;
 pub mod guilds;
+pub mod manage;
 pub mod history;
 pub mod install_headers;
 pub mod ready_shape;
