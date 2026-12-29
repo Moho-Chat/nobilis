@@ -6,6 +6,7 @@
 mod account_servers;
 mod accounts;
 mod apm;
+mod atrest;
 mod audio;
 mod backend;
 mod channel_demand;
@@ -53,6 +54,8 @@ struct Options {
     socket_path: Option<PathBuf>,
     /// Where to keep the log as well as printing it (see logfile.rs).
     log_file: Option<PathBuf>,
+    /// The person has said that the files there now are the ones they want, sealed or not (see atrest.rs).
+    accept_restored: bool,
 }
 
 /// Where this daemon keeps accounts, keys and its lock.
@@ -80,6 +83,7 @@ fn parse_args() -> Options {
     let mut data_dir = default_data_dir();
     let mut socket_path = None;
     let mut log_file = None;
+    let mut accept_restored = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -99,11 +103,12 @@ fn parse_args() -> Options {
                     log_file = Some(PathBuf::from(v));
                 }
             }
+            "--accept-restored" => accept_restored = true,
             other => eprintln!("nobilis: ignoring unrecognized argument {other:?}"),
         }
     }
 
-    Options { data_dir, socket_path, log_file }
+    Options { data_dir, socket_path, log_file, accept_restored }
 }
 
 /// Cuts every buffer back to the cap, and gives the space back.
@@ -378,8 +383,21 @@ async fn run() -> Result<()> {
 
     let store = Store::open(&opts.data_dir.join("scrollback.db"))
         .context("opening scrollback store")?;
-    let accounts = AccountStore::open(opts.data_dir.join("accounts.toml"))
-        .context("opening account store")?;
+    if opts.accept_restored {
+        tracing::info!("the files there now are accepted, sealed or not");
+        atrest::ledger().accept_what_is_there().context("noting that the restored files are accepted")?;
+    }
+    let accounts = match AccountStore::open(opts.data_dir.join("accounts.toml")).context("opening account store") {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            let Some(problem) = atrest::startup_problem(&opts.data_dir, &e) else { return Err(e) };
+            tracing::error!("{e:#}");
+            println!("{problem}");
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::process::exit(atrest::NEEDS_THE_PERSON);
+        }
+    };
 
     let tor = Arc::new(net::tor::TorManager::new(&opts.data_dir));
     // The network settings used to live on each Sneedchat account, which left
@@ -509,6 +527,7 @@ async fn run() -> Result<()> {
     tokio::spawn(run_housekeeping(state.clone()));
     tokio::spawn(keep_layout(state.clone()));
     tokio::spawn(reap_idle_channels(state.clone()));
+    tokio::spawn(atrest::announce(state.clone()));
 
     let socket_path = opts.socket_path.unwrap_or_else(rpc::default_socket_path);
     let rpc_state = state.clone();

@@ -125,7 +125,12 @@ async fn run_with_retry(state: &AppState, account_id: &str) {
 
 /// One go at being connected.
 async fn run(state: &AppState, config: &TelegramAccountConfig, account_id: &str) -> Result<Ending> {
-    let session = Arc::new(FileSession::open(session::path_for(config.user_id))?);
+    let session = match FileSession::open(session::path_for(config.user_id)) {
+        Ok(session) => Arc::new(session),
+        // Something else is where the sealed session was: said, not retried for ever.
+        Err(e) if e.downcast_ref::<crate::atrest::Refused>().is_some() => return Ok(Ending::SignInAgain(e.to_string().trim_end_matches('.').to_string())),
+        Err(e) => return Err(e),
+    };
     if !session.has_key() {
         return Ok(Ending::SignInAgain("this account has no saved session".to_string()));
     }

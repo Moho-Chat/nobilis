@@ -109,6 +109,9 @@ impl Store {
                 // Not one to start over from: a new device saved over it would lose this one's keys for good.
                 // So this run keeps its keys in memory and the file stays as it is.
                 tracing::error!("xmpp: the OMEMO keys could not be opened, and are left as they are: {e:#}");
+                if let Some(refused) = e.downcast_ref::<crate::atrest::Refused>() {
+                    crate::atrest::tell(refused.to_string());
+                }
                 path = None;
                 None
             }

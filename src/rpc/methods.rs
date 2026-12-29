@@ -5822,6 +5822,10 @@ pub async fn dispatch_for_client(
         // machine and its network (see account_servers.rs).
         "accountServers" => (Some(serde_json::to_value(crate::account_servers::list(&state.accounts)).unwrap()), None),
 
+        // What the person has to be told about the files on this computer, for a frontend that connected after the
+        // "storageNotice" event was sent (see atrest.rs).
+        "storageNotices" => (Some(crate::atrest::notices()), None),
+
         // The daemon-wide network settings: what routed means (moho's own Tor
         // or a SOCKS5 proxy of one's own), and whether everything is routed.
         "getNetSettings" => {
