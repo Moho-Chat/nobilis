@@ -788,11 +788,10 @@ async fn set_channel_permissions(ctx: &ManageCtx<'_>, channel_id: &str, role_id:
         }
         None => ctx.guild_id,
     };
-    let existing = snap
-        .channels
-        .iter()
-        .find(|c| c["id"].as_str() == Some(channel_id))
-        .and_then(|c| c["permission_overwrites"].as_array())
+    // Without the channel as it is now, what is already set there could not be kept.
+    let channel = snap.channels.iter().find(|c| c["id"].as_str() == Some(channel_id)).ok_or_else(|| anyhow!("That channel was not found. Open the server settings again and try once more"))?;
+    let existing = channel["permission_overwrites"]
+        .as_array()
         .and_then(|ows| ows.iter().find(|o| o["id"].as_str() == Some(target) && o["type"].as_i64() == Some(0)));
     let cur_allow = existing.map(|o| parse_perm(&o["allow"])).unwrap_or(0);
     let cur_deny = existing.map(|o| parse_perm(&o["deny"])).unwrap_or(0);
@@ -1716,6 +1715,8 @@ mod tests {
 
         // 4. Channel permission overwrite
         mock.lock().unwrap().recorded.clear();
+        // A channel nothing is known of is refused before anything is sent: what is set there already would be lost.
+        assert!(run_ctx(&ctx, "setChannelPermissions", &json!({ "channelId": "999", "roleId": "303", "allow": ["SEND_MESSAGES"], "deny": [] })).await.is_err());
         run_ctx(&ctx, "setChannelPermissions", &json!({ "channelId": "201", "roleId": "303", "allow": ["SEND_MESSAGES"], "deny": ["ATTACH_FILES"] })).await.unwrap();
         assert_eq!(mock.lock().unwrap().recorded.len(), 1);
         assert_eq!(mock.lock().unwrap().recorded[0].method, "PUT");

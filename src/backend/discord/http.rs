@@ -391,7 +391,7 @@ pub(super) async fn send_write_once(request: reqwest::RequestBuilder) -> Result<
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         hold_after_429(route, &resp, retry_after(&resp));
     }
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.read_text().await.unwrap_or_default();
     let is_mfa_401 = status == reqwest::StatusCode::UNAUTHORIZED && classify_challenge(status, &body) == Some(Challenge::Mfa);
     if !is_mfa_401 {
         note_status(&who, status);
@@ -414,7 +414,7 @@ pub(super) async fn send_read_once(request: reqwest::RequestBuilder) -> Result<(
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         hold_after_429(route, &resp, retry_after(&resp));
     }
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.read_text().await.unwrap_or_default();
     let is_mfa_401 = status == reqwest::StatusCode::UNAUTHORIZED && classify_challenge(status, &body) == Some(Challenge::Mfa);
     if !is_mfa_401 {
         note_status(&who, status);
@@ -542,22 +542,6 @@ fn discord_client(routed: bool, api: bool) -> reqwest::Client {
     })
 }
 
-/// Discord's per-field complaints, flattened into one line.
-///
-/// "Invalid Form Body" on its own says nothing a person can act on; the thing
-/// worth reading is the `errors` map underneath it, which names the field and
-/// says what was wrong with it.
-/// Turns a failed Discord reply into something worth showing somebody.
-///
-/// The raw body is JSON and reaches a toast verbatim otherwise, so a refusal
-/// that Discord states perfectly clearly - "No users with that username were
-/// found" - arrived as a brace-laden dump with the sentence buried in it.
-///
-/// The captcha case is called out because it is not a failure that trying
-/// again fixes. Discord asks for one on actions it treats as abusable, and a
-/// third-party client answering it is what gets an account flagged for spam,
-/// so moho does not offer those actions at all. Where one turns up anyway,
-/// the honest answer is where it can be done instead.
 /// A Discord refusal that moho intentionally does not answer and sends to discord.com instead:
 /// - `Captcha`: response carries `captcha_key` (`discord-userdoccers/pages/topics/captcha-handling.mdx`).
 /// - `Mfa`: two-factor verification required (`code: 60003` or `mfa` object, `discord-userdoccers/pages/authentication.mdx`).
@@ -589,6 +573,22 @@ pub(super) fn challenge_message(challenge: Challenge, doing: &str) -> String {
     }
 }
 
+/// Discord's per-field complaints, flattened into one line.
+///
+/// "Invalid Form Body" on its own says nothing a person can act on; the thing
+/// worth reading is the `errors` map underneath it, which names the field and
+/// says what was wrong with it.
+/// Turns a failed Discord reply into something worth showing somebody.
+///
+/// The raw body is JSON and reaches a toast verbatim otherwise, so a refusal
+/// that Discord states perfectly clearly - "No users with that username were
+/// found" - arrived as a brace-laden dump with the sentence buried in it.
+///
+/// The captcha case is called out because it is not a failure that trying
+/// again fixes. Discord asks for one on actions it treats as abusable, and a
+/// third-party client answering it is what gets an account flagged for spam,
+/// so moho does not offer those actions at all. Where one turns up anyway,
+/// the honest answer is where it can be done instead.
 pub(super) fn discord_error_text(status: reqwest::StatusCode, body: &str, doing: &str) -> String {
     let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     if parsed.get("captcha_key").is_some() {
