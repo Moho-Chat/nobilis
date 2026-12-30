@@ -228,19 +228,6 @@ fn hints_in(tag: &str) -> Vec<(String, String)> {
     hints
 }
 
-/// The captcha asking for what is done in a browser, on the forum's own page. No retry changes it: the account stops,
-/// and the way in is "Sign in with a browser".
-#[derive(Debug)]
-pub struct NeedsBrowser(pub String);
-
-impl std::fmt::Display for NeedsBrowser {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the captcha asked for {}, which is done in a browser", self.0)
-    }
-}
-
-impl std::error::Error for NeedsBrowser {}
-
 /// Answers the captcha, handing back the token its form field wants.
 pub async fn solve(http: &HttpClient, base: &str, widget: &Widget) -> Result<String> {
     let deadline = Instant::now() + BUDGET;
@@ -304,13 +291,17 @@ pub async fn solve(http: &HttpClient, base: &str, widget: &Widget) -> Result<Str
                 difficulty = answer["difficulty"].as_u64().unwrap_or(difficulty as u64) as u32;
                 work = Work::read(&answer, &work)?;
             }
-            // The branches left to a browser. Typed, because this is not a
-            // wrong password and not a broken client: see [`NeedsBrowser`].
-            Some("monocle") => return Err(NeedsBrowser("a browser fingerprint check (Monocle)".into()).into()),
-            Some("bandwidth") => {
-                let size = answer["bandwidth_size"].as_u64().unwrap_or(0);
-                return Err(NeedsBrowser(format!("a bandwidth check ({size} bytes streamed down a websocket)")).into());
-            }
+            // The branches nothing headless can take. Said plainly: this is
+            // not a wrong password and not a broken client, it is the site
+            // asking for something only a browser can give it.
+            Some("monocle") => bail!(
+                "the captcha asked for a browser fingerprint check (Monocle), which nothing but a real browser can produce"
+            ),
+            Some("bandwidth") => bail!(
+                "the captcha asked for a bandwidth check - {} bytes streamed down a websocket - \
+                 which nothing but a real browser can produce",
+                answer["bandwidth_size"].as_u64().unwrap_or(0)
+            ),
             _ => bail!("the captcha rejected a round: {}", message(&answer)),
         }
         if Instant::now() > deadline {
