@@ -63,7 +63,7 @@ pub fn spawn(state: AppState, config: TwitchAccountConfig) {
     let account_id = config.account_id();
     let routed = state.accounts.all_twitch().iter().any(|a| a.use_tor) || config.use_tor;
     crate::net::route::router().mark(super::SHARED_KEY, routed);
-    state.runtime.reset_connection(&account_id);
+    state.runtime.begin_connection(&state, &account_id);
     // A sender that outlives the connection: a join asked for while it is
     // reconnecting waits in the queue and is made when it is back.
     let (tx, rx) = mpsc::unbounded_channel::<Command>();

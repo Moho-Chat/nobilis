@@ -5926,7 +5926,8 @@ pub async fn dispatch_for_client(
                 Ok(true) => {
                     state.accounts.mark_all_in_router(crate::net::route::router());
                     let tunnelled = |l: &Option<String>| l.as_deref().is_some_and(|l| l != "clearnet");
-                    if tunnelled(&was) != (level != "clearnet") {
+                    // A disconnected account takes the route up when it is next connected.
+                    if tunnelled(&was) != (level != "clearnet") && !state.accounts.is_disconnected(id) {
                         respawn_account(state, id);
                     }
                     (Some(ok_node()), None)
@@ -5945,7 +5946,9 @@ pub async fn dispatch_for_client(
             match state.accounts.set_routed(id, p_bool(params, "enabled", false)) {
                 Ok(true) => {
                     state.accounts.mark_all_in_router(crate::net::route::router());
-                    respawn_account(state, id);
+                    if !state.accounts.is_disconnected(id) {
+                        respawn_account(state, id);
+                    }
                     (Some(ok_node()), None)
                 }
                 Ok(false) => (None, Some("no such account".to_string())),

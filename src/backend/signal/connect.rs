@@ -82,7 +82,7 @@ fn now_seconds() -> i64 {
 pub fn spawn(state: AppState, config: SignalAccountConfig) {
     let account_id = config.account_id();
     crate::net::route::router().mark(&account_id, config.use_tor);
-    state.runtime.reset_connection(&account_id);
+    state.runtime.begin_connection(&state, &account_id);
     // A view-once picture left on disk by a window that closed while showing it.
     super::viewonce::sweep();
     // Disappearing messages go at their time whether or not this connects.

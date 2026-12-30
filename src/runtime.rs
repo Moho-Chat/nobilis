@@ -2318,6 +2318,18 @@ impl Runtime {
         self.matrix_invites.lock().unwrap().get(account_id).cloned().unwrap_or_default()
     }
 
+    /// What every backend's `spawn` starts with: the account is wanted connected, and whatever was running for it stops.
+    ///
+    /// Clearing the mark here rather than where an account is signed in: signing in again after pressing Disconnect
+    /// started the connection and left the mark, so the account read "connected" and every window hid its rail entry
+    /// and conversations. Anything that must not reconnect a disconnected account asks first.
+    pub fn begin_connection(&self, state: &AppState, account_id: &str) {
+        if let Err(e) = state.accounts.set_disconnected(account_id, false) {
+            tracing::warn!("{account_id}: could not save that it is connected again: {e:#}");
+        }
+        self.reset_connection(account_id);
+    }
+
     /// Forcibly tears down any previous connection attempt/session for this
     /// account before a new one starts - called at the very top of
     /// backend::irc::spawn(), before next_generation(). Without this, an old
@@ -6823,5 +6835,41 @@ mod forget_tests {
         assert!(!belongs_to(account, "$event:server"));
         assert!(!belongs_to(account, "1295580917137670182"));
         assert!(!belongs_to(account, ""));
+    }
+}
+
+#[cfg(test)]
+mod a_disconnect_ends_when_a_connection_starts {
+    use crate::backend::kick::testkit::{on_the_daemons_runtime, simulated_daemon};
+    use crate::rpc::methods::dispatch;
+
+    fn disconnected_account(state: &crate::AppState) -> String {
+        let config: crate::accounts::SneedChatAccountConfig = serde_json::from_value(serde_json::json!({ "username": "tester", "password": "" })).expect("config");
+        let id = state.accounts.add_sneedchat(config).expect("added").account_id();
+        state.accounts.set_disconnected(&id, true).expect("marked");
+        id
+    }
+
+    /// Signing in again is a `spawn`, and every `spawn` starts here.
+    #[test]
+    fn signing_in_again_clears_the_mark() {
+        let state = simulated_daemon("disconnect-mark");
+        let id = disconnected_account(&state);
+        state.runtime.begin_connection(&state, &id);
+        assert!(!state.accounts.is_disconnected(&id));
+    }
+
+    #[test]
+    fn a_change_of_route_leaves_a_disconnected_account_alone() {
+        let state = simulated_daemon("disconnect-route");
+        let id = disconnected_account(&state);
+        let (asked, account) = (state.clone(), id.clone());
+        on_the_daemons_runtime(async move {
+            // Off, not on: the router is one for the whole process, and a routed account would send other tests
+            // through Tor. Either way an account whose route is set is otherwise started again.
+            let params = serde_json::json!({ "accountId": account, "enabled": false });
+            assert_eq!(dispatch(&asked, "setAccountRouted", &params, &Default::default()).await.1, None);
+        });
+        assert!(state.accounts.is_disconnected(&id));
     }
 }

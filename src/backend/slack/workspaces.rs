@@ -221,7 +221,10 @@ async fn sync(state: &AppState, config: &SlackAccountConfig) -> Result<()> {
         if !has(team) {
             tracing::info!("slack: another of this sign-in's workspaces was added");
         }
-        super::spawn(state.clone(), saved);
+        // A renewed cookie restarts the workspaces on it, but not one that was disconnected.
+        if !state.accounts.is_disconnected(&saved.account_id()) {
+            super::spawn(state.clone(), saved);
+        }
         changed = true;
     }
     // Kept as renewed, beside the same sign-in's session.

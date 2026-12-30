@@ -60,7 +60,7 @@ pub fn spawn(state: AppState, config: IrcAccountConfig) {
     // reset_connection()'s doc comment for why that's the actual root cause
     // of accounts getting permanently stuck at "connecting" after a fast
     // disconnect-then-reconnect.
-    state.runtime.reset_connection(&account_id);
+    state.runtime.begin_connection(&state, &account_id);
     // Claimed first, before anything else - see connect_generation's doc
     // comment. Every cleanup path below is gated on this still being the
     // current generation when the task finishes, so a slow-to-unwind old

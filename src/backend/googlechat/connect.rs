@@ -33,7 +33,7 @@ enum Ending {
 pub fn spawn(state: AppState, config: GoogleChatAccountConfig) {
     let account_id = config.account_id();
     crate::net::route::router().mark(&account_id, config.use_tor);
-    state.runtime.reset_connection(&account_id);
+    state.runtime.begin_connection(&state, &account_id);
     let task = tokio::spawn({
         let account_id = account_id.clone();
         let state = state.clone();

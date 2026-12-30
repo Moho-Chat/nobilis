@@ -31,7 +31,7 @@ pub fn spawn(state: AppState, config: KickAccountConfig) {
     let account_id = config.account_id();
     let routed = state.accounts.all_kick().iter().any(|a| a.use_tor) || config.use_tor;
     crate::net::route::router().mark(super::api::SHARED_KEY, routed);
-    state.runtime.reset_connection(&account_id);
+    state.runtime.begin_connection(&state, &account_id);
     let join_handle = tokio::spawn({
         let account_id = account_id.clone();
         let state = state.clone();
