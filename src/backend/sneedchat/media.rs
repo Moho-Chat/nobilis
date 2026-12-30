@@ -146,7 +146,7 @@ pub(crate) fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
 /// Whether an HTTP status means the site sent what was asked for. 203 is
 /// inside 2xx, but it is the site's gate answering in the file's place.
 pub(super) fn is_content(status: u16) -> bool {
-    (200..300).contains(&status) && status != pow::GATE_STATUS
+    (200..300).contains(&status) && status != http::GATE_STATUS
 }
 
 /// Whether these bytes are a picture or video the window will show - what an
@@ -1658,7 +1658,7 @@ mod tests {
     #[test]
     fn only_the_file_itself_is_kept() {
         assert!(is_content(200));
-        assert!(!is_content(pow::GATE_STATUS));
+        assert!(!is_content(http::GATE_STATUS));
         assert!(!is_content(404));
         assert!(is_attachment_media(b"\xff\xd8\xff\xe0 jfif"));
         assert!(is_attachment_media(&[0x1a, 0x45, 0xdf, 0xa3, 0, 0]));

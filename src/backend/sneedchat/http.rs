@@ -25,7 +25,7 @@ use crate::net::body::{self, Limit};
 use crate::net::tor::Transport;
 
 /// How long a transfer measured in megabytes may take - an upload, a shared
-/// video, or the gate's bandwidth test file.
+/// video.
 const LONG_TRANSFER: Duration = Duration::from_secs(15 * 60);
 
 /// What is taken of a page or an API's answer, in the web helper's usual time.
@@ -179,6 +179,9 @@ pub struct BrowserRoute {
     pub proxy: Option<String>,
 }
 
+/// The status the site's gate answers with in place of the page asked for.
+pub const GATE_STATUS: u16 = 203;
+
 impl HttpClient {
     pub fn new(transport: Transport, jar: CookieJar, user_agent: String) -> Self {
         Self { transport, jar, user_agent, browser: None }
@@ -191,11 +194,6 @@ impl HttpClient {
 
     pub fn browser_route(&self) -> Option<&BrowserRoute> {
         self.browser.as_ref()
-    }
-
-    /// The transport requests ride when the client is not browser-routed.
-    pub fn transport(&self) -> &Transport {
-        &self.transport
     }
 
     /// Lets the site's gate run in a browser page and keeps the clearance it
@@ -225,15 +223,8 @@ impl HttpClient {
         self.send(Method::GET, url, None).await
     }
 
-    /// POST an `application/x-www-form-urlencoded` body.
-    pub async fn post_form(&self, url: &str, fields: &[(&str, &str)]) -> Result<Response> {
-        let body = encode_form(fields);
-        self.send(Method::POST, url, Some(body)).await
-    }
-
-    /// Send exactly one request, without following redirects. Useful when
-    /// the redirect itself is the thing being read (e.g. a login POST's
-    /// 303, which encodes success/failure/2FA in its `Location`).
+    /// Send exactly one request, without following redirects.
+    #[cfg(test)]
     pub async fn send_no_redirect(&self, method: Method, url: &str, body: Option<String>) -> Result<Response> {
         self.send_once(method, url, body).await
     }
@@ -301,16 +292,6 @@ impl HttpClient {
             url = self.next_hop(&url, loc)?;
         }
         bail!("too many redirects")
-    }
-
-    /// POST a form, answering with the response as raw bytes rather than
-    /// text. The gate's bandwidth stage answers a solved challenge with a
-    /// ~20 MB binary file whose SHA-256 is the proof; `Response.body`'s
-    /// lossy UTF-8 conversion would corrupt it. Not redirected: the file
-    /// (or the rejection) is the answer.
-    pub async fn post_form_bytes(&self, url: &str, fields: &[(&str, &str)]) -> Result<(u16, hyper::HeaderMap, Bytes)> {
-        let body = encode_form(fields);
-        self.send_once_raw_bytes_for(Method::POST, url, Some(Bytes::from(body)), Some("application/x-www-form-urlencoded"), &[], None, LONG_ANSWER).await
     }
 
     /// One request with a body of a stated type and any extra headers - the

@@ -144,8 +144,6 @@ fn command() -> Option<Vec<String>> {
 pub enum WsEvent {
     Open,
     Message(String),
-    /// A binary frame, as the bandwidth check's test bytes arrive.
-    Binary(Vec<u8>),
     Closed(u16, String),
 }
 
@@ -294,9 +292,6 @@ async fn helper() -> Result<Arc<Proc>> {
                     let event = match msg["event"].as_str() {
                         Some("open") => WsEvent::Open,
                         Some("message") => WsEvent::Message(msg["data"].as_str().unwrap_or_default().to_string()),
-                        Some("binmessage") => WsEvent::Binary(
-                            base64::engine::general_purpose::STANDARD.decode(msg["data"].as_str().unwrap_or_default()).unwrap_or_default(),
-                        ),
                         Some("close") => WsEvent::Closed(msg["code"].as_u64().unwrap_or(1006) as u16, msg["reason"].as_str().unwrap_or_default().to_string()),
                         _ => continue,
                     };

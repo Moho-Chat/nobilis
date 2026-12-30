@@ -151,17 +151,16 @@ fn room_id_from_either<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::R
     }
 }
 
-/// Sneedchat (SneedChat) account shape. Unlike Discord's token, the daemon
-/// needs the raw username/password on hand indefinitely (not just an opaque
-/// session token) because the XenForo session cookie this backend logs in
-/// with can expire and has to be re-derived by logging in again - see
-/// backend/sneedchat/auth.rs's `Session::refresh`.
+/// Sneedchat account shape. The way in is the cookies a browser sign-in left
+/// (see backend/sneedchat/auth.rs); no password is kept.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct SneedChatAccountConfig {
     pub username: String,
+    /// Always empty: a password saved by an earlier version is not read, and
+    /// so is gone from the file at the next write. The field stays so that an
+    /// earlier version can still read the file.
+    #[serde(skip_deserializing)]
     pub password: String,
-    #[serde(default)]
-    pub totp_secret: Option<String>,
     #[serde(default = "default_sneedchat_host")]
     pub host: String,
     #[serde(default = "default_tor_mode")]
