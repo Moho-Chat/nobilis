@@ -193,6 +193,11 @@ impl HttpClient {
         self.browser.as_ref()
     }
 
+    /// The transport requests ride when the client is not browser-routed.
+    pub fn transport(&self) -> &Transport {
+        &self.transport
+    }
+
     /// Lets the site's gate run in a browser page and keeps the clearance it
     /// hands out. Only for a browser-routed client: the clearance is honoured
     /// from no other network stack.

@@ -19,14 +19,12 @@
 //! asks without them is asked for more work than one that does. So [`solve`]
 //! echoes them.
 //!
-//! What it cannot do are the branches a browser alone can take: a "Monocle"
-//! browser-fingerprint check, or a bandwidth check that streams tens of
-//! megabytes down a websocket as binary frames. The service can decide
-//! mid-run that it wants either instead of a proof of work, and no HTTP
-//! client can produce one. They are off for this site's login form
-//! (`monocle_enabled: false`, `bandwidth: false` on the widget), and if they
-//! are ever turned on this says so plainly rather than pretending the login
-//! merely failed.
+//! What it cannot do is a "Monocle" browser-fingerprint check: the service
+//! can decide mid-run that it wants one instead of a proof of work, and no
+//! HTTP client can produce an assessment. A bandwidth check it can - the
+//! same websocket check the gate uses, run here over the same stack. If
+//! Monocle is ever asked for, this says so plainly rather than pretending
+//! the login merely failed.
 
 use std::time::{Duration, Instant};
 
@@ -67,24 +65,28 @@ impl Work {
     ///
     /// Absent means whatever the previous answer asked for - SHA-256 at the
     /// start, which is the widget's own default and the shape the gate
-    /// already speaks. An algorithm this does not know is an error: hashing
-    /// with the wrong one only grinds out nonces the service will refuse.
+    /// already speaks. The costs come either as flat `argon2_*` fields
+    /// beside a string name, or as an object carrying the type and the costs
+    /// together, as the rewritten service sends them. An algorithm this does
+    /// not know is an error: hashing with the wrong one only grinds out
+    /// nonces the service will refuse.
     fn read(answer: &Value, previous: &Work) -> Result<Work> {
-        let cost = |field: &str, default: u32| answer[field].as_u64().map_or(Ok(default), |v| u32::try_from(v).context("the captcha asked for an argon2 cost out of range"));
-        Ok(match answer["algorithm"].as_str() {
-            None => previous.clone(),
-            Some("sha256") => Work::Sha256,
-            Some("argon2id") => Work::Argon2id {
-                m_cost: cost("argon2_m_cost", 256)?,
-                t_cost: cost("argon2_t_cost", 1)?,
-                p_cost: cost("argon2_p_cost", 1)?,
-            },
-            Some(other) => bail!("the captcha asked for a {other} proof of work, which this client does not know"),
+        let cost = |value: Option<u64>, default: u32| value.map_or(Ok(default), |v| u32::try_from(v).context("the captcha asked for an argon2 cost out of range"));
+        let (name, m_cost, t_cost, p_cost) = match &answer["algorithm"] {
+            Value::String(name) => (name.as_str(), answer["argon2_m_cost"].as_u64(), answer["argon2_t_cost"].as_u64(), answer["argon2_p_cost"].as_u64()),
+            Value::Object(alg) => (alg["type"].as_str().unwrap_or("sha256"), alg["m_cost"].as_u64(), alg["t_cost"].as_u64(), alg["p_cost"].as_u64()),
+            Value::Null => return Ok(previous.clone()),
+            other => bail!("the captcha's algorithm field is neither a name nor an object: {other}"),
+        };
+        Ok(match name {
+            "sha256" => Work::Sha256,
+            "argon2id" => Work::Argon2id { m_cost: cost(m_cost, 256)?, t_cost: cost(t_cost, 1)?, p_cost: cost(p_cost, 1)? },
+            other => bail!("the captcha asked for a {other} proof of work, which this client does not know"),
         })
     }
 
     /// The hash of one candidate, of which only the first four bytes matter.
-    fn hash(&self, password: &[u8]) -> Result<[u8; HASH_LEN]> {
+    pub fn hash(&self, password: &[u8]) -> Result<[u8; HASH_LEN]> {
         let mut out = [0u8; HASH_LEN];
         match self {
             Work::Sha256 => {
@@ -251,8 +253,9 @@ pub async fn solve(http: &HttpClient, base: &str, widget: &Widget) -> Result<Str
 
     // One more than the site said, because the count is what it advertised
     // rather than a promise - the loop ends on the answer that carries a
-    // token, and this only stops it running forever if one never comes.
-    for _ in 0..rounds + 1 {
+    // token, and this only stops it running forever if one never comes. The
+    // bandwidth check can interpose a whole extra step, so it gets room too.
+    for _ in 0..rounds + 3 {
         // CPU-bound, and argon2 at the live costs is a few hundred
         // milliseconds a round at best - off the async workers, as the gate's
         // own solver is.
@@ -291,16 +294,45 @@ pub async fn solve(http: &HttpClient, base: &str, widget: &Widget) -> Result<Str
                 difficulty = answer["difficulty"].as_u64().unwrap_or(difficulty as u64) as u32;
                 work = Work::read(&answer, &work)?;
             }
-            // The branches nothing headless can take. Said plainly: this is
-            // not a wrong password and not a broken client, it is the site
-            // asking for something only a browser can give it.
+            // The bandwidth check: the same websocket the gate uses. The
+            // answer's session token is what the socket is opened with, and
+            // when it ends with `next: complete` its token is the answer's
+            // token; otherwise the receipt goes back to `/complete`.
+            Some("bandwidth") => {
+                let host = url::Url::parse(base)?.host_str().context("the captcha's base is not a URL")?.to_string();
+                let size = answer["bandwidth_size"].as_u64().unwrap_or(0);
+                let timeout = answer["bandwidth_timeout_secs"].as_u64();
+                tracing::info!(bytes = size, "the captcha wants a bandwidth check");
+                let (receipt, next) = super::bandwidth::receipt(http, &host, &string(&answer, "session_token"), size, timeout).await?;
+                if next == "complete" {
+                    return Ok(receipt);
+                }
+                let resp = http
+                    .post_form(
+                        &format!("{base}{API_BASE}/complete"),
+                        &[("session_token", receipt.as_str()), ("monocle", "")],
+                    )
+                    .await
+                    .context("handing the captcha its bandwidth receipt")?;
+                let answer: Value = serde_json::from_str(&resp.body)
+                    .with_context(|| format!("the captcha answered the bandwidth check with something that is not JSON (HTTP {})", resp.status))?;
+                match answer["status"].as_str() {
+                    Some("complete") | Some("verified") => {
+                        let token = string(&answer, "verification_token");
+                        if token.is_empty() {
+                            bail!("the captcha said it was satisfied but handed over no token");
+                        }
+                        return Ok(token);
+                    }
+                    _ => bail!("the captcha rejected the bandwidth receipt: {}", message(&answer)),
+                }
+            }
+            // The branch nothing headless can take: the Monocle SDK's
+            // fingerprint assessment. Said plainly: this is not a wrong
+            // password and not a broken client, it is the site asking for
+            // something only a browser can give it.
             Some("monocle") => bail!(
                 "the captcha asked for a browser fingerprint check (Monocle), which nothing but a real browser can produce"
-            ),
-            Some("bandwidth") => bail!(
-                "the captcha asked for a bandwidth check - {} bytes streamed down a websocket - \
-                 which nothing but a real browser can produce",
-                answer["bandwidth_size"].as_u64().unwrap_or(0)
             ),
             _ => bail!("the captcha rejected a round: {}", message(&answer)),
         }

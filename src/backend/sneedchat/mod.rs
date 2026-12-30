@@ -49,6 +49,7 @@ pub use rooms::*;
 pub use live::{leave_room, set_rooms};
 pub use send::*;
 pub mod captcha;
+pub mod bandwidth;
 pub mod form;
 pub mod health;
 pub mod http;

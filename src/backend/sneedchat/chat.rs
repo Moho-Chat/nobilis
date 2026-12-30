@@ -752,7 +752,8 @@ async fn connect_once(state: &AppState, account_id: &str, chat: &Arc<Chat>, sess
             }
             WsEvent::Closed(code, reason) if ends_session(code) => return Err(SessionEnded { code, reason }.into()),
             WsEvent::Closed(code, reason) => bail!("the chat closed the socket ({code}{}{reason})", if reason.is_empty() { "" } else { " " }),
-            WsEvent::Open => {}
+            // The chat sends no binary frames; one here would be noise.
+            WsEvent::Open | WsEvent::Binary(_) => {}
         }
     }
 }

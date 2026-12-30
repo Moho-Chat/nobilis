@@ -4,27 +4,30 @@
 //! (<https://gitgud.io/jcmoon/sneedchat-rs>). The proxy in front of the
 //! service answers a gated request with HTTP 203 and a challenge page whose
 //! `<html>` element carries `data-ttrs-*` attributes. The client finds a
-//! nonce such that `SHA-256(salt ++ nonce)` has some number of leading zero
+//! nonce such that `hash(salt ++ nonce)` has some number of leading zero
 //! bits, then POSTs it to `/.ttrs/challenge` to receive a clearance cookie.
+//!
+//! Since the site's rewrite of 2026-12-26 the gate speaks JSON: the solution
+//! POST carries `salt` and `nonce` and comes back as `{"success":true}` or,
+//! when the gate wants proof of the connection's worth, `{"next":
+//! "bandwidth","token":...,"bandwidth_size":...}` - the bandwidth check of
+//! [`super::bandwidth`], answered with a receipt that goes back in the same
+//! POST as `bandwidth_receipt`. Pages that still carry the old manual forms
+//! are handled the old way, form for form.
 //!
 //! The gate may be multi-step: after a solution is accepted the next
 //! request can be met with a fresh challenge. Callers loop until a request
 //! is no longer answered with 203 rather than trusting the advertised step
 //! count.
-//!
-//! A solved challenge is not always clearance: the gate can ask for a
-//! bandwidth check instead - a test file of some tens of megabytes to
-//! download and hash, proof of a connection worth admitting. The site serves
-//! that check to a client without JavaScript as a pair of plain forms
-//! (download the file, verify its digest), which is what [`clear`] follows;
-//! a browser answers the same check with its own script.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::captcha::Work;
 use super::form;
 use super::http::HttpClient;
 
@@ -36,18 +39,19 @@ pub const SUBMIT_PATH: &str = "/.ttrs/challenge";
 /// solution is not guaranteed to exist at all - grinding would be pointless
 /// as well as slow. A live gate asks for ~17 bits.
 const MAX_DIFFICULTY: u32 = 32;
-/// The only hash algorithm implemented. An unrecognised one is fatal rather
-/// than ignorable: grinding SHA-256 against a challenge that wants
-/// something else would never terminate.
-const SUPPORTED_ALGORITHM: &str = "sha256";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Challenge {
     pub salt: String,
     /// Required leading zero bits.
     pub difficulty: u32,
     /// Steps the server says remain. Advisory only.
     pub steps: i8,
+    /// How each candidate is hashed.
+    pub work: Work,
+    /// Whether the page offered an attestation receipt, which the solution
+    /// POST then carries.
+    pub attest: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -76,7 +80,7 @@ fn check_zeros(diff: u32, hash: &[u8]) -> bool {
 
 /// Hash one candidate. The preimage is the salt followed by the nonce in
 /// decimal ASCII, with no separator.
-fn hash_candidate(buf: &mut Vec<u8>, salt_len: usize, nonce: u32) -> [u8; 32] {
+fn hash_candidate(buf: &mut Vec<u8>, salt_len: usize, nonce: u32, work: &Work) -> [u8; 32] {
     buf.truncate(salt_len);
     let mut digits = [0u8; 10];
     let mut n = nonce;
@@ -90,7 +94,7 @@ fn hash_candidate(buf: &mut Vec<u8>, salt_len: usize, nonce: u32) -> [u8; 32] {
         }
     }
     buf.extend_from_slice(&digits[i..]);
-    Sha256::digest(&buf[..]).into()
+    work.hash(&buf[..]).unwrap_or([0u8; 32])
 }
 
 /// The arguments of the page's `ttrs_challenge("<salt>", <difficulty>,
@@ -127,13 +131,14 @@ impl Challenge {
             .or_else(|| call.as_ref().and_then(|c| c.2))
             .unwrap_or(1);
 
-        // Absent means the original scheme, which was SHA-256 only.
-        if let Some(algorithm) = attr(html, "data-ttrs-algorithm") {
-            let normalised = algorithm.to_ascii_lowercase().replace(['-', '_'], "");
-            if normalised != SUPPORTED_ALGORITHM {
-                bail!("gate wants unsupported algorithm {algorithm:?}; this client only implements {SUPPORTED_ALGORITHM}");
-            }
-        }
+        // The algorithm, with argon2's costs where the page states them.
+        let algorithm = attr(html, "data-ttrs-algorithm").map(|a| a.to_ascii_lowercase().replace(['-', '_'], ""));
+        let cost = |name: &str, default: u32| attr(html, name).and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let work = match algorithm.as_deref() {
+            None | Some("sha256") => Work::Sha256,
+            Some("argon2id") => Work::Argon2id { m_cost: cost("data-ttrs-argon2-m-cost", 256), t_cost: cost("data-ttrs-argon2-t-cost", 1), p_cost: cost("data-ttrs-argon2-p-cost", 1) },
+            Some(other) => bail!("gate wants unsupported algorithm {other:?}; this client only implements sha256 and argon2id"),
+        };
 
         if salt.is_empty() {
             bail!("challenge salt is empty");
@@ -141,7 +146,7 @@ impl Challenge {
         if difficulty > MAX_DIFFICULTY {
             bail!("challenge difficulty {difficulty} exceeds the {MAX_DIFFICULTY}-bit nonce space, so no solution need exist");
         }
-        Ok(Challenge { salt, difficulty, steps })
+        Ok(Challenge { salt, difficulty, steps, work, attest: html.contains("data-ttrs-attest") })
     }
 
     /// Brute-force a nonce. CPU-bound; call from `spawn_blocking`.
@@ -164,6 +169,7 @@ impl Challenge {
                 let (found, answer) = (Arc::clone(&found), Arc::clone(&answer));
                 let salt = self.salt.as_bytes().to_vec();
                 let diff = self.difficulty;
+                let work = self.work.clone();
                 scope.spawn(move || {
                     let salt_len = salt.len();
                     let mut buf = salt;
@@ -174,7 +180,7 @@ impl Challenge {
                         if checked.is_multiple_of(4096) && found.load(Ordering::Relaxed) {
                             return;
                         }
-                        let hash = hash_candidate(&mut buf, salt_len, nonce);
+                        let hash = hash_candidate(&mut buf, salt_len, nonce, &work);
                         if check_zeros(diff, &hash) {
                             if !found.swap(true, Ordering::AcqRel) {
                                 answer.store(nonce, Ordering::Release);
@@ -193,7 +199,7 @@ impl Challenge {
         let nonce = answer.load(Ordering::Acquire);
         let mut buf = self.salt.as_bytes().to_vec();
         let salt_len = buf.len();
-        Some(Solution { salt: self.salt.clone(), nonce, hash: hash_candidate(&mut buf, salt_len, nonce) })
+        Some(Solution { salt: self.salt.clone(), nonce, hash: hash_candidate(&mut buf, salt_len, nonce, &self.work) })
     }
 }
 
@@ -234,6 +240,7 @@ fn attr(html: &str, name: &str) -> Option<String> {
 pub async fn clear(http: &HttpClient, url: &str, max_steps: usize) -> Result<usize> {
     let submit_url = submit_endpoint(url)?;
     let redirect = redirect_field(url)?;
+    let host = url::Url::parse(url)?.host_str().unwrap_or_default().to_string();
     let mut solved = 0;
     for _ in 0..max_steps {
         let resp = http.get(url).await?;
@@ -243,7 +250,7 @@ pub async fn clear(http: &HttpClient, url: &str, max_steps: usize) -> Result<usi
         }
 
         let challenge = Challenge::parse(&resp.body)?;
-        tracing::info!(salt = %challenge.salt, difficulty = challenge.difficulty, steps = challenge.steps, "solving KiwiFlare challenge");
+        tracing::info!(salt = %challenge.salt, difficulty = challenge.difficulty, steps = challenge.steps, "solving Tartarus gate challenge");
 
         let c = challenge.clone();
         let solution = tokio::task::spawn_blocking(move || c.solve())
@@ -251,13 +258,21 @@ pub async fn clear(http: &HttpClient, url: &str, max_steps: usize) -> Result<usi
             .context("solver task panicked")?
             .with_context(|| format!("no nonce in the 32-bit space satisfies a difficulty-{} challenge; the server may have raised difficulty under attack", challenge.difficulty))?;
 
-        let resp = submit(http, &submit_url, &resp.body, &redirect, &challenge, &solution).await?;
-        solved += 1;
+        // The page's own shape decides the protocol: the rewritten gate has
+        // no forms and answers in JSON, the older one carries manual forms
+        // and answers in HTML.
+        if form::form_section(&resp.body, SUBMIT_PATH).is_some() {
+            let resp = submit(http, &submit_url, &resp.body, &redirect, &challenge, &solution).await?;
+            solved += 1;
 
-        // The bandwidth check, when the gate asks for it: the solution alone
-        // clears nothing, and re-fetching would only meet a fresh challenge.
-        if form::form_section(&resp.body, "manual-download").is_some() {
-            bandwidth_stage(http, &submit_url, &resp.body).await?;
+            // The bandwidth check, when the gate asks for it: the solution alone
+            // clears nothing, and re-fetching would only meet a fresh challenge.
+            if form::form_section(&resp.body, "manual-download").is_some() {
+                bandwidth_stage(http, &submit_url, &resp.body).await?;
+            }
+        } else {
+            json_submit(http, &submit_url, &host, &challenge, &solution).await?;
+            solved += 1;
         }
 
         if challenge.steps <= 1 {
@@ -322,6 +337,68 @@ async fn submit(http: &HttpClient, submit_url: &str, page: &str, redirect: &str,
         bail!("gate solution rejected with HTTP {}: {}", resp.status, problem_text(&resp.body));
     }
     Ok(resp)
+}
+
+/// The rewritten gate's solution POST: `salt` and `nonce` and nothing else,
+/// answered in JSON. A bandwidth offer is answered with the check of
+/// [`super::bandwidth`] and its receipt sent back in the same POST; an
+/// attestation the page offered rides along. HTTP 400 means the challenge
+/// expired, which the caller's loop answers with a fresh one.
+async fn json_submit(http: &HttpClient, submit_url: &str, host: &str, challenge: &Challenge, sol: &Solution) -> Result<()> {
+    let mut fields = vec![("salt".to_string(), sol.salt.clone()), ("nonce".to_string(), sol.nonce.to_string())];
+    if challenge.attest {
+        let attest = http.get(&format!("{submit_url}/attest?salt={}", super::http::percent_encode(&sol.salt))).await?;
+        if attest.status == 200 {
+            fields.push(("attestation_receipt".to_string(), attest.body.clone()));
+        }
+    }
+
+    let answer = post_json(http, submit_url, &fields).await?;
+    if answer["success"].as_bool() == Some(true) {
+        return Ok(());
+    }
+    if answer["next"].as_str() != Some("bandwidth") {
+        bail!("gate refused the solution: {}", gate_message(&answer));
+    }
+
+    let token = answer["token"].as_str().context("the bandwidth offer carries no token")?;
+    let size = answer["bandwidth_size"].as_u64().context("the bandwidth offer carries no size")?;
+    let timeout = answer["timeout_secs"].as_u64();
+    tracing::info!(bytes = size, "the gate wants a bandwidth check");
+    let (receipt, _) = super::bandwidth::receipt(http, host, token, size, timeout).await?;
+
+    form::set(&mut fields, "bandwidth_receipt", receipt);
+    let answer = post_json(http, submit_url, &fields).await?;
+    if answer["success"].as_bool() == Some(true) {
+        return Ok(());
+    }
+    bail!("the gate refused the bandwidth receipt: {}", gate_message(&answer));
+}
+
+/// The solution POST, read as JSON, with the statuses the gate answers with
+/// turned into errors a person can read.
+async fn post_json(http: &HttpClient, submit_url: &str, fields: &[(String, String)]) -> Result<Value> {
+    let refs: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let resp = http.request(hyper::Method::POST, submit_url, Some(super::http::encode_form(&refs)), Some("application/x-www-form-urlencoded"), &[("Accept", "application/json")]).await?;
+    match resp.status {
+        200..=299 => {}
+        400 => bail!("the gate's challenge expired before its solution arrived"),
+        403 => bail!("the gate refused: {}", gate_json_message(&resp.body)),
+        503 => bail!("the gate's bandwidth check is unavailable"),
+        413 => bail!("the gate's bandwidth test is too large for this client"),
+        other => bail!("gate solution rejected with HTTP {other}: {}", problem_text(&resp.body)),
+    }
+    serde_json::from_str(&resp.body).with_context(|| format!("the gate answered with something that is not JSON (HTTP {})", resp.status))
+}
+
+/// The reason a JSON answer gives, for an error a person will read.
+fn gate_message(answer: &Value) -> String {
+    answer["reason"].as_str().or_else(|| answer["message"].as_str()).unwrap_or("no reason given").to_string()
+}
+
+/// As [`gate_message`], off the raw body of an answer that may not be JSON.
+fn gate_json_message(body: &str) -> String {
+    serde_json::from_str::<Value>(body).map(|v| gate_message(&v)).unwrap_or_else(|_| problem_text(body))
 }
 
 /// The gate's bandwidth check, run through the page's own forms: download
@@ -462,6 +539,14 @@ mod tests {
     }
 
     #[test]
+    fn reads_argon2_costs_off_the_page() {
+        let html = r#"<html data-ttrs-challenge="s" data-ttrs-difficulty="4" data-ttrs-algorithm="argon2id" data-ttrs-argon2-m-cost="512" data-ttrs-argon2-t-cost="2" data-ttrs-argon2-p-cost="1" data-ttrs-attest>"#;
+        let c = Challenge::parse(html).unwrap();
+        assert_eq!(c.work, Work::Argon2id { m_cost: 512, t_cost: 2, p_cost: 1 });
+        assert!(c.attest);
+    }
+
+    #[test]
     fn rejects_excessive_difficulty() {
         let html = r#"<html data-ttrs-challenge="s" data-ttrs-difficulty="99">"#;
         assert!(Challenge::parse(html).is_err());
@@ -469,10 +554,23 @@ mod tests {
 
     #[test]
     fn solves_a_low_difficulty_challenge() {
-        let c = Challenge { salt: "test-salt".to_string(), difficulty: 8, steps: 1 };
+        let c = Challenge { salt: "test-salt".to_string(), difficulty: 8, steps: 1, work: Work::Sha256, attest: false };
         let sol = c.solve().expect("difficulty 8 should always be solvable quickly");
         assert!(check_zeros(8, &sol.hash));
         assert_eq!(sol.salt, "test-salt");
+    }
+
+    /// The page as the rewritten gate serves it: attributes on `<html>`, no
+    /// forms, JSON to come.
+    const NEW_GATE_PAGE: &str = r#"<html lang="en" data-ttrs-challenge="c992efe64c2e5259d041d6cdae0335a4_6b346919_16" data-ttrs-difficulty="16" data-ttrs-steps="3" data-ttrs-algorithm="sha256" data-ttrs-worker-v="3" data-ttrs-monocle-key="6rojKB9DoezjBZ9EH8kr"><head><title>Verifying…</title></head><body><div id="challenge-ui"></div></body></html>"#;
+
+    #[test]
+    fn the_rewritten_page_carries_no_form() {
+        assert!(form::form_section(NEW_GATE_PAGE, SUBMIT_PATH).is_none(), "the JSON protocol is told apart by the page's lack of forms");
+        let c = Challenge::parse(NEW_GATE_PAGE).unwrap();
+        assert_eq!(c.difficulty, 16);
+        assert_eq!(c.steps, 3);
+        assert!(!c.attest);
     }
 
     /// The page's shape, trimmed: the expected filename is an input of its
@@ -576,7 +674,7 @@ mod tests {
 
     fn a_solved_challenge() -> (Challenge, Solution) {
         (
-            Challenge { salt: "abc_1_16".to_string(), difficulty: 16, steps: 1 },
+            Challenge { salt: "abc_1_16".to_string(), difficulty: 16, steps: 1, work: Work::Sha256, attest: false },
             Solution { salt: "abc_1_16".to_string(), nonce: 35856, hash: [0u8; 32] },
         )
     }
