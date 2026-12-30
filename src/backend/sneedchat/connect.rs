@@ -292,22 +292,20 @@ pub fn start_login(state: AppState, login_id: String, config: SneedChatAccountCo
     tokio::spawn(async move {
         let _done = done;
         let result = std::panic::AssertUnwindSafe(try_login(&state, &login_id, &config)).catch_unwind().await;
-        let (error, browser) = match result {
+        let error = match result {
             Ok(Ok(())) => return,
             Ok(Err(e)) => {
                 tracing::warn!("sneedchat login[{login_id}]: {e:#}");
                 if needs_browser(&e) {
-                    (SIGN_IN_IN_A_BROWSER.to_string(), true)
+                    state.runtime.set_conn_state(&state, &account_id, ConnState::AuthFailed, Some(SIGN_IN_IN_A_BROWSER));
+                    SIGN_IN_IN_A_BROWSER.to_string()
                 } else {
-                    (format!("{e:#}"), false)
+                    format!("{e:#}")
                 }
             }
-            Err(_) => ("internal error (see nobilis logs)".to_string(), false),
+            Err(_) => "internal error (see nobilis logs)".to_string(),
         };
-        if browser {
-            state.runtime.set_conn_state(&state, &account_id, ConnState::AuthFailed, Some(&error));
-        }
-        state.events.emit("sneedChatLoginResult", serde_json::json!({ "loginId": login_id, "success": false, "error": error, "needsBrowser": browser }));
+        state.events.emit("sneedChatLoginResult", serde_json::json!({ "loginId": login_id, "success": false, "error": error }));
     });
     Ok(())
 }
