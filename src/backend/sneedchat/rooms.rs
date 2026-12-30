@@ -90,7 +90,6 @@ pub(super) async fn settle_rooms(state: &AppState, account_id: &str, session: &S
             return;
         }
     };
-    publish_catalogue(state, account_id, &catalogue);
     let Some(config) = state.accounts.get_sneedchat(account_id) else { return };
     let (rooms, changed) = adopt_uuids(&config.rooms, &catalogue);
     if changed {
@@ -102,6 +101,9 @@ pub(super) async fn settle_rooms(state: &AppState, account_id: &str, session: &S
             let _ = state.accounts.set_sneedchat_rooms(account_id, vec![room]);
         }
     }
+    // Told last: a window re-reads the account's rooms on this, and has to
+    // find the ones just chosen there.
+    publish_catalogue(state, account_id, &catalogue);
 }
 
 /// Saved rooms against the catalogue: any not yet named by uuid takes the
