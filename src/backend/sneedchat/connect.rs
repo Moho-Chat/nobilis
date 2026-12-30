@@ -51,6 +51,15 @@ pub(super) async fn run_with_retry(state: &AppState, config: &SneedChatAccountCo
             Ok(Ok(())) => ("connection ended".to_string(), false),
             Ok(Err(e)) => {
                 tracing::warn!("sneedchat[{account_id}]: {e:#}");
+                // No retry gets past this one, and each would be another refused sign-in at the forum.
+                if needs_browser(&e) {
+                    for room in &config.rooms {
+                        let buffer_id = state.runtime.ensure_buffer(state, account_id, &super::rooms::room_buffer_name(&room.name), "channel").id;
+                        state.runtime.set_buffer_link(state, &buffer_id, None);
+                    }
+                    state.runtime.set_conn_state(state, account_id, ConnState::AuthFailed, Some(SIGN_IN_IN_A_BROWSER));
+                    return;
+                }
                 (format!("{e:#}"), config.use_tor && crate::net::tor::is_tor_failure(&e))
             }
             Err(_) => {
@@ -160,6 +169,14 @@ pub(super) fn remember_session(state: &AppState, account_id: &str, session: &Ses
     }
 }
 
+/// What the account says when the forum wants its check done in a browser.
+const SIGN_IN_IN_A_BROWSER: &str = "The forum wants its sign-in check done in a browser. Use \"Sign in with a browser\".";
+
+/// Whether signing in stopped at a check only the forum's page in a browser takes.
+pub(super) fn needs_browser(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<super::captcha::NeedsBrowser>().is_some()
+}
+
 /// What to say when there is no way in.
 ///
 /// The forum's login form carries a verification widget that a client without
@@ -167,6 +184,10 @@ pub(super) fn remember_session(state: &AppState, account_id: &str, session: &Ses
 /// does work, because the site's own wording ("you did not complete the
 /// CAPTCHA verification properly") reads like something the person did wrong.
 pub(super) fn no_way_in(e: anyhow::Error) -> anyhow::Error {
+    // Kept as it is, so that whoever asked can tell it from a refusal.
+    if needs_browser(&e) {
+        return e;
+    }
     let text = format!("{e:#}");
     // The captcha on the sign-in form is answered rather than surrendered to
     // (see captcha.rs), so this is no longer "moho cannot do this" - it is
@@ -267,17 +288,26 @@ pub fn start_login(state: AppState, login_id: String, config: SneedChatAccountCo
         }
         running.push(account_id.clone());
     }
-    let done = Done(account_id);
+    let done = Done(account_id.clone());
     tokio::spawn(async move {
         let _done = done;
         let result = std::panic::AssertUnwindSafe(try_login(&state, &login_id, &config)).catch_unwind().await;
-        let error = match result {
+        let (error, browser) = match result {
             Ok(Ok(())) => return,
-            Ok(Err(e)) => format!("{e:#}"),
-            Err(_) => "internal error (see nobilis logs)".to_string(),
+            Ok(Err(e)) => {
+                tracing::warn!("sneedchat login[{login_id}]: {e:#}");
+                if needs_browser(&e) {
+                    (SIGN_IN_IN_A_BROWSER.to_string(), true)
+                } else {
+                    (format!("{e:#}"), false)
+                }
+            }
+            Err(_) => ("internal error (see nobilis logs)".to_string(), false),
         };
-        tracing::warn!("sneedchat login[{login_id}]: {error}");
-        state.events.emit("sneedChatLoginResult", serde_json::json!({ "loginId": login_id, "success": false, "error": error }));
+        if browser {
+            state.runtime.set_conn_state(&state, &account_id, ConnState::AuthFailed, Some(&error));
+        }
+        state.events.emit("sneedChatLoginResult", serde_json::json!({ "loginId": login_id, "success": false, "error": error, "needsBrowser": browser }));
     });
     Ok(())
 }
@@ -324,3 +354,16 @@ pub(super) async fn try_login(state: &AppState, login_id: &str, config: &SneedCh
     Ok(())
 }
 
+#[cfg(test)]
+mod a_check_only_a_browser_takes {
+    use super::*;
+    use anyhow::Context as _;
+
+    #[test]
+    fn is_still_known_for_one_after_the_context_around_it() {
+        let asked: anyhow::Result<()> = Err(super::super::captcha::NeedsBrowser("a bandwidth check".into()).into());
+        let error = asked.context("answering the sign-in captcha").map_err(no_way_in).context("signing in").unwrap_err();
+        assert!(needs_browser(&error));
+        assert!(!needs_browser(&no_way_in(anyhow::anyhow!("the captcha rejected a round"))));
+    }
+}

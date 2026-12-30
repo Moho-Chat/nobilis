@@ -657,6 +657,10 @@ pub(super) async fn run_connection(state: &AppState, account_id: &str, session: 
                 tracing::warn!("sneedchat[{account_id}]: chat connection: {e:#}");
                 if format!("{e:#}").contains("as a guest") {
                     if let Err(re) = session.refresh(creds, two_factor).await {
+                        // Signing in again stopped at a check for a browser: the account stops there too.
+                        if re.is::<super::captcha::NeedsBrowser>() {
+                            return Err(re);
+                        }
                         tracing::warn!("sneedchat[{account_id}]: refreshing the forum session: {re:#}");
                     }
                 }
