@@ -350,6 +350,13 @@ fn outcome(resp: &Response) -> Result<Outcome> {
     let status = resp.status;
     let location = redirect_target(resp);
 
+    // The web helper follows redirects, so a completed login comes back as the
+    // page it landed on - the forum front, signed in - rather than the 303
+    // that pointed there.
+    if (200..300).contains(&status) && logged_in_marker(&resp.body) {
+        return Ok(Outcome::Success);
+    }
+
     let Some(location) = location else {
         return Ok(Outcome::Rejected(form_error(&resp.body).unwrap_or_else(|| format!("the server returned {status} without redirecting"))));
     };
