@@ -1,8 +1,7 @@
 //! Signing in to the forum and keeping the account up.
 //!
 //! The chat is a feature of a forum, so a session here is a forum session -
-//! obtained with a password, restored from cookies, or handed over by a
-//! browser - and everything else in this folder depends on having one.
+//! handed over by a browser and kept as cookies - and everything else in this folder depends on having one.
 
 use super::*;
 
@@ -15,14 +14,14 @@ pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Ge
 
 /// Spawns the background task that keeps a Sneedchat account's connection
 /// alive - the real-time equivalent of backend::discord::spawn. Called both
-/// right after a fresh addSneedChatAccount and, from main.rs, for every
+/// right after a browser sign-in and, from main.rs, for every
 /// saved account on daemon startup.
 pub fn spawn(state: AppState, config: SneedChatAccountConfig) {
     let account_id = config.account_id();
     crate::net::route::router().mark(&account_id, config.use_tor);
     // Same guard as backend::discord::spawn - guarantees at most one live
     // connection per account (see Runtime::reset_connection's doc comment).
-    state.runtime.reset_connection(&account_id);
+    state.runtime.begin_connection(&state, &account_id);
     let join_handle = tokio::spawn({
         let account_id = account_id.clone();
         let state = state.clone();
@@ -40,7 +39,7 @@ pub(super) const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
 
 /// Keeps re-establishing the connection for as long as this task lives -
 /// same shape as backend::discord::run_gateway_with_retry, including "no
-/// give up permanently" - a bad password just keeps failing visibly rather
+/// give up permanently" - a session that has run out just keeps failing visibly rather
 /// than settling into a silently-stuck state.
 pub(super) async fn run_with_retry(state: &AppState, config: &SneedChatAccountConfig, account_id: &str) {
     let mut delay = RECONNECT_INITIAL_DELAY;
@@ -62,7 +61,7 @@ pub(super) async fn run_with_retry(state: &AppState, config: &SneedChatAccountCo
 
         // Signing in failed, so no room got as far as trying. Asked which
         // part is down, so each room can say - unless the forum answers, in
-        // which case this was a refusal (a password, a captcha) rather than an
+        // which case this was a refusal (a session that ran out) rather than an
         // outage, and the account's own message says that better.
         let outage = match transport_for(state, config, |_| {}).await {
             Ok(transport) => super::health::diagnose(account_id, &transport, &config.site_host()).await,
@@ -132,11 +131,8 @@ pub(super) async fn transport_for(state: &AppState, config: &SneedChatAccountCon
 
 /// Hands a session whatever cookies were captured from a browser sign-in.
 ///
-/// Done before the first request rather than after a failed login, because
-/// `ensure_authenticated` asks the site whether it is already signed in and
-/// only reaches for the password when the answer is no. With a live session
-/// restored, that answer is yes and the login form - CAPTCHA and all - is
-/// never involved.
+/// Done before the first request: `ensure_authenticated` asks the site
+/// whether these cookies are still signed in.
 pub(super) fn restore_session(session: &Session, config: &SneedChatAccountConfig) {
     if config.cookies.is_empty() {
         return;
@@ -158,27 +154,6 @@ pub(super) fn remember_session(state: &AppState, account_id: &str, session: &Ses
     if let Err(e) = state.accounts.set_sneedchat_cookies(account_id, jar) {
         tracing::debug!("sneedchat[{account_id}]: keeping the session: {e:#}");
     }
-}
-
-/// What to say when there is no way in.
-///
-/// The forum's login form carries a verification widget that a client without
-/// a browser cannot always answer. Said plainly and pointed at the thing that
-/// does work, because the site's own wording ("you did not complete the
-/// CAPTCHA verification properly") reads like something the person did wrong.
-pub(super) fn no_way_in(e: anyhow::Error) -> anyhow::Error {
-    let text = format!("{e:#}");
-    // The captcha on the sign-in form is answered rather than surrendered to
-    // (see captcha.rs), so this is no longer "moho cannot do this" - it is
-    // one attempt that did not work. Which still needs saying in a sentence
-    // that names the way out, because the way out is the same one.
-    if text.to_lowercase().contains("captcha") {
-        return anyhow::anyhow!(
-            "could not get past the sign-in captcha ({text}) - if this keeps happening, \
-             use \"Sign in with a browser\" in Accounts to complete it yourself"
-        );
-    }
-    e
 }
 
 /// How this account's requests reach the site through the web helper:
@@ -207,15 +182,10 @@ pub(super) async fn run(state: &AppState, config: &SneedChatAccountConfig, accou
     let route = browser_route(state, config, account_id).await?;
     let host = config.site_host();
     let session = Session::via_browser(route, format!("https://{host}"));
-    let two_factor = TwoFactor::from_secret(config.totp_secret.as_deref())?;
-    let creds = Credentials { username: config.username.clone(), password: config.password.clone() };
 
     state.runtime.report_progress(state, account_id, "signing in...");
     restore_session(&session, config);
-    // With a password this is the login form itself - gate, captcha and all;
-    // without one it is whatever the browser sign-in left, and saying so when
-    // that runs out (see auth::ensure_authenticated).
-    session.ensure_authenticated(&creds, &two_factor).await.map_err(no_way_in).context("signing in")?;
+    session.ensure_authenticated().await.context("signing in")?;
     if config.use_tor {
         state.tor.note_success().await;
     }
@@ -236,91 +206,6 @@ pub(super) async fn run(state: &AppState, config: &SneedChatAccountConfig, accou
         }
     }
     let _forget = Forget(account_id.to_string());
-    super::chat::run_connection(state, account_id, &session, &host, &creds, &two_factor).await
-}
-
-/// Kicks off a fresh account's first login in the background - unlike
-/// spawn() (used for accounts that already have saved credentials and are
-/// reconnecting), this is what addSneedChatAccount calls, since Tor
-/// bootstrap + login + a possible proof-of-work solve can take anywhere
-/// from instant to over a minute and must not block the RPC response.
-/// Progress/result arrive via sneedChatLoginStatus/sneedChatLoginResult
-/// events tagged with `login_id`, mirroring backend::discord::start_qr_login.
-///
-/// One sign-in per account at a time: a second request while the first is
-/// still grinding through the gate and the captcha would race it for the same
-/// stored account and the same session, so it is refused instead.
-pub fn start_login(state: AppState, login_id: String, config: SneedChatAccountConfig) -> Result<()> {
-    static SIGNING_IN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    struct Done(String);
-    impl Drop for Done {
-        fn drop(&mut self) {
-            SIGNING_IN.lock().unwrap().retain(|id| *id != self.0);
-        }
-    }
-
-    let account_id = config.account_id();
-    {
-        let mut running = SIGNING_IN.lock().unwrap();
-        if running.contains(&account_id) {
-            bail!("{} is already signing in", config.username);
-        }
-        running.push(account_id.clone());
-    }
-    let done = Done(account_id);
-    tokio::spawn(async move {
-        let _done = done;
-        let result = std::panic::AssertUnwindSafe(try_login(&state, &login_id, &config)).catch_unwind().await;
-        let error = match result {
-            Ok(Ok(())) => return,
-            Ok(Err(e)) => format!("{e:#}"),
-            Err(_) => "internal error (see nobilis logs)".to_string(),
-        };
-        tracing::warn!("sneedchat login[{login_id}]: {error}");
-        state.events.emit("sneedChatLoginResult", serde_json::json!({ "loginId": login_id, "success": false, "error": error }));
-    });
-    Ok(())
-}
-
-pub(super) async fn try_login(state: &AppState, login_id: &str, config: &SneedChatAccountConfig) -> Result<()> {
-    let emit_progress = |msg: &str| {
-        state.events.emit("sneedChatLoginStatus", serde_json::json!({ "loginId": login_id, "detail": msg }));
-    };
-
-    // Saved before anything can fail, not after everything has succeeded.
-    //
-    // This used to persist only on the far side of a successful login, so a
-    // wrong password - or a Tor bootstrap that never completed - threw the
-    // account away along with everything typed into the form. The next
-    // attempt started from an empty form, which is the worst moment to ask
-    // somebody to retype a password: they have just been told it might be
-    // wrong.
-    //
-    // The account id is derived from the username, so re-adding the same
-    // account updates it in place rather than accumulating duplicates, and a
-    // corrected password simply overwrites the stored one. What lands here is
-    // an account that exists, holds what was entered, and is disconnected -
-    // which is exactly the state Connect knows how to retry.
-    state.accounts.add_sneedchat(config.clone())?;
-
-    emit_progress("starting...");
-    let route = browser_route(state, config, &config.account_id()).await?;
-    let session = Session::via_browser(route, format!("https://{}", config.site_host()));
-    let two_factor = TwoFactor::from_secret(config.totp_secret.as_deref())?;
-    let creds = Credentials { username: config.username.clone(), password: config.password.clone() };
-
-    emit_progress("logging in...");
-    restore_session(&session, config);
-    session.ensure_authenticated(&creds, &two_factor).await.map_err(no_way_in).context("logging in")?;
-
-    let mut saved_config = config.clone();
-    saved_config.cookies = session.http.jar.snapshot();
-    saved_config.user_id = session.user_id();
-    let saved = state.accounts.add_sneedchat(saved_config)?;
-    let account = crate::accounts::sneedchat_account_to_json(&saved, "connecting");
-    spawn(state.clone(), saved);
-
-    state.events.emit("sneedChatLoginResult", serde_json::json!({ "loginId": login_id, "success": true, "account": account }));
-    Ok(())
+    super::chat::run_connection(state, account_id, &session, &host).await
 }
 

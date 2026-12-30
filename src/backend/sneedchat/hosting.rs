@@ -51,7 +51,7 @@ pub(super) enum Outcome {
 /// envelope's code. Anything else - a proxy's 413, a gate page - is generic.
 pub(super) fn outcome(status: u16, body: &str, retry_after: Option<&str>) -> Outcome {
     let json: Option<Value> = serde_json::from_str(body).ok();
-    if (200..300).contains(&status) && status != super::pow::GATE_STATUS {
+    if (200..300).contains(&status) && status != super::http::GATE_STATUS {
         return match json.as_ref().and_then(|j| j["attachment_uuid"].as_str()).filter(|u| super::protocol::is_uuid(u)) {
             Some(uuid) => Outcome::Stored { attachment: uuid.to_ascii_lowercase() },
             None => Outcome::Refused { code: "generic".into(), retry_after: None },

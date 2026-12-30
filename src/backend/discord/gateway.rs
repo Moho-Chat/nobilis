@@ -280,7 +280,7 @@ pub fn spawn(state: AppState, config: DiscordAccountConfig) {
     // Also what makes disconnect()/removeAccount reliably stop the retry
     // loop below - it works by aborting this same task_handle, regardless
     // of whether that loop is mid-connection or mid-backoff-sleep.
-    state.runtime.reset_connection(&account_id);
+    state.runtime.begin_connection(&state, &account_id);
     let join_handle = tokio::spawn({
         let account_id = account_id.clone();
         let state = state.clone();

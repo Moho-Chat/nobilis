@@ -24,7 +24,7 @@ pub fn spawn(state: AppState, config: MatrixAccountConfig) {
     // Same guard backend::discord::spawn/backend::irc::spawn need - see
     // Runtime::reset_connection's doc comment. Also what makes
     // disconnect()/removeAccount reliably stop the retry loop below.
-    state.runtime.reset_connection(&account_id);
+    state.runtime.begin_connection(&state, &account_id);
     let join_handle = tokio::spawn({
         let account_id = account_id.clone();
         let state = state.clone();

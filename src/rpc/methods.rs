@@ -5621,64 +5621,16 @@ pub async fn dispatch_for_client(
             }
         }
 
-        // Tor bootstrap + login (+ a possible proof-of-work solve) can take
-        // anywhere from instant to over a minute - same async-kickoff shape
-        // as addDiscordAccount, with progress/result arriving via
-        // sneedChatLoginStatus/sneedChatLoginResult events (see backend/
-        // sneedchat/connect.rs's start_login).
-        "addSneedChatAccount" => {
-            // The username is trimmed because the account's id is made from
-            // it; the password is not, because spaces in one are its own.
-            let (username, password) = match (p_str_opt(params, "username").map(str::trim), p_str_opt(params, "password")) {
-                (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => (u.to_string(), p.to_string()),
-                _ => return (None, Some("addSneedChatAccount requires \"username\" and \"password\"".to_string())),
-            };
-            let username_for_cookies = username.clone();
-            let existing_id = format!("sneedchat:{username_for_cookies}");
-            let existing_routed = state.accounts.is_routed(&existing_id) || p_str_opt(params, "accountId").is_some_and(|id| state.accounts.is_routed(id));
-            let config = crate::accounts::SneedChatAccountConfig {
-                username,
-                password,
-                totp_secret: p_str_opt(params, "totpSecret").map(str::trim).filter(|s| !s.is_empty()).map(String::from),
-                host: p_str_opt(params, "host").map(String::from).unwrap_or_else(|| backend::sneedchat::DEFAULT_ONION.to_string()),
-                tor_mode: p_str_opt(params, "torMode").map(String::from).unwrap_or_else(|| "embedded".to_string()),
-                // The open internet unless asked otherwise or an existing account is already routed.
-                use_tor: p_bool(params, "useTor", false) || existing_routed,
-                // Never strict at sign-in; the account store keeps an existing
-                // account's strict routing across a re-login.
-                strict_route: false,
-                proxy: p_str_opt(params, "proxy").map(String::from),
-                rooms: parse_sneedchat_rooms(params).unwrap_or_default(),
-                rooms_chosen: false,
-                display_name: None,
-                user_id: None,
-                // Kept from a previous browser sign-in when this is the same
-                // account being re-added with a corrected password: a live
-                // session is the one thing here that still gets anybody in.
-                cookies: state
-                    .accounts
-                    .get_sneedchat(&format!("sneedchat:{username_for_cookies}"))
-                    .map(|old| old.cookies)
-                    .unwrap_or_default(),
-            };
-            let login_id = format!("sneedchat-login-{}", crate::model::next_message_id());
-            match backend::sneedchat::start_login(state.clone(), login_id.clone(), config) {
-                Ok(()) => (Some(serde_json::json!({ "loginId": login_id })), None),
-                Err(e) => (None, Some(format!("{e:#}"))),
-            }
-        }
+        // Signing in with a username and password was removed: the forum's
+        // gate and captcha change too often to be worth following. Kept so an
+        // older frontend is told what to do instead.
+        "addSneedChatAccount" => (None, Some("Sneedchat takes no password here - use \"Sign in with a browser\"".to_string())),
 
         // A session obtained by signing in somewhere with a screen.
         //
-        // Not the only way in: the CAPTCHA the forum's login form carries is
-        // answered by the daemon itself (see backend/sneedchat/captcha.rs), so
-        // a stored password works again. This stays for the case that one
-        // cannot cover - the same service can ask for a browser fingerprint
-        // check instead of a proof of work, and nothing headless can produce
-        // one. The client opens the site's own login page in a browser window,
-        // a person answers the verification there, and what comes back is the
-        // session cookies - which is all the daemon ever wanted from a
-        // password anyway.
+        // The only way in: the client opens the site's own login page in a
+        // browser window, a person signs in there, and what comes back is the
+        // session cookies.
         //
         // Takes the cookies as the header a browser would send: one string,
         // the shape the value already has wherever it came from.
@@ -5715,12 +5667,10 @@ pub async fn dispatch_for_client(
                 (Some(found), _) => found,
                 // Nobody to attach this to, but the site said who it is - so
                 // the account is made here rather than demanded first. This
-                // is the whole of adding a Sneedchat account now: the form
-                // that used to take a password cannot get anybody in.
+                // is the whole of adding a Sneedchat account.
                 (None, Some(username)) => crate::accounts::SneedChatAccountConfig {
                     username: username.to_string(),
                     password: String::new(),
-                    totp_secret: None,
                     host: backend::sneedchat::DEFAULT_ONION.to_string(),
                     tor_mode: "embedded".to_string(),
                     // Chosen on the add form before the window opened; an
@@ -5926,7 +5876,8 @@ pub async fn dispatch_for_client(
                 Ok(true) => {
                     state.accounts.mark_all_in_router(crate::net::route::router());
                     let tunnelled = |l: &Option<String>| l.as_deref().is_some_and(|l| l != "clearnet");
-                    if tunnelled(&was) != (level != "clearnet") {
+                    // A disconnected account takes the route up when it is next connected.
+                    if tunnelled(&was) != (level != "clearnet") && !state.accounts.is_disconnected(id) {
                         respawn_account(state, id);
                     }
                     (Some(ok_node()), None)
@@ -5945,7 +5896,9 @@ pub async fn dispatch_for_client(
             match state.accounts.set_routed(id, p_bool(params, "enabled", false)) {
                 Ok(true) => {
                     state.accounts.mark_all_in_router(crate::net::route::router());
-                    respawn_account(state, id);
+                    if !state.accounts.is_disconnected(id) {
+                        respawn_account(state, id);
+                    }
                     (Some(ok_node()), None)
                 }
                 Ok(false) => (None, Some("no such account".to_string())),
@@ -5983,7 +5936,7 @@ pub async fn dispatch_for_client(
         }
 
         // Login (homeserver reachability + m.login.password) can take a
-        // moment - same async-kickoff shape as addSneedChatAccount, with
+        // moment - an async kickoff, with
         // progress/result arriving via matrixLoginStatus/matrixLoginResult
         // events (see backend/matrix/mod.rs's start_login).
         "addMatrixAccount" => {
