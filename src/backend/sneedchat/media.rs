@@ -348,6 +348,24 @@ pub(super) async fn cached_avatar_path(http: &http::HttpClient, host: &str, user
     }
     let url = picture_url(host, raw_avatar_url)?;
 
+    // One at a time for each person: the member list, and every message of
+    // theirs, ask for the same picture at the same moment. The first fetches
+    // it, and the rest find it here.
+    let turn = {
+        static TURNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+        let mut turns = TURNS.get_or_init(Default::default).lock().unwrap();
+        match turns.get(user_id).and_then(std::sync::Weak::upgrade) {
+            Some(turn) => turn,
+            None => {
+                turns.retain(|_, t| t.strong_count() > 0);
+                let turn = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                turns.insert(user_id.to_string(), std::sync::Arc::downgrade(&turn));
+                turn
+            }
+        }
+    };
+    let _turn = turn.lock().await;
+
     let dir = avatar_cache_dir();
     let cached = cached_avatar_file(&dir, user_id).await;
     if let Some(path) = &cached {

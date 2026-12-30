@@ -155,7 +155,7 @@ pub fn reaction_code(token: &str) -> Option<String> {
 
 /// A reaction as the page lists it (code, title, picture address), and a
 /// room tab (uuid, permission bits, subtitle).
-type PageReaction = (String, String, String);
+pub(super) type PageReaction = (String, String, String);
 type PageRoom = (String, String, String);
 
 /// Reads the reaction picker and the room tabs out of a chat page.
@@ -237,8 +237,9 @@ pub fn member_group(badges: &[String]) -> Option<String> {
     member_groups().into_iter().find(|g| badges.iter().any(|b| b == g))
 }
 
-/// Takes in a chat page: the room tabs at once, the reaction pictures fetched.
-pub(super) async fn take_page(http: &http::HttpClient, host: &str, html: &str) {
+/// Takes in a chat page: the room tabs at once, and the reactions it offers
+/// for [`take_reactions`] to fetch the pictures of.
+pub(super) fn take_page(html: &str) -> Vec<PageReaction> {
     if let Some(groups) = protocol::attr(html, "data-chat-member-groups") {
         let groups: Vec<String> = groups.split_whitespace().map(str::to_string).collect();
         if !groups.is_empty() {
@@ -253,16 +254,21 @@ pub(super) async fn take_page(http: &http::HttpClient, host: &str, html: &str) {
             c.rooms.insert(uuid, (bits, subtitle));
         }
     }
+    reactions
+}
+
+/// Fetches the pictures of a page's reactions, all at once, and offers them.
+pub(super) async fn take_reactions(http: &http::HttpClient, host: &str, reactions: Vec<PageReaction>) {
     if reactions.is_empty() {
         return;
     }
-    let mut out = Vec::new();
-    for (code, title, url) in reactions {
+    let out = futures::future::join_all(reactions.into_iter().map(|(code, title, url)| async move {
         // A code that would not do for a file's name is kept under a number made from it.
         let key = if crate::files::is_id(&code) && code.len() <= 64 { format!("reaction-{code}") } else { format!("reaction-{:016x}", fnv(&code)) };
         let path = if url.is_empty() { None } else { cached_avatar_path(http, host, &key, &super::chat::mirrored(&url, host)).await };
-        out.push(Reaction { code, title, path });
-    }
+        Reaction { code, title, path }
+    }))
+    .await;
     catalogue().lock().unwrap().reactions = out;
 }
 

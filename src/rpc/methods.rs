@@ -5702,10 +5702,27 @@ pub async fn dispatch_for_client(
             if let Err(e) = state.accounts.add_sneedchat(config.clone()) {
                 return (None, Some(format!("{e:#}")));
             }
+            if let Some(token) = p_str_opt(params, "formToken").filter(|t| !t.is_empty()) {
+                backend::sneedchat::hand_over_form_token(&account_id, token);
+            }
             // Straight into a connection: the session is live now, and the
             // point of having just signed in is not to wait for a retry.
             backend::sneedchat::spawn(state.clone(), config);
             (Some(serde_json::json!({ "ok": true, "accountId": account_id })), None)
+        }
+
+        // A browser sign-in is under way: have what its account will connect
+        // through ready by the time it hands over its cookies.
+        "prepareSneedChat" => {
+            let existing = p_str_opt(params, "accountId").and_then(|id| state.accounts.get_sneedchat(id));
+            let host = match (&existing, p_bool(params, "useTor", false)) {
+                (Some(config), _) => config.site_host(),
+                (None, true) => backend::sneedchat::DEFAULT_ONION.to_string(),
+                (None, false) => backend::sneedchat::KIWIFARMS_CLEARNET_HOST.to_string(),
+            };
+            let use_tor = existing.map(|c| c.use_tor).unwrap_or_else(|| p_bool(params, "useTor", false));
+            tokio::spawn(backend::sneedchat::prepare(state.clone(), use_tor, host));
+            (Some(ok_node()), None)
         }
 
         // What rooms the site has, read from the site rather than from a

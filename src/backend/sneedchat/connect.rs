@@ -129,6 +129,20 @@ pub(super) async fn transport_for(state: &AppState, config: &SneedChatAccountCon
     Ok(Transport::Socks { host, port })
 }
 
+/// The form token of the page a browser sign-in ended on, by account, until
+/// the connection that sign-in starts takes it.
+fn form_tokens() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static TOKENS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    TOKENS.get_or_init(Default::default)
+}
+
+/// Keeps the forum's form token from the page somebody has just signed in on.
+/// It goes with the cookies handed over beside it, and with it the chat can be
+/// asked for a ticket at once rather than after a page has been read for one.
+pub fn hand_over_form_token(account_id: &str, token: &str) {
+    form_tokens().lock().unwrap().insert(account_id.to_string(), token.to_string());
+}
+
 /// Hands a session whatever cookies were captured from a browser sign-in.
 ///
 /// Done before the first request: `ensure_authenticated` asks the site
@@ -162,30 +176,69 @@ pub(super) fn remember_session(state: &AppState, account_id: &str, session: &Ses
 /// Only the helper's route: the site's gate admits Chromium's network stack
 /// and nothing else, so even a Tor account's traffic is Chromium's, sent
 /// through the same relay everything else routed uses.
-pub(super) async fn browser_route(state: &AppState, config: &SneedChatAccountConfig, account_id: &str) -> Result<http::BrowserRoute> {
+pub(super) async fn browser_route(_state: &AppState, use_tor: bool, progress: impl FnOnce(&str)) -> Result<http::BrowserRoute> {
     if !crate::net::webhelper::available_within(std::time::Duration::from_secs(30)).await {
         bail!("Sneedchat needs the moho app open: the site admits only a browser, and moho's own browser engine carries the connection");
     }
     let router = crate::net::route::router();
-    if !config.use_tor && !router.tunnel_all() {
+    if !use_tor && !router.tunnel_all() {
         return Ok(http::BrowserRoute { proxy: None });
     }
-    let progress = |msg: &str| state.runtime.report_progress(state, account_id, msg);
     let (host, port) = router.ready(progress).await.context("starting Tor")?;
     Ok(http::BrowserRoute { proxy: Some(format!("socks5://{host}:{port}")) })
+}
+
+/// The page the chat's socket is opened from: plain text, on the chat's origin.
+pub(super) fn socket_page(host: &str) -> String {
+    format!("https://{host}/robots.txt")
+}
+
+/// Has the socket's page loaded while the rest of connecting goes on. Nothing
+/// is done where one is waiting already.
+pub(super) fn prepare_socket(session: &Session, host: &str) {
+    let (page, proxy) = (socket_page(host), session.http.browser_route().and_then(|r| r.proxy.clone()));
+    tokio::spawn(async move { crate::net::webhelper::prepare(&page, proxy.as_deref()).await });
+}
+
+/// Everything a connection to `host` needs that does not depend on who is
+/// signing in: the web helper running, a connection open, and the socket's
+/// page loaded. Done while somebody is typing into the sign-in window, so that
+/// none of it is waited for once they are in. Nothing comes of a failure: the
+/// connection does all of it itself where it has not been done.
+pub async fn prepare(state: AppState, use_tor: bool, host: String) {
+    let made = async {
+        let route = browser_route(&state, use_tor, |_| {}).await?;
+        let page = socket_page(&host);
+        let http = http::HttpClient::via_browser(route.clone(), http::CookieJar::for_site(&format!("https://{host}")), String::new());
+        let (connected, loaded) = tokio::join!(http.get(&page), crate::net::webhelper::prepare(&page, route.proxy.as_deref()));
+        connected?;
+        loaded
+    };
+    if let Err(e) = made.await {
+        tracing::debug!("sneedchat: getting ready for a sign-in: {e:#}");
+    }
 }
 
 /// Signs in, then keeps the account's chat connection up. Returns (bails)
 /// only if signing in fails; under normal operation the connection retries on
 /// its own and this never returns.
 pub(super) async fn run(state: &AppState, config: &SneedChatAccountConfig, account_id: &str) -> Result<()> {
-    let route = browser_route(state, config, account_id).await?;
+    let route = browser_route(state, config.use_tor, |msg| state.runtime.report_progress(state, account_id, msg)).await?;
     let host = config.site_host();
     let session = Session::via_browser(route, format!("https://{host}"));
 
     state.runtime.report_progress(state, account_id, "signing in...");
     restore_session(&session, config);
-    session.ensure_authenticated().await.context("signing in")?;
+    super::chat::chat(account_id).begin();
+    // The socket's page, loaded meanwhile (there already after a sign-in just now).
+    prepare_socket(&session, &host);
+    // Signed in a moment ago, in a window that saw so: nothing to ask.
+    let token = form_tokens().lock().unwrap().remove(account_id);
+    let start = match token {
+        Some(token) => super::chat::Start::Token(token),
+        None => session.open_chat_page().await.context("signing in")?.map_or(super::chat::Start::Afresh, super::chat::Start::Page),
+    };
+    super::chat::chat(account_id).step(account_id, "signed in");
     if config.use_tor {
         state.tor.note_success().await;
     }
@@ -206,6 +259,6 @@ pub(super) async fn run(state: &AppState, config: &SneedChatAccountConfig, accou
         }
     }
     let _forget = Forget(account_id.to_string());
-    super::chat::run_connection(state, account_id, &session, &host).await
+    super::chat::run_connection(state, account_id, &session, &host, start).await
 }
 
