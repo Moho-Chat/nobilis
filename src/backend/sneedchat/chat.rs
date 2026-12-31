@@ -35,6 +35,9 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 pub(super) const RECONNECT_INITIAL: Duration = Duration::from_secs(3);
 pub(super) const RECONNECT_MAX: Duration = Duration::from_secs(60);
 
+/// How long the first messages wait for the reactions' pictures.
+const PICTURES_WAIT: Duration = Duration::from_secs(5);
+
 /// How long a dropped connection may take to come back before its rooms say
 /// they are reconnecting. Most drops are the chat taking its session back
 /// (see [`SessionEnded`]) and are over in a few seconds, and a banner that
@@ -100,6 +103,9 @@ pub(super) struct Chat {
     /// their text as the chat wrote it (file tags and all). Taken out when the
     /// chat says the file is ready - on its `rendered` frame or on a re-read.
     pending_files: Mutex<HashMap<String, String>>,
+    /// When the account last began connecting, which the steps after it are
+    /// timed from in the log.
+    begun: Mutex<Option<std::time::Instant>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -138,6 +144,9 @@ struct RoomState {
     first: Option<u64>,
     replay_to: Option<u64>,
     joined: bool,
+    /// Asked to join and not answered yet: not asked again meanwhile, as a
+    /// side room is named by `welcome` and by both readings of the list.
+    joining: bool,
 }
 
 impl RoomState {
@@ -202,6 +211,17 @@ pub(super) fn forget_chat(account_id: &str) {
 }
 
 impl Chat {
+    pub(super) fn begin(&self) {
+        *self.begun.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    /// Notes in the log how long after [`Self::begin`] a step of connecting was done.
+    pub(super) fn step(&self, account_id: &str, what: &str) {
+        if let Some(at) = *self.begun.lock().unwrap() {
+            tracing::debug!("sneedchat[{account_id}]: {what} at {} ms", at.elapsed().as_millis());
+        }
+    }
+
     /// The live socket, if there is one and it is welcomed.
     pub(super) fn socket(&self) -> Option<WsSender> {
         self.socket.lock().unwrap().clone()
@@ -358,41 +378,54 @@ impl Chat {
             let mut tracked = self.rooms.lock().unwrap();
             let state = tracked.entry(uuid.to_string()).or_insert_with(|| RoomState { kind: RoomKind::Side, ..Default::default() });
             state.kind = RoomKind::Side;
-            !state.joined
+            !state.joined && !state.joining
         };
-        if join {
-            self.join(uuid, after);
+        if join && self.join(uuid, after) {
+            if let Some(room) = self.rooms.lock().unwrap().get_mut(uuid) {
+                room.joining = true;
+            }
         }
     }
 
     /// Every side room the chat lists for this account, page by page, each
     /// taken in and joined: what `welcome` names is not the whole of it.
     async fn list_side_rooms(&self, session: &Session, host: &str) -> Result<()> {
-        let me = self.me.lock().unwrap().as_ref().map(|m| m.uuid.clone()).unwrap_or_default();
-        let mut cursor: Option<String> = None;
-        // A bound, not a limit anybody should meet: 20 pages of 100.
-        for _ in 0..20 {
-            let path = match &cursor {
-                Some(c) => format!("side_rooms?limit=100&cursor={}", http::percent_encode(c)),
-                None => "side_rooms?limit=100".to_string(),
-            };
-            let page = api_get(session, host, &path).await?;
-            for row in page["rooms"].as_array().into_iter().flatten() {
-                let Some(uuid) = row["chat_room_uuid"].as_str().map(str::to_lowercase) else { continue };
-                {
-                    let mut rooms = self.rooms.lock().unwrap();
-                    let room = rooms.entry(uuid.clone()).or_insert_with(|| RoomState { kind: RoomKind::Side, ..Default::default() });
-                    room.take_side_row(row, &me);
-                }
-                let after = self.rooms.lock().unwrap().get(&uuid).and_then(|r| r.last);
-                self.want_side_room(&uuid, after);
-            }
-            cursor = page["page"]["next_cursor"].as_str().map(str::to_string);
-            if cursor.is_none() {
-                break;
-            }
-        }
+        let rows = read_side_rooms(session, host).await?;
+        self.take_side_rooms(&rows);
         Ok(())
+    }
+
+    /// Takes in the rows of the side-room list, and joins what is not joined.
+    /// Their uuids.
+    fn take_side_rooms(&self, rows: &[Value]) -> Vec<String> {
+        let me = self.me.lock().unwrap().as_ref().map(|m| m.uuid.clone()).unwrap_or_default();
+        let mut uuids = Vec::new();
+        for row in rows {
+            let Some(uuid) = row["chat_room_uuid"].as_str().map(str::to_lowercase) else { continue };
+            let after = {
+                let mut rooms = self.rooms.lock().unwrap();
+                let room = rooms.entry(uuid.clone()).or_insert_with(|| RoomState { kind: RoomKind::Side, ..Default::default() });
+                room.take_side_row(row, &me);
+                room.last
+            };
+            self.want_side_room(&uuid, after);
+            uuids.push(uuid);
+        }
+        uuids
+    }
+
+    /// Names a side room that has no conversation yet, once it is known who is
+    /// in it - or what it is called.
+    fn name_side_room(&self, uuid: &str) {
+        let me = self.me.lock().unwrap().as_ref().map(|m| m.uuid.clone()).unwrap_or_default();
+        let wanted = match self.rooms.lock().unwrap().get(uuid) {
+            Some(r) if r.kind == RoomKind::Side && r.buffer.is_empty() => side_room_name(&r.members, &me, uuid, r.group.then_some(r.title.as_deref()).flatten()),
+            _ => return,
+        };
+        let unique = self.unique_buffer_name(uuid, &wanted);
+        if let Some(r) = self.rooms.lock().unwrap().get_mut(uuid) {
+            r.buffer = unique;
+        }
     }
 
     /// The featured stream of the room a conversation shows, and whether
@@ -464,12 +497,12 @@ impl Chat {
         (2..).map(|n| format!("{wanted} ({n})")).find(|n| !taken(n)).unwrap_or_else(|| wanted.to_string())
     }
 
-    fn join(&self, uuid: &str, after: Option<u64>) {
+    fn join(&self, uuid: &str, after: Option<u64>) -> bool {
         let mut frame = json!({ "t": "join", "chat_room_uuid": uuid });
         if let Some(seq) = after {
             frame["after_seq"] = json!(seq);
         }
-        self.send(&frame);
+        self.send(&frame)
     }
 
     /// The conversation a room is shown as, and its kind.
@@ -565,27 +598,104 @@ impl Chat {
     }
 }
 
-/// Gets this session admitted to the chat: a ticket from the forum, traded
-/// for the chat's own session cookie. The chat's own page is the one asked
-/// for the ticket's form token, because it also carries what each room lets
-/// this account do and the reactions the site offers.
-pub(super) async fn admit(session: &Session, host: &str) -> Result<()> {
-    let base = format!("https://{host}");
-    let page = session.fetch(&format!("{base}/ephyra-chat/")).await.context("loading the chat page")?;
-    let page = if page.body.contains("data-csrf=\"") { page } else { session.fetch(&format!("{base}/")).await.context("loading the forum")? };
-    let token = protocol::attr(&page.body, "data-csrf").context("the forum page carries no form token - its markup may have changed")?;
-    super::catalogue::take_page(&session.http, host, &page.body).await;
-    let form = http::encode_form(&[("_xfToken", &token)]);
+/// Every side room the chat lists for this account, page by page.
+async fn read_side_rooms(session: &Session, host: &str) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    let mut cursor: Option<String> = None;
+    // A bound, not a limit anybody should meet: 20 pages of 100.
+    for _ in 0..20 {
+        let path = match &cursor {
+            Some(c) => format!("side_rooms?limit=100&cursor={}", http::percent_encode(c)),
+            None => "side_rooms?limit=100".to_string(),
+        };
+        let mut page = api_get(session, host, &path).await?;
+        if let Some(rooms) = page["rooms"].as_array_mut() {
+            rows.append(rooms);
+        }
+        cursor = page["page"]["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
+/// What a connection has to go on when it begins.
+pub(super) enum Start {
+    /// The chat's page, just read.
+    Page(http::Response),
+    /// The forum's form token, from the page a browser sign-in ended on.
+    Token(String),
+    /// Nothing: the chat's page has to be read.
+    Afresh,
+}
+
+/// The chat's own page, which carries what each room lets this account do and
+/// the reactions the site offers, and - as any of the forum's - a form token.
+async fn chat_page(session: &Session, host: &str) -> Result<http::Response> {
+    session.fetch(&format!("https://{host}{}", super::auth::CHAT_PAGE)).await.context("loading the chat page")
+}
+
+/// Asks the forum for a chat ticket.
+async fn ticket(session: &Session, base: &str, token: &str) -> Result<String> {
+    let form = http::encode_form(&[("_xfToken", token)]);
     let resp = session
         .http
         .request(hyper::Method::POST, &format!("{base}/ephyra-chat/ticket"), Some(form), Some("application/x-www-form-urlencoded"), &[("Accept", "application/json")])
         .await
         .context("asking the forum for a chat ticket")?;
-    let ticket = serde_json::from_str::<Value>(&resp.body)
+    serde_json::from_str::<Value>(&resp.body)
         .ok()
         .and_then(|v| v["ticket"].as_str().map(str::to_string))
         .filter(|t| !t.is_empty())
-        .with_context(|| format!("the forum gave no chat ticket (HTTP {})", resp.status))?;
+        .with_context(|| format!("the forum gave no chat ticket (HTTP {})", resp.status))
+}
+
+/// Gets this session admitted to the chat: a ticket from the forum, traded
+/// for the chat's own session cookie.
+///
+/// The chat's page is read either way, for the token where there is none and
+/// for what else is on it. It may still be on its way when this returns; what
+/// it gives back is the reactions the page offers, once it is here.
+pub(super) async fn admit(session: &Session, host: &str, start: Start) -> Result<tokio::task::JoinHandle<Vec<super::catalogue::PageReaction>>> {
+    let base = format!("https://{host}");
+    let take = |page: Option<http::Response>| {
+        let (session, host) = (session.clone(), host.to_string());
+        tokio::spawn(async move {
+            let page = match page {
+                Some(page) => page,
+                None => match chat_page(&session, &host).await {
+                    Ok(page) => page,
+                    Err(e) => {
+                        tracing::debug!("sneedchat: {e:#}");
+                        return Vec::new();
+                    }
+                },
+            };
+            super::catalogue::take_page(&page.body)
+        })
+    };
+    let quick = match &start {
+        Start::Token(token) => {
+            let reactions = take(None);
+            // One that will not do is no more than a page read after all.
+            ticket(session, &base, token).await.ok().map(|t| (t, reactions))
+        }
+        _ => None,
+    };
+    let (ticket, reactions) = match quick {
+        Some(got) => got,
+        None => {
+            let page = match start {
+                Start::Page(page) => page,
+                _ => chat_page(session, host).await?,
+            };
+            let page = if page.body.contains("data-csrf=\"") { page } else { session.fetch(&format!("{base}/")).await.context("loading the forum")? };
+            let token = protocol::attr(&page.body, "data-csrf").context("the forum page carries no form token - its markup may have changed")?;
+            let reactions = take(Some(page));
+            (self::ticket(session, &base, &token).await?, reactions)
+        }
+    };
     let resp = session
         .http
         .request(
@@ -600,7 +710,7 @@ pub(super) async fn admit(session: &Session, host: &str) -> Result<()> {
     if !(200..300).contains(&resp.status) {
         bail!("the chat refused the ticket (HTTP {}): {}", resp.status, resp.body.chars().take(200).collect::<String>());
     }
-    Ok(())
+    Ok(reactions)
 }
 
 /// A JSON read from the chat's own API, admitted. The chat's session cookie
@@ -612,7 +722,7 @@ pub(super) async fn api_get(session: &Session, host: &str, path: &str) -> Result
     let headers = [("Accept", "application/json"), ("Origin", base.as_str())];
     let mut resp = session.http.request(hyper::Method::GET, &url, None, None, &headers).await?;
     if resp.status == 401 {
-        admit(session, host).await.context("admitting the chat session again")?;
+        admit(session, host, Start::Afresh).await.context("admitting the chat session again")?;
         resp = session.http.request(hyper::Method::GET, &url, None, None, &headers).await?;
     }
     if !(200..300).contains(&resp.status) {
@@ -623,22 +733,25 @@ pub(super) async fn api_get(session: &Session, host: &str, path: &str) -> Result
 
 /// Keeps the account's chat connection up, for as long as this task lives:
 /// admitted, connected, its rooms joined - again after every interruption,
-/// refreshing the forum session when the chat stops recognising it.
-pub(super) async fn run_connection(state: &AppState, account_id: &str, session: &Session, host: &str) -> Result<()> {
+/// refreshing the forum session when the chat stops recognising it. `start` is
+/// for the first time round.
+pub(super) async fn run_connection(state: &AppState, account_id: &str, session: &Session, host: &str, start: Start) -> Result<()> {
     let chat = chat(account_id);
     *chat.session.lock().unwrap() = Some(session.clone());
     *chat.host.lock().unwrap() = host.to_string();
     let mut delay = RECONNECT_INITIAL;
-    let mut first = true;
+    // Until the account's rooms have been put right against the chat's list.
+    let mut unsettled = true;
+    let mut start = start;
     // The pending "reconnecting" check, given up with the connection.
     let mut _grace: Option<AbortOnDrop> = None;
     loop {
         let started = std::time::Instant::now();
-        let result = connect_once(state, account_id, &chat, session, host, first).await;
-        first = false;
+        let result = connect_once(state, account_id, &chat, session, host, &mut unsettled, std::mem::replace(&mut start, Start::Afresh)).await;
         *chat.socket.lock().unwrap() = None;
         for state in chat.rooms.lock().unwrap().values_mut() {
             state.joined = false;
+            state.joining = false;
         }
         // Whatever was waiting on this socket will not hear from it now.
         chat.waiters.lock().unwrap().clear();
@@ -686,22 +799,30 @@ fn say_reconnecting_unless_back(state: &AppState, account_id: &str, chat: &Arc<C
 }
 
 /// A task that ends when this is dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop<T = ()>(tokio::task::JoinHandle<T>);
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
-async fn connect_once(state: &AppState, account_id: &str, chat: &Arc<Chat>, session: &Session, host: &str, first: bool) -> Result<()> {
-    admit(session, host).await?;
-    // The reaction set is read with the chat page; a window that asked
-    // before then got none, and is told to ask again.
-    state.events.emit("sneedchatReactions", json!({}));
-    if first {
-        super::rooms::settle_rooms(state, account_id, session, host).await;
-    }
+async fn connect_once(state: &AppState, account_id: &str, chat: &Arc<Chat>, session: &Session, host: &str, unsettled: &mut bool, start: Start) -> Result<()> {
+    super::connect::prepare_socket(session, host);
+    let reactions = admit(session, host, start).await?;
+    chat.step(account_id, "admitted");
+    // Everything there is to know before the rooms can be shown, asked for at
+    // once: each is a round trip, and over Tor a slow one.
+    let mut listing = AbortOnDrop(tokio::spawn({
+        let (session, host) = (session.clone(), host.to_string());
+        async move { read_side_rooms(&session, &host).await }
+    }));
+    let settling = async {
+        if *unsettled {
+            *unsettled = !super::rooms::settle_rooms(state, account_id, session, host).await;
+            chat.step(account_id, "listed rooms shown");
+        }
+    };
     let route = session.http.browser_route().cloned().unwrap_or_default();
     let cookies: Vec<webhelper::Cookie> = session
         .http
@@ -713,16 +834,14 @@ async fn connect_once(state: &AppState, account_id: &str, chat: &Arc<Chat>, sess
             webhelper::Cookie { name, value, path }
         })
         .collect();
-    let mut ws = webhelper::ws_open(
-        &format!("wss://{host}/chat/v1/connect"),
-        &[protocol::SUBPROTOCOL],
-        &format!("https://{host}/robots.txt"),
-        &cookies,
-        route.proxy.as_deref(),
-    )
-    .await
-    .context("opening the chat socket")?;
+    let (url, from) = (format!("wss://{host}/chat/v1/connect"), super::connect::socket_page(host));
+    let opening = webhelper::ws_open(&url, &[protocol::SUBPROTOCOL], &from, &cookies, route.proxy.as_deref());
+    let ((), opened) = tokio::join!(settling, opening);
+    let mut ws = opened.context("opening the chat socket")?;
     let sender = ws.sender();
+    chat.step(account_id, "socket open");
+    // Whatever the site made of the cookies on the way here.
+    super::connect::remember_session(state, account_id, session);
     tracing::info!("sneedchat[{account_id}]: chat socket open");
 
     let pinger = tokio::spawn({
@@ -738,9 +857,60 @@ async fn connect_once(state: &AppState, account_id: &str, chat: &Arc<Chat>, sess
     });
     let _pinger = AbortOnDrop(pinger);
 
+    // The reactions' pictures, only now: the site gives a client a handful of
+    // connections, and a score of pictures at once held up everything above.
+    //
+    // A window that asked for the set before this got none, and is told to
+    // ask again.
+    let mut pictures = tokio::spawn({
+        let (state, http, host) = (state.clone(), session.http.clone(), host.to_string());
+        async move {
+            super::catalogue::take_reactions(&http, &host, reactions.await.unwrap_or_default()).await;
+            state.events.emit("sneedchatReactions", json!({}));
+        }
+    });
+
     let ctx = Ctx { state, account_id, chat, session, http: &session.http, host, sender: &sender };
+    let mut listed = false;
+    let mut drawn = false;
+    // Read off the socket and not dealt with yet.
+    let mut waiting: std::collections::VecDeque<WsEvent> = Default::default();
     loop {
-        let event = match tokio::time::timeout(IDLE_TIMEOUT, ws.next()).await {
+        // A room's history comes in one go, each message wanting its author's
+        // picture. Those are all sent for as the messages come in, rather
+        // than one by one as each has its turn.
+        while waiting.len() < 1000 {
+            let Some(event) = ws.try_next() else { break };
+            ctx.look_ahead(&event);
+            waiting.push_back(event);
+        }
+        // The side rooms, as soon as the chat has said who we are - which is
+        // what tells a conversation with one person from a group.
+        let known = chat.socket().is_some();
+        let next = tokio::select! {
+            biased;
+            rows = &mut listing.0, if known && !listed => {
+                listed = true;
+                // A failure here is made good by the reading after `welcome`.
+                if let Ok(Ok(rows)) = rows {
+                    ctx.show_side_rooms(&rows);
+                }
+                continue;
+            }
+            next = async {
+                match waiting.pop_front() {
+                    Some(event) => Ok(Some(event)),
+                    None => tokio::time::timeout(IDLE_TIMEOUT, ws.next()).await,
+                }
+            } => next,
+        };
+        // A reaction is kept with its picture, so messages wait for those -
+        // but not for long: `welcome` comes first and waits for nothing.
+        if known && !drawn {
+            drawn = true;
+            let _ = tokio::time::timeout(PICTURES_WAIT, &mut pictures).await;
+        }
+        let event = match next {
             Ok(Some(e)) => e,
             Ok(None) => bail!("the web helper went away"),
             Err(_) => bail!("nothing from the chat for {}s", IDLE_TIMEOUT.as_secs()),
@@ -910,6 +1080,9 @@ impl Ctx<'_> {
                     || chat.answer(&format!("invite:{key}"), Err(code.clone()))
                     || chat.answer(&format!("title:{key}"), Err(code.clone()))
                     || chat.answer(&format!("remove:{key}"), Err(code.clone()));
+                if let Some(room) = chat.rooms.lock().unwrap().get_mut(&key) {
+                    room.joining = false;
+                }
                 if !answered {
                     if let Some((name, kind)) = chat.buffer_of(&key) {
                         let said = format!("Couldn't join this room: {}.", protocol::describe_error(&code));
@@ -1012,6 +1185,34 @@ impl Ctx<'_> {
         self.state.events.emit("sneedchatStream", json!({ "bufferId": buffer_id, "stream": super::stream::stream_json(stream.as_ref(), watching) }));
     }
 
+    /// Sends for the picture of whoever wrote a message that has not had its
+    /// turn yet, so that it is there by then.
+    fn look_ahead(&self, event: &WsEvent) {
+        let WsEvent::Message(text) = event else { return };
+        let Ok(frame) = serde_json::from_str::<Value>(text) else { return };
+        if frame["t"] != "entry" {
+            return;
+        }
+        let Some(entry) = Entry::from_value(&frame) else { return };
+        let author = entry.row_author().or_else(|| entry.author.as_ref().and_then(|a| self.chat.people.lock().unwrap().get(a).cloned()));
+        let Some((uuid, avatar)) = author.and_then(|a| Some((a.uuid, a.avatar?))) else { return };
+        let (http, host) = (self.http.clone(), self.host.to_string());
+        tokio::spawn(async move { cached_avatar_path(&http, &host, &uuid, &mirrored(&avatar, &host)).await });
+    }
+
+    /// The side rooms the chat lists, each shown as its conversation and
+    /// joined. Shown first: its messages come with the joining.
+    fn show_side_rooms(&self, rows: &[Value]) {
+        for uuid in self.chat.take_side_rooms(rows) {
+            self.chat.name_side_room(&uuid);
+            if let Some((name, kind)) = self.chat.buffer_of(&uuid) {
+                self.state.runtime.ensure_buffer(self.state, self.account_id, &name, kind);
+                self.settle_side_room(&uuid);
+            }
+        }
+        self.chat.step(self.account_id, &format!("{} side room(s) shown", rows.len()));
+    }
+
     /// A side room shown as what it is: a direct message with one other
     /// person, or - with more - a group chat under its own heading, with its
     /// member list. Called when it is joined and whenever its members change.
@@ -1092,6 +1293,7 @@ impl Ctx<'_> {
                 None => return,
             };
             room.joined = true;
+            room.joining = false;
             room.replay_to = head;
             if room.last.is_none() && head == Some(0) {
                 room.last = Some(0);
@@ -1109,18 +1311,9 @@ impl Ctx<'_> {
             }
             (room.buffer.clone(), room.buffer_kind())
         };
-        // A side room is named once it is known who is in it - or what it is called.
         let (name, kind) = if side && name.is_empty() {
-            let wanted = {
-                let rooms = chat.rooms.lock().unwrap();
-                let r = &rooms[uuid];
-                side_room_name(&r.members, &me, uuid, r.group.then_some(r.title.as_deref()).flatten())
-            };
-            let unique = chat.unique_buffer_name(uuid, &wanted);
-            let mut rooms = chat.rooms.lock().unwrap();
-            let r = rooms.get_mut(uuid).expect("just tracked");
-            r.buffer = unique;
-            (r.buffer.clone(), r.buffer_kind())
+            chat.name_side_room(uuid);
+            chat.buffer_of(uuid).unwrap_or((name, kind))
         } else {
             (name, kind)
         };
@@ -1146,6 +1339,7 @@ impl Ctx<'_> {
             chat.answer(&format!("side:{}", m.uuid), Ok(()));
         }
         tracing::info!("sneedchat[{account_id}]: joined a room");
+        chat.step(account_id, "joined");
     }
 
     /// One log entry, live or from a history page (`paged`): history is never
@@ -1652,6 +1846,31 @@ mod tests {
         let rooms = chat.rooms.lock().unwrap();
         assert_eq!(rooms.len(), 1);
         assert!(rooms.contains_key("side-1"));
+    }
+
+    #[test]
+    fn listed_side_rooms_are_named_before_they_are_joined() {
+        let chat = Chat::default();
+        *chat.me.lock().unwrap() = Some(Principal { uuid: "me".into(), name: "Me".into(), ..Default::default() });
+        let person = |u: &str, n: &str| json!({ "principal_uuid": u, "display_name": n });
+        let rows = [
+            json!({ "chat_room_uuid": "ROOM-1", "members": [person("me", "Me"), person("a", "Blackstar")] }),
+            json!({ "chat_room_uuid": "room-2", "side_room_kind": "group", "title": "Lolcow Watch", "members": [person("me", "Me"), person("a", "Blackstar"), person("b", "Bob")] }),
+            json!({ "chat_room_uuid": "room-3", "members": [person("me", "Me"), person("c", "Blackstar")] }),
+            json!({ "no": "uuid" }),
+        ];
+        let uuids = chat.take_side_rooms(&rows);
+        assert_eq!(uuids, ["room-1", "room-2", "room-3"]);
+        for uuid in &uuids {
+            chat.name_side_room(uuid);
+        }
+        assert_eq!(chat.buffer_of("room-1"), Some(("Blackstar".to_string(), "dm")));
+        assert_eq!(chat.buffer_of("room-2"), Some(("Lolcow Watch".to_string(), "channel")));
+        assert_eq!(chat.buffer_of("room-3"), Some(("Blackstar (2)".to_string(), "dm")));
+        // Named once: a later reading of the list does not name it again.
+        chat.name_side_room("room-3");
+        assert_eq!(chat.buffer_of("room-3").unwrap().0, "Blackstar (2)");
+        assert!(!chat.joined("room-1"));
     }
 
     #[test]

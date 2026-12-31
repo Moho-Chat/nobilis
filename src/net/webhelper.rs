@@ -380,7 +380,9 @@ pub async fn request(
         "body": body.map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
         "proxy": proxy,
     });
+    let asked = Instant::now();
     let answer = p.call_with(msg, progress).await.with_context(|| format!("{method} {url}"))?;
+    tracing::trace!("{method} {} took {} ms", url.split('?').next().unwrap_or_default(), asked.elapsed().as_millis());
     let mut map = hyper::HeaderMap::new();
     for pair in answer["headers"].as_array().into_iter().flatten() {
         let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) else { continue };
@@ -445,6 +447,11 @@ impl WebSocket {
         self.proc.touch();
         event
     }
+
+    /// The next event if it is here already.
+    pub fn try_next(&mut self) -> Option<WsEvent> {
+        self.events.try_recv().ok()
+    }
 }
 
 impl Drop for WebSocket {
@@ -468,10 +475,19 @@ impl WsSender {
 
 }
 
+/// Has the helper load the page a socket will be opened from ([`ws_open`]'s
+/// `page`), so that opening it does not wait for one. Starts the helper too,
+/// if it is not up. Returns once the page is there.
+pub async fn prepare(page: &str, proxy: Option<&str>) -> Result<()> {
+    let p = helper().await?;
+    p.call(json!({ "op": "wsPrepare", "page": page, "proxy": proxy })).await.map(|_| ())
+}
+
 /// Opens a websocket from a hidden page at `page`, so it carries that page's
 /// origin, holding `cookies`. Waits for it to open.
 pub async fn ws_open(url: &str, protocols: &[&str], page: &str, cookies: &[Cookie], proxy: Option<&str>) -> Result<WebSocket> {
     let p = helper().await?;
+    let asked = Instant::now();
     let msg = json!({ "op": "wsOpen", "url": url, "protocols": protocols, "page": page, "cookies": cookies_json(cookies), "proxy": proxy });
     // Registered before the answer can arrive: the socket's first events may
     // come straight after it.
@@ -494,6 +510,7 @@ pub async fn ws_open(url: &str, protocols: &[&str], page: &str, cookies: &[Cooki
     if answer["ok"].as_bool() != Some(true) {
         bail!("opening {url}: {}", answer["error"].as_str().unwrap_or("refused"));
     }
+    tracing::trace!("the socket's page took {} ms", asked.elapsed().as_millis());
     let id = answer["ws"].as_u64().ok_or_else(|| anyhow!("the web helper gave no socket"))?;
     {
         let mut sockets = p.sockets.lock().unwrap();

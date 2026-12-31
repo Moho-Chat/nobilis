@@ -81,16 +81,19 @@ pub(super) fn publish_catalogue(state: &AppState, account_id: &str, rooms: &[Sne
 /// The account's rooms, made right against the chat's own list once a
 /// connection is admitted: rooms saved under the old chat's numbers are moved
 /// to the uuid of the room with the same name, and an account that has never
-/// had a room is given one as a courtesy.
-pub(super) async fn settle_rooms(state: &AppState, account_id: &str, session: &Session, host: &str) {
+/// had a room is given one as a courtesy. Whether it could be done: the list
+/// has to be had for it.
+///
+/// The rooms are shown as soon as they are known, ahead of being joined.
+pub(super) async fn settle_rooms(state: &AppState, account_id: &str, session: &Session, host: &str) -> bool {
     let catalogue = match read_catalogue(session, host).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("sneedchat[{account_id}]: reading the room list: {e:#}");
-            return;
+            return false;
         }
     };
-    let Some(config) = state.accounts.get_sneedchat(account_id) else { return };
+    let Some(config) = state.accounts.get_sneedchat(account_id) else { return true };
     let (rooms, changed) = adopt_uuids(&config.rooms, &catalogue);
     if changed {
         tracing::info!("sneedchat[{account_id}]: {} room(s) moved to the new chat", rooms.len());
@@ -104,6 +107,10 @@ pub(super) async fn settle_rooms(state: &AppState, account_id: &str, session: &S
     // Told last: a window re-reads the account's rooms on this, and has to
     // find the ones just chosen there.
     publish_catalogue(state, account_id, &catalogue);
+    for room in state.accounts.get_sneedchat(account_id).map(|c| c.rooms).unwrap_or_default().iter().filter(|r| protocol::is_uuid(&r.id)) {
+        state.runtime.ensure_buffer(state, account_id, &room_buffer_name(&room.name), "channel");
+    }
+    true
 }
 
 /// Saved rooms against the catalogue: any not yet named by uuid takes the

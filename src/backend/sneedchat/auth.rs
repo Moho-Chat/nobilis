@@ -15,6 +15,8 @@ use super::http::{CookieJar, HttpClient, Response, GATE_STATUS};
 
 /// Session cookie the forum issues. Clearing it forces a fresh one.
 const SESSION_COOKIE: &str = "xf_session";
+/// The chat's page on the forum.
+pub(super) const CHAT_PAGE: &str = "/ephyra-chat/";
 /// Identity cookie, which embeds our user ID.
 const USER_COOKIE: &str = "xf_user";
 /// What an account says when its forum session is gone and nothing here can
@@ -56,6 +58,19 @@ impl Session {
         bail!("{SIGN_IN_AGAIN}")
     }
 
+    /// Whether this session is signed in, asked of the chat's own page, and
+    /// that page where it is: connecting reads the same page next, so one
+    /// request does for both. `None` where only the forum's front page could
+    /// say - the chat's was not to be had - and it says yes.
+    pub async fn open_chat_page(&self) -> Result<Option<Response>> {
+        let page = self.fetch(&format!("{}{CHAT_PAGE}", self.base)).await?;
+        if logged_in_marker(&page.body) {
+            return Ok(Some(page));
+        }
+        self.ensure_authenticated().await?;
+        Ok(None)
+    }
+
     /// Fetch a page, letting the site's gate run in the browser first if
     /// challenged.
     pub async fn fetch(&self, url: &str) -> Result<Response> {
@@ -66,7 +81,9 @@ impl Session {
         // The gate's own script, run in a page of the helper's: the clearance
         // it leaves is good only on that network stack, which is the one this
         // session's requests already go out on.
+        let started = std::time::Instant::now();
         self.http.clear_gate_in_browser(url).await.context("getting past the site's gate")?;
+        tracing::info!("sneedchat: the site's gate took {} ms", started.elapsed().as_millis());
         let resp = self.http.get(url).await?;
         if resp.status == GATE_STATUS {
             bail!("the site's gate is still in the way after clearing it");
